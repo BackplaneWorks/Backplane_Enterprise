@@ -3,7 +3,7 @@ import { api } from '../api/endpoints';
 import { BridgesPanel } from '../components/BridgesPanel';
 import { Empty, PageHead, Panel, Stat, Status, Tag } from '../components/ui';
 import { useSession } from '../context/SessionContext';
-import { fmtTime, humanize, shortHash, usd } from '../lib/format';
+import { fmtTime, humanize, usd } from '../lib/format';
 import { sanitizeExternalUrl } from '../lib/safeUrl';
 import type { AdminSection } from '../types/domain';
 
@@ -29,6 +29,7 @@ const LLM_PROVIDER_LABEL: Record<string, string> = {
 
 type ChainState = 'unchecked' | 'valid' | 'broken';
 
+import { AuditLogPanel } from './admin/AuditSection';
 import { IdentitySection } from './admin/IdentitySection';
 
 export const AdminView: React.FC = () => {
@@ -692,9 +693,7 @@ export const AdminView: React.FC = () => {
             </dl>
           </Panel>
 
-          <Panel
-            title="Audit log"
-            meta={`${auditLogs.length} entries · hash-chained`}
+          <AuditLogPanel
             actions={
               <>
                 <Status
@@ -715,45 +714,7 @@ export const AdminView: React.FC = () => {
                 </button>
               </>
             }
-          >
-            {auditLogs.length === 0 ? (
-              <Empty title="No audit entries" variant="compact">
-                Each entry commits to the one before it, so any edit or deletion breaks the chain.
-              </Empty>
-            ) : (
-              <div className="tbl-wrap">
-                <table className="tbl">
-                  <thead>
-                    <tr>
-                      <th className="shrink">Seq</th>
-                      <th>Timestamp</th>
-                      <th>Actor</th>
-                      <th>Action</th>
-                      <th>Target</th>
-                      <th>Prev → Entry hash</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {auditLogs.map((entry) => (
-                      <tr key={entry.seq}>
-                        <td className="num faint shrink">#{entry.seq}</td>
-                        <td className="dim nowrap">{fmtTime(entry.timestamp)}</td>
-                        <td className="dim">{entry.actorEmail ?? entry.actor ?? 'system'}</td>
-                        <td className="cell-main">{entry.action}</td>
-                        <td className="break">{entry.target}</td>
-                        <td className="nowrap">
-                          <span className="faint" title={entry.prevHash}>
-                            {shortHash(entry.prevHash)} →{' '}
-                          </span>
-                          <span title={entry.entryHash}>{shortHash(entry.entryHash)}</span>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Panel>
+          />
         </>
       )}
     </>

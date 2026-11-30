@@ -278,4 +278,44 @@ describe('live session', () => {
     await waitFor(() => expect(screen.getByText('Approve & Place PO')).toBeInTheDocument());
     expect(writes[1]).toEqual({ method: 'POST', path: '/v1/orders/o-1/transition', body: { state: 'pending_approval' } });
   });
+
+  it('pages back through the audit log, filters it and shows an entry\u2019s details', async () => {
+    const entry = (seq: number, action = 'part.created') => ({
+      seq, timestamp: '2026-11-30T06:00:00Z', actorEmail: seq % 2 ? 'eng@acme.test' : 'admin@acme.test', action,
+      target: `part:${seq}`, details: seq === 200 ? { lifecycle: 'Released' } : {}, prevHash: 'a'.repeat(64), entryHash: 'b'.repeat(64),
+    });
+    const newest = Array.from({ length: 100 }, (_, i) => entry(200 - i));
+    const urls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        urls.push(url);
+        const ok = (body: unknown) => ({ ok: true, status: 200, statusText: 'OK', json: async () => body });
+        if (url === '/v1/me') return ok(ADMIN);
+        if (url === '/v1/admin/audit') return ok(newest);
+        if (url === '/v1/admin/audit?before=101&limit=100') return ok([entry(100, 'user.invited'), entry(99)]);
+        if (url === '/v1/admin/llm-policy') return ok({ providers: [], zdrRequired: false, allowExternalMcp: false, monthlyBudgetCents: null });
+        if (url === '/v1/admin/approval-gates') return ok({ gates: [] });
+        return ok([]);
+      }),
+    );
+    window.history.replaceState(null, '', '/#/admin/audit');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/100 loaded/)).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('#200'));
+    expect(screen.getByText(/"lifecycle": "Released"/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Load 100 older'));
+    await waitFor(() => expect(screen.getByText(/102 loaded/)).toBeInTheDocument());
+    expect(urls).toContain('/v1/admin/audit?before=101&limit=100');
+    // A short page means the start of the log: nothing more to load.
+    expect(screen.queryByText('Load 100 older')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('Filter audit entries'), { target: { value: 'invited' } });
+    expect(screen.getByText(/1 of 102 loaded/)).toBeInTheDocument();
+    expect(screen.getByText('#100')).toBeInTheDocument();
+    expect(screen.queryByText('#199')).toBeNull();
+  });
 });

@@ -1287,3 +1287,21 @@ button.item-link:hover {
   outline: 1px solid var(--accent);
   outline-offset: -1px;
 }
+
+/* An expanded table row: the entry's details as it was recorded. */
+.tbl tr.detail td {
+  padding: 0;
+  background: var(--code);
+}
+
+.detail-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 260px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--dim);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
