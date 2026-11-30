@@ -9,7 +9,7 @@
 //!
 //! Only allowlisted keys are accepted (a mirror of the hub's `is_shared`):
 //! never secrets, folders/paths, ports, pane or build state. A key outside it
-//! is a 400, never silently stored.
+//! is refused (422), never silently stored.
 //!
 //! - `GET    /v1/me/settings-backup` the stored copy (empty when none)
 //! - `PUT    /v1/me/settings-backup` merge, answer the merged copy

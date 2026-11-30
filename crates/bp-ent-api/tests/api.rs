@@ -742,7 +742,7 @@ async fn settings_backup_merges_per_user_and_refuses_machine_local_keys() {
     assert_eq!(put["entries"]["lang"]["value"], "ja");
 
     let (s, _, _) = h.call(Method::PUT, path, Cred::Bearer(&a), Some(json!({"v":1,"entries":{"secret.openai":{"value":"sk","at":99}}}))).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "a secret is never stored");
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "a secret is never stored");
 
     let (_, other, _) = h.call(Method::GET, path, Cred::Bearer(&b), None).await;
     assert_eq!(other["entries"], json!({}), "one user's backup is theirs alone");
