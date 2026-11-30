@@ -6,12 +6,14 @@
 //! - Strict tenant-scoped active tunnel registry (`registry`)
 //! - Closed-channel base64 relay framing with zero SSRF (`protocol`)
 //! - Boat VM lifecycle, idle auto-stop, wake-on-connect, and Stripe `UsageRecord` metering (`lifecycle`)
+//! - Cost guardrails: billing gate, monthly VM-minute cap, reconciler (`guard`)
 //! - Axum HTTP/WebSocket routes & SQLx migrations (`routes`)
 
 #![forbid(unsafe_code)]
 
 pub mod bridge;
 pub mod ca;
+pub mod guard;
 pub mod lifecycle;
 pub mod mtls_server;
 pub mod protocol;
@@ -20,6 +22,10 @@ pub mod routes;
 
 pub use ca::{
     BoatCa, IssuedDeviceCert, SignedDeviceCert, VerifiedBoatIdentity, MAX_DEVICE_CERT_TTL_SECS,
+};
+pub use guard::{
+    enforce_once, ensure_may_start, minutes_used, monthly_cap, reconcile_once, AllowAll, ComputeGate,
+    ComputeVerdict, GuardConfig, GuardJob, ReconcileReport,
 };
 pub use lifecycle::{
     reap_idle_vms, reap_idle_vms_with_registry, InMemoryUsageMeterSink, LocalMockProvisioner,

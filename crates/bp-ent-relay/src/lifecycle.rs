@@ -128,22 +128,44 @@ pub trait VmProvisioner: Send + Sync {
     async fn start_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()>;
     async fn stop_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()>;
     async fn terminate_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()>;
+    /// Every instance the provider is running (or starting) right now, for
+    /// the reconciler. `None` when the provider cannot list its instances;
+    /// the reconciler then only heals stuck rows.
+    async fn list_running_all(&self) -> Result<Option<Vec<(TenantId, Uuid)>>> {
+        Ok(None)
+    }
 }
 
 #[derive(Default)]
 pub struct LocalMockProvisioner {
     pub actions: Mutex<Vec<(TenantId, Uuid, &'static str)>>,
+    /// When `Some`, the mock tracks what it runs and reports it from
+    /// [`VmProvisioner::list_running_all`] (tests may seed drift into it).
+    pub live: Mutex<Option<std::collections::HashSet<(TenantId, Uuid)>>>,
+}
+
+impl LocalMockProvisioner {
+    /// A mock that tracks and lists the instances it runs.
+    pub fn tracking() -> Self {
+        Self { live: Mutex::new(Some(Default::default())), ..Default::default() }
+    }
 }
 
 #[async_trait]
 impl VmProvisioner for LocalMockProvisioner {
     async fn start_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
         self.actions.lock().await.push((tenant_id, vm_id, "start"));
+        if let Some(live) = self.live.lock().await.as_mut() {
+            live.insert((tenant_id, vm_id));
+        }
         Ok(())
     }
 
     async fn stop_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
         self.actions.lock().await.push((tenant_id, vm_id, "stop"));
+        if let Some(live) = self.live.lock().await.as_mut() {
+            live.remove(&(tenant_id, vm_id));
+        }
         Ok(())
     }
 
@@ -152,7 +174,14 @@ impl VmProvisioner for LocalMockProvisioner {
             .lock()
             .await
             .push((tenant_id, vm_id, "terminate"));
+        if let Some(live) = self.live.lock().await.as_mut() {
+            live.remove(&(tenant_id, vm_id));
+        }
         Ok(())
+    }
+
+    async fn list_running_all(&self) -> Result<Option<Vec<(TenantId, Uuid)>>> {
+        Ok(self.live.lock().await.as_ref().map(|l| l.iter().copied().collect()))
     }
 }
 

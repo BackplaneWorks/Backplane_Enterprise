@@ -418,6 +418,9 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
         {
             state.meter_sink = std::sync::Arc::new(StripeUsageSink { svc: orders.clone() });
         }
+        // Cost guardrails: monthly VM-minute cap (and, with billing, the
+        // subscription gate) on every create / wake.
+        state.guard = bp_ent_relay::GuardConfig::from_env()?;
         let client_relay_router = bp_ent_relay::client_router_with_state(state.clone());
         let mtls_relay_router = bp_ent_relay::mtls_router_with_state(state.clone());
 
@@ -453,6 +456,31 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string())
+            }
+        });
+        // Stop VMs over their cap or without entitlement, and heal rows a
+        // crashed request left behind, so no minute is billed by accident.
+        let guard_job = bp_ent_relay::GuardJob {
+            db: state.ctx.db.clone(),
+            provisioner: state.provisioner.clone(),
+            sink: state.meter_sink.clone(),
+            gate: state.gate.clone(),
+            cfg: state.guard.clone(),
+            registry: Some(state.registry.clone()),
+        };
+        let enforce = guard_job.clone();
+        bp_ent_api::jobs::spawn_every("vm-guardrails", Duration::from_secs(60), move || {
+            let j = enforce.clone();
+            async move { bp_ent_relay::enforce_once(&j).await.map(|_| ()).map_err(|e| e.to_string()) }
+        });
+        bp_ent_api::jobs::spawn_every("vm-reconciler", Duration::from_secs(300), move || {
+            let j = guard_job.clone();
+            async move {
+                let r = bp_ent_relay::reconcile_once(&j).await.map_err(|e| e.to_string())?;
+                if r != bp_ent_relay::ReconcileReport::default() {
+                    tracing::warn!(?r, "vm reconciler healed drift");
+                }
+                Ok(())
             }
         });
         m.routers.push(client_relay_router);

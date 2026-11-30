@@ -1,6 +1,7 @@
 //! Axum HTTP & WebSocket routes for Boat VM management and the Zero-Tailscale
 //! mTLS/WSS relay.
 
+use crate::guard::{ensure_may_start, AllowAll, ComputeGate, GuardConfig};
 use crate::ca::{BoatCa, VerifiedBoatIdentity, MAX_DEVICE_CERT_TTL_SECS};
 use crate::lifecycle::{
     record_usage_in_tx, LocalMockProvisioner, NoopUsageMeterSink, UsageMeterSink, UsageRecord,
@@ -56,6 +57,9 @@ pub struct RelayState {
     pub provisioner: Arc<dyn VmProvisioner>,
     pub meter_sink: Arc<dyn UsageMeterSink>,
     pub config: RelayConfig,
+    /// Billing entitlement for compute (AllowAll without billing).
+    pub gate: Arc<dyn ComputeGate>,
+    pub guard: GuardConfig,
 }
 
 impl RelayState {
@@ -74,6 +78,8 @@ impl RelayState {
             provisioner: Arc::new(LocalMockProvisioner::default()),
             meter_sink: Arc::new(NoopUsageMeterSink),
             config: RelayConfig::default(),
+            gate: Arc::new(AllowAll),
+            guard: GuardConfig::default(),
         }
     }
 }
@@ -456,6 +462,8 @@ async fn create_vm(
     let kicad_version = req.kicad_version.unwrap_or_else(|| "10.99.0-bp.13.5".into());
 
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
+    // No VMs at all without entitlement and minutes left (anti-abuse gate).
+    ensure_may_start(&mut tx, state.gate.as_ref(), &state.guard, principal.tenant_id).await?;
     sqlx::query(
         "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, region, kicad_version, state) \
          VALUES ($1, $2, $3, $4, $5, $6, 'stopped')",
@@ -519,6 +527,7 @@ async fn wake_vm(
 
     let now = OffsetDateTime::now_utc();
     if cur != VmState::Running {
+        ensure_may_start(&mut tx, state.gate.as_ref(), &state.guard, principal.tenant_id).await?;
         state.provisioner.start_vm(principal.tenant_id, vm_id).await?;
         // Always set started_at = $3 on start (never COALESCE), so stopped time is never billed.
         sqlx::query(
@@ -1035,6 +1044,7 @@ async fn desktop_ws_connect(
 
     let now = OffsetDateTime::now_utc();
     if vm_state != VmState::Running {
+        ensure_may_start(&mut tx, state.gate.as_ref(), &state.guard, principal.tenant_id).await?;
         state.provisioner.start_vm(principal.tenant_id, vm_id).await?;
         sqlx::query(
             "UPDATE boat_vms SET state = 'running', started_at = $3, stopped_at = NULL, last_active_at = $3 \
