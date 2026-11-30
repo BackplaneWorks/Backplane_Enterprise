@@ -85,6 +85,9 @@ export const PurchasingView: React.FC = () => {
   const [alternatesLineId, setAlternatesLineId] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState('');
   const [creatingOrder, setCreatingOrder] = useState(false);
+  // The ledger: open orders by default, the rest on request, a page at a time.
+  const [orderFilter, setOrderFilter] = useState<'open' | 'all' | OrderState>('open');
+  const [orderLimit, setOrderLimit] = useState(8);
 
   // Live tenants read the BOM for the chosen board; the sandbox carries its own.
   useEffect(() => {
@@ -111,6 +114,13 @@ export const PurchasingView: React.FC = () => {
   const boardBom = bomLines.filter((l) => l.boardId === selectedBoardId);
   const totalBomUnitUsd = boardBom.reduce((acc, l) => acc + l.unitPriceUsd * l.qtyPerBoard, 0);
   const eolCount = boardBom.filter((l) => l.lifecycle === 'Obsolete' || l.fabStockQty === 0).length;
+  const ledger = orders.filter((o) =>
+    orderFilter === 'all'
+      ? true
+      : orderFilter === 'open'
+        ? o.state !== 'delivered' && o.state !== 'cancelled'
+        : o.state === orderFilter,
+  );
   const activeAltLine = boardBom.find((l) => l.id === alternatesLineId) ?? null;
 
   const handleSwapAlternate = async (line: BomLine, altMpn: string) => {
@@ -468,7 +478,34 @@ export const PurchasingView: React.FC = () => {
               or send a board to the fab from Backplane.
             </Empty>
           ) : (
-            orders.map((order) => (
+            <>
+            <div className="panel-body row nowrap">
+              <select
+                aria-label="Filter orders"
+                className="select auto"
+                value={orderFilter}
+                onChange={(e) => {
+                  setOrderFilter(e.target.value as typeof orderFilter);
+                  setOrderLimit(8);
+                }}
+              >
+                <option value="open">Open orders ({orders.filter((o) => o.state !== 'delivered' && o.state !== 'cancelled').length})</option>
+                <option value="all">All orders ({orders.length})</option>
+                {(Object.keys(ORDER_NEXT) as OrderState[])
+                  .filter((st) => orders.some((o) => o.state === st))
+                  .map((st) => (
+                    <option key={st} value={st}>
+                      {humanize(st)} ({orders.filter((o) => o.state === st).length})
+                    </option>
+                  ))}
+              </select>
+            </div>
+            {ledger.length === 0 && (
+              <Empty title="No orders match" variant="compact">
+                Nothing in the ledger is in this state.
+              </Empty>
+            )}
+            {ledger.slice(0, orderLimit).map((order) => (
               <div key={order.id} className="item">
                 <div className="item-head">
                   <strong className="cell-main">{order.orderNumber}</strong>
@@ -513,7 +550,18 @@ export const PurchasingView: React.FC = () => {
                   );
                 })()}
               </div>
-            ))
+            ))}
+            {ledger.length > orderLimit && (
+              <div className="panel-foot">
+                <span>
+                  {orderLimit} of {ledger.length} shown
+                </span>
+                <button type="button" className="btn btn-sm" onClick={() => setOrderLimit((n) => n + 20)}>
+                  Show more
+                </button>
+              </div>
+            )}
+            </>
           )}
         </Panel>
 
