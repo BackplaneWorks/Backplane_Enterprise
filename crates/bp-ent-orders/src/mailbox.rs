@@ -73,6 +73,14 @@ fn oauth_client(svc: &Svc, provider: Provider) -> Result<OAuthClient> {
     if let Some(b) = base_override {
         c.token_base = Base::new(b).map_err(|_| missing())?;
     }
+    let auth_override = match provider {
+        Provider::Google => cfg.google_authorize_url.as_deref(),
+        Provider::Microsoft => cfg.microsoft_authorize_url.as_deref(),
+    };
+    if let Some(u) = auth_override {
+        let validated = Base::new(u).map_err(|_| missing())?;
+        c.authorize_url = validated.as_str().to_string();
+    }
     Ok(c)
 }
 
@@ -810,5 +818,12 @@ mod tests {
         assert!(!verdict(Provider::Google, &ok, &vague, Some("pcbfab.com")).auto_apply);
         let none = parser::parse("Hello", "approve the order");
         assert!(!verdict(Provider::Google, &ok, &none, Some("pcbfab.com")).auto_apply);
+    }
+
+    #[test]
+    fn authorize_url_override_validates_https_and_rejects_plain_remote_http() {
+        let valid = Base::new("https://localhost:8446/google/authorize/").expect("https override accepted");
+        assert_eq!(valid.as_str(), "https://localhost:8446/google/authorize");
+        assert!(Base::new("http://evil.example/auth").is_err());
     }
 }

@@ -51,11 +51,12 @@ for _ in $(seq 1 60); do
 done
 curl -fsS http://127.0.0.1:8080/readyz >/dev/null
 
-echo "Waiting for mock-apns, local-oidc, and mock-stripe..."
+echo "Waiting for mock-apns, local-oidc, mock-stripe, and mock-mail..."
 for _ in $(seq 1 30); do
   if curl -fsS http://127.0.0.1:8099/healthz >/dev/null 2>&1 \
      && curl -fsSk https://127.0.0.1:8444/healthz >/dev/null 2>&1 \
-     && curl -fsSk https://127.0.0.1:8445/healthz >/dev/null 2>&1; then
+     && curl -fsSk https://127.0.0.1:8445/healthz >/dev/null 2>&1 \
+     && curl -fsSk https://127.0.0.1:8446/healthz >/dev/null 2>&1; then
     break
   fi
   sleep 1
@@ -174,6 +175,7 @@ STRIPE_WHSEC="${STRIPE_WEBHOOK_SECRET:-whsec_bp_local_test_secret}"
     --arg oidcCaCert "${CA_CERT}" \
     --arg mockApnsUrl "http://127.0.0.1:8099" \
     --arg mockStripeUrl "https://localhost:8445" \
+    --arg mockMailUrl "https://localhost:8446" \
     --arg acme_admin "${tok_acme_admin}" \
     --arg acme_eng "${tok_acme_eng}" \
     --arg acme_lib "${tok_acme_lib}" \
@@ -186,6 +188,7 @@ STRIPE_WHSEC="${STRIPE_WEBHOOK_SECRET:-whsec_bp_local_test_secret}"
       oidcCaCert: $oidcCaCert,
       mockApnsUrl: $mockApnsUrl,
       mockStripeUrl: $mockStripeUrl,
+      mockMailUrl: $mockMailUrl,
       acme: {
         org_admin: $acme_admin,
         engineer: $acme_eng,
@@ -209,6 +212,7 @@ STRIPE_WHSEC="${STRIPE_WEBHOOK_SECRET:-whsec_bp_local_test_secret}"
     printf 'export BP_SESSION_COOKIE=%q\n' "${ADMIN_SESSION_COOKIE}"
     printf 'export BP_OIDC_CA_CERT=%q\n' "${CA_CERT}"
     printf 'export BP_STRIPE_WEBHOOK_SECRET=%q\n' "${STRIPE_WHSEC}"
+    printf 'export BP_MOCK_MAIL_URL=%q\n' "https://localhost:8446"
   } > "${ENV_OUT_FILE}"
 )
 chmod 0600 "${TOKENS_FILE}" "${ENV_OUT_FILE}"
@@ -218,6 +222,7 @@ echo "  Portal/API:   http://localhost:8080"
 echo "  Local OIDC:   https://localhost:8444 (CA: ${CA_CERT})"
 echo "  Mock APNs:    http://127.0.0.1:8099"
 echo "  Mock Stripe:  https://localhost:8445 (CA: ${CA_CERT})"
+echo "  Mock Mail:    https://localhost:8446 (CA: ${CA_CERT})"
 echo "  Tokens file:  ${TOKENS_FILE} (mode 0600)"
 echo "  E2E env file: ${ENV_OUT_FILE} (mode 0600)"
 

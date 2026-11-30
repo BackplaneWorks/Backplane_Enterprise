@@ -33,6 +33,8 @@ pub struct OrdersConfig {
     pub graph_api_base: Option<String>,
     pub google_token_base: Option<String>,
     pub microsoft_token_base: Option<String>,
+    pub google_authorize_url: Option<String>,
+    pub microsoft_authorize_url: Option<String>,
 
     /// SES fallback sender.
     pub ses_region: Option<String>,
@@ -68,6 +70,8 @@ impl Default for OrdersConfig {
             graph_api_base: None,
             google_token_base: None,
             microsoft_token_base: None,
+            google_authorize_url: None,
+            microsoft_authorize_url: None,
             ses_region: None,
             ses_from: None,
         }
@@ -103,6 +107,8 @@ impl OrdersConfig {
             graph_api_base: opt("BP_GRAPH_API_BASE"),
             google_token_base: opt("BP_GOOGLE_TOKEN_BASE"),
             microsoft_token_base: opt("BP_MICROSOFT_TOKEN_BASE"),
+            google_authorize_url: opt("BP_GOOGLE_AUTHORIZE_URL"),
+            microsoft_authorize_url: opt("BP_MICROSOFT_AUTHORIZE_URL"),
             ses_region: opt("BP_SES_REGION"),
             ses_from: opt("BP_SES_FROM"),
         }

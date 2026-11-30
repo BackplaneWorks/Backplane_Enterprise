@@ -87,6 +87,36 @@ services:
       timeout: 3s
       retries: 10
 
+  mock-mail:
+    build:
+      context: ./local
+      dockerfile: Dockerfile.local-services
+    restart: unless-stopped
+    depends_on:
+      local-oidc:
+        condition: service_healthy
+    command: ["python3", "/opt/bp-local/mock_mail.py"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - local_oidc_ca:/etc/local-oidc-ca:ro
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${MOCK_MAIL_PORT:-8446}:8446"
+    networks:
+      - bp_internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsSk https://127.0.0.1:8446/healthz >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   app:
     depends_on:
       migrate:
@@ -100,6 +130,8 @@ services:
       local-oidc:
         condition: service_healthy
       mock-stripe:
+        condition: service_healthy
+      mock-mail:
         condition: service_healthy
     environment:
       BP_PUBLIC_ORIGIN: http://localhost:8080
@@ -117,6 +149,17 @@ services:
       STRIPE_VM_PRICE_ID: ${STRIPE_VM_PRICE_ID:-price_vm_local}
       BP_SEAT_PRICE_CENTS: ${BP_SEAT_PRICE_CENTS:-4900}
       BP_VM_HOUR_PRICE_CENTS: ${BP_VM_HOUR_PRICE_CENTS:-150}
+      GOOGLE_MAIL_CLIENT_ID: ${GOOGLE_MAIL_CLIENT_ID:-bp-local-gmail-client}
+      GOOGLE_MAIL_CLIENT_SECRET: ${GOOGLE_MAIL_CLIENT_SECRET:-bp-local-gmail-secret}
+      MICROSOFT_MAIL_CLIENT_ID: ${MICROSOFT_MAIL_CLIENT_ID:-bp-local-ms-client}
+      MICROSOFT_MAIL_CLIENT_SECRET: ${MICROSOFT_MAIL_CLIENT_SECRET:-bp-local-ms-secret}
+      MICROSOFT_MAIL_TENANT: ${MICROSOFT_MAIL_TENANT:-common}
+      BP_GOOGLE_AUTHORIZE_URL: https://localhost:8446/google/authorize
+      BP_MICROSOFT_AUTHORIZE_URL: https://localhost:8446/microsoft/authorize
+      BP_GOOGLE_TOKEN_BASE: https://mock-mail:8446
+      BP_MICROSOFT_TOKEN_BASE: https://mock-mail:8446
+      BP_GMAIL_API_BASE: https://mock-mail:8446
+      BP_GRAPH_API_BASE: https://mock-mail:8446
     volumes:
       - boat_ca:/etc/backplane-boat-ca:ro
       - local_oidc_ca:/etc/local-oidc-ca:ro
