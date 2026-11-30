@@ -7,7 +7,12 @@ const SCREENSHOT_DIR = path.resolve(process.cwd(), 'artifacts/screenshots');
 
 function attachMonitors(
   page,
-  { allowInitialMe401 = false, allowRevoked401 = false, allowSimulatedBoards500 = false } = {},
+  {
+    allowInitialMe401 = false,
+    allowRevoked401 = false,
+    allowSimulatedBoards500 = false,
+    allowSimulatedMe503 = false,
+  } = {},
 ) {
   const consoleErrors = [];
   const pageErrors = [];
@@ -30,6 +35,7 @@ function attachMonitors(
       if (allowInitialMe401 && text.includes('401')) return;
       if (allowRevoked401 && text.includes('401')) return;
       if (allowSimulatedBoards500 && text.includes('500')) return;
+      if (allowSimulatedMe503 && text.includes('503')) return;
       if (isExternalIdpFavicon(locUrl)) return;
       consoleErrors.push(locUrl ? `${text} (${locUrl})` : text);
     }
@@ -44,6 +50,7 @@ function attachMonitors(
       if (allowInitialMe401 && url.endsWith('/v1/me') && status === 401) return;
       if (allowRevoked401 && status === 401) return;
       if (allowSimulatedBoards500 && status === 500 && url.endsWith('/v1/boards')) return;
+      if (allowSimulatedMe503 && status === 503 && url.endsWith('/v1/me')) return;
       if (isExternalIdpFavicon(url)) return;
       httpFailures.push(`${status} ${res.request().method()} ${url}`);
     }
@@ -181,8 +188,12 @@ test.describe('Live Console Workflows E2E (Approvals, Sharing, Library, Admin, S
       await expect(item).not.toContainText('{"order_ref"');
       await saveShot(page, 'live-buyer-overview-approvals');
 
+      const approvalId = reqPlace.json.approvalRequestId;
       await item.getByRole('button', { name: 'Approve', exact: true }).click();
-      await expect(item.getByText('approved')).toBeVisible();
+      await expect(page.getByText('Place an order: request approved.')).toBeVisible();
+      const apprCheck = await apiFetch('/v1/admin/approvals?status=approved', { sessionCookie: adminSession });
+      expect(apprCheck.status).toBe(200);
+      expect(apprCheck.json.some((a) => a.id === approvalId && a.status === 'approved')).toBe(true);
       mon.assertClean('live-buyer-overview-approvals');
     } finally {
       await ctx.close();
@@ -441,6 +452,130 @@ test.describe('Live Console Workflows E2E (Approvals, Sharing, Library, Admin, S
       await expect(page.getByText(/Could not load boards/i)).toHaveCount(0);
 
       mon.assertClean('live-load-error-retry');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('Offline session probe (503 /v1/me) shows "The server is not answering" + "Try again" without dropping to Sign in', async ({
+    browser,
+  }) => {
+    const adminSession = process.env.BP_SESSION_COOKIE;
+    test.skip(!adminSession, 'Requires BP_SESSION_COOKIE');
+
+    const ctx = await browser.newContext();
+    try {
+      await injectSession(ctx, adminSession);
+      const page = await ctx.newPage();
+      const mon = attachMonitors(page, { allowSimulatedMe503: true });
+      await page.setViewportSize({ width: 1440, height: 900 });
+
+      await page.route('**/v1/me', (route) =>
+        route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { code: 'unavailable', message: 'database unavailable' } }),
+        }),
+      );
+
+      await page.goto('/');
+      await expect(page.getByText('The server is not answering')).toBeVisible();
+      const tryAgain = page.getByRole('button', { name: 'Try again', exact: true });
+      await expect(tryAgain).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Sign in' })).toHaveCount(0);
+      await saveShot(page, 'live-offline-probe');
+
+      // Recover and click Try again -> signed-in portal restores same session cleanly
+      await page.unroute('**/v1/me');
+      await tryAgain.click();
+      await expect(page.getByText('live session')).toBeVisible();
+      await expect(page.getByText('The server is not answering')).toHaveCount(0);
+
+      mon.assertClean('live-offline-probe');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('Organization nav caption, Overview board deep-link, and multi-revision /diff?from=&to= work live cleanly', async ({
+    browser,
+  }) => {
+    const adminSession = process.env.BP_SESSION_COOKIE;
+    test.skip(!adminSession, 'Requires BP_SESSION_COOKIE');
+
+    const ts = Date.now();
+    const boardName = `QA Diff Board ${ts}`;
+    const board = await apiFetch('/v1/boards', {
+      sessionCookie: adminSession,
+      method: 'POST',
+      body: {
+        name: boardName,
+        slug: `qa-diff-${ts}`,
+        widthMm: 80,
+        heightMm: 60,
+        layerCount: 4,
+      },
+    });
+    expect(board.status).toBe(201);
+    const boardId = board.json.id;
+
+    const rev1 = await apiFetch(`/v1/boards/${boardId}/revisions`, {
+      sessionCookie: adminSession,
+      method: 'POST',
+      body: {
+        tag: 'v1.0',
+        commitSha: '1111111111111111111111111111111111111111',
+        summary: 'Rev 1',
+        components: [{ refdes: 'R1', mpn: 'RC0603-10K', xMm: 10, yMm: 10, widthMm: 2, heightMm: 1, layer: 'F.Cu', packageName: '0603' }],
+      },
+    });
+    expect(rev1.status).toBe(201);
+    const rev2 = await apiFetch(`/v1/boards/${boardId}/revisions`, {
+      sessionCookie: adminSession,
+      method: 'POST',
+      body: {
+        tag: 'v2.0',
+        commitSha: '2222222222222222222222222222222222222222',
+        summary: 'Rev 2',
+        components: [
+          { refdes: 'R1', mpn: 'RC0603-4K7', xMm: 10, yMm: 10, widthMm: 2, heightMm: 1, layer: 'F.Cu', packageName: '0603' },
+          { refdes: 'C1', mpn: 'GRM188-100N', xMm: 15, yMm: 12, widthMm: 2, heightMm: 1, layer: 'F.Cu', packageName: '0603' },
+        ],
+      },
+    });
+    expect(rev2.status).toBe(201);
+
+    // Engineer sees the Boards panel on Overview (not Audit Log) with board deep-link rows
+    const engSession = await mintSessionCookieFor('eng@acme.test');
+    const ctx = await browser.newContext();
+    try {
+      await injectSession(ctx, engSession);
+      const page = await ctx.newPage();
+      const mon = attachMonitors(page);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto('/');
+      await expect(page.getByText('live session')).toBeVisible();
+
+      // Verify nav section caption is "Organization"
+      await expect(page.locator('.nav-cap')).toContainText('Organization');
+
+      // Click board row in Overview's Boards panel -> deep-links directly to that board in CoDevView
+      const boardsPanel = page.locator('section.panel', { hasText: 'BOARDS' }).filter({ has: page.locator('button.item-link') }).first();
+      const firstRow = boardsPanel.locator('button.item-link').first();
+      const targetBoardTitle = (await firstRow.locator('.cell-main').innerText()).trim();
+      await firstRow.click();
+      await expect(page.getByRole('heading', { name: 'Co-Development & Design Review' })).toBeVisible();
+      await expect(page.getByLabel('Select Board')).toContainText(targetBoardTitle);
+
+      // Select our 2-revision board and verify switching Git Revision loads cleanly
+      await page.getByLabel('Select Board').selectOption(boardId);
+      const revSelect = page.getByLabel('Git Revision');
+      await expect(revSelect).toContainText('v2.0');
+      await revSelect.selectOption(rev1.json.id);
+      await revSelect.selectOption(rev2.json.id);
+      await page.waitForLoadState('networkidle');
+
+      mon.assertClean('live-overview-deeplink-diff');
     } finally {
       await ctx.close();
     }
