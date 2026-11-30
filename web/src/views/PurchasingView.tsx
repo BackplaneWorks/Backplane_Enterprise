@@ -82,23 +82,18 @@ export const PurchasingView: React.FC = () => {
     const alt = line.alternates.find((a) => a.mpn === altMpn);
     if (!alt) return;
     try {
-      if (!sandboxMode) {
-        await api.swapBomAlternate(line.id, altMpn);
-      }
-      setBomLines((prev) =>
-        prev.map((item) =>
-          item.id === line.id
-            ? {
-                ...item,
-                mpn: alt.mpn,
-                manufacturer: alt.manufacturer,
-                unitPriceUsd: alt.unitPriceUsd,
-                fabStockQty: alt.fabStockQty,
-                lifecycle: 'Released',
-              }
-            : item,
-        ),
-      );
+      // Live: take the line the server returns (its lifecycle, stock and price), not a local guess.
+      const swapped: BomLine = sandboxMode
+        ? {
+            ...line,
+            mpn: alt.mpn,
+            manufacturer: alt.manufacturer,
+            unitPriceUsd: alt.unitPriceUsd,
+            fabStockQty: alt.fabStockQty,
+            lifecycle: 'Released',
+          }
+        : await api.swapBomAlternate(line.id, altMpn);
+      setBomLines((prev) => prev.map((item) => (item.id === line.id ? { ...item, ...swapped } : item)));
       setAlternatesLineId(null);
       recordAudit('bom.alternate.swapped', `${line.mpn} -> ${alt.mpn}`);
       notify('success', `Swapped ${line.refdes.join(', ')} to ${alt.mpn}.`);
@@ -197,17 +192,19 @@ export const PurchasingView: React.FC = () => {
     if (!evt || !evt.proposedState) return;
     const nextState = evt.proposedState;
     try {
-      if (!sandboxMode) {
-        await api.applyEmailStatus(eventId);
-      }
+      const applied = sandboxMode ? null : await api.applyEmailStatus(eventId);
       setOrderEmails((prev) =>
         prev.map((e) => (e.id === eventId ? { ...e, applied: true } : e)),
       );
       setOrders((prev) =>
         prev.map((o) =>
-          o.orderNumber === evt.orderNumber
-            ? { ...o, state: nextState, updatedAt: 'just now' }
-            : o,
+          applied
+            ? o.id === applied.id
+              ? applied
+              : o
+            : o.orderNumber === evt.orderNumber
+              ? { ...o, state: nextState, updatedAt: 'just now' }
+              : o,
         ),
       );
       recordAudit('mail.status.applied', `${evt.orderNumber} -> ${nextState}`);

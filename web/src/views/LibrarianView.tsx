@@ -62,16 +62,13 @@ export const LibrarianView: React.FC = () => {
 
   const handleTransition = async (part: LibraryPart, nextLifecycle: PartLifecycle) => {
     try {
-      if (!sandboxMode) {
-        await api.updatePartLifecycle(part.id, nextLifecycle);
-      }
-      setParts((prev) =>
-        prev.map((p) =>
-          p.id === part.id ? { ...p, lifecycle: nextLifecycle, updatedAt: 'just now' } : p,
-        ),
-      );
+      // Live: the server's part is the truth (its lifecycle and timestamp), not a local guess.
+      const updated = sandboxMode
+        ? { ...part, lifecycle: nextLifecycle, updatedAt: 'just now' }
+        : await api.updatePartLifecycle(part.id, nextLifecycle);
+      setParts((prev) => prev.map((p) => (p.id === part.id ? { ...p, ...updated } : p)));
       recordAudit('librarian.part.lifecycle', `${part.mpn} -> ${nextLifecycle}`);
-      notify('success', `${part.mpn} moved to ${nextLifecycle}.`);
+      notify('success', `${part.mpn} moved to ${updated.lifecycle}.`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Lifecycle update failed');
     }
