@@ -1,40 +1,14 @@
 //! SSRF-safe external URL validation for datasheet links and `backplane://open-kicad` deep links.
 
-use bp_ent_core::{Error, Result};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use bp_ent_core::{safehttp, Error, Result};
+use std::net::IpAddr;
 use url::Url;
 
-fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        // CGNAT 100.64.0.0/10
-        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
-        // Benchmarking 198.18.0.0/15
-        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-}
-
-fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_blocked_ipv4(v4);
-    }
-    let segs = ip.segments();
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // Unique Local Addresses fc00::/7
-        || (segs[0] & 0xfe00) == 0xfc00
-        // Link-local fe80::/10
-        || (segs[0] & 0xffc0) == 0xfe80
-}
-
 fn is_blocked_host(host: &str) -> bool {
-    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let lower = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if lower.is_empty()
         || lower == "localhost"
         || lower.ends_with(".localhost")
@@ -46,10 +20,7 @@ fn is_blocked_host(host: &str) -> bool {
     }
 
     if let Ok(ip) = lower.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_blocked_ipv4(v4),
-            IpAddr::V6(v6) => is_blocked_ipv6(v6),
-        };
+        return safehttp::is_blocked(ip, false);
     }
 
     false
@@ -151,6 +122,10 @@ mod tests {
             "https://[::1]/ds.pdf",
             "https://[fe80::1]/ds.pdf",
             "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://localhost./ds.pdf",
+            "https://[64:ff9b::169.254.169.254]/ds.pdf",
+            "https://[fd00:ec2::254]/ds.pdf",
+            "https://[::169.254.169.254]/ds.pdf",
         ] {
             assert!(validate_public_https_url(bad).is_err(), "expected rejection for {bad}");
         }

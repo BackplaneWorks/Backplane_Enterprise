@@ -61,18 +61,38 @@ pub fn is_blocked(ip: IpAddr, allow_private: bool) -> bool {
                 let v4 = Ipv4Addr::new((seg[6] >> 8) as u8, seg[6] as u8, (seg[7] >> 8) as u8, seg[7] as u8);
                 return blocked_v4(v4, allow_private);
             }
+            // RFC 8215 local-use NAT64 (64:ff9b:1::/48)
+            if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1 {
+                let v4 = Ipv4Addr::new((seg[6] >> 8) as u8, seg[6] as u8, (seg[7] >> 8) as u8, seg[7] as u8);
+                return !allow_private || blocked_v4(v4, allow_private);
+            }
+            // RFC 2765 IPv4-translated (::ffff:0:0/96)
+            if seg[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+                let v4 = Ipv4Addr::new((seg[6] >> 8) as u8, seg[6] as u8, (seg[7] >> 8) as u8, seg[7] as u8);
+                return blocked_v4(v4, allow_private);
+            }
             if seg[0] == 0x2002 {
                 let v4 = Ipv4Addr::new((seg[1] >> 8) as u8, seg[1] as u8, (seg[2] >> 8) as u8, seg[2] as u8);
                 return blocked_v4(v4, allow_private);
             }
+            // Teredo (2001::/32): XOR-obfuscated client IPv4 in low 32 bits.
+            if seg[0] == 0x2001 && seg[1] == 0 {
+                let hi = !seg[6];
+                let lo = !seg[7];
+                let v4 = Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+                return !allow_private || blocked_v4(v4, allow_private);
+            }
+            let ipv4_compat = seg[0..6] == [0, 0, 0, 0, 0, 0];
             let always = v6.is_unspecified()
                 || v6.is_multicast()
+                || (ipv4_compat && !v6.is_loopback())
                 || (seg[0] & 0xffc0) == 0xfe80 // link-local
                 || v6 == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254); // AWS IMDS
             let private = v6.is_loopback()
                 || (seg[0] & 0xfe00) == 0xfc00 // unique local
                 || (seg[0] == 0x2001 && seg[1] == 0xdb8) // documentation
-                || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0); // v4-compatible
+                || (seg[0] == 0x2001 && seg[1] == 2 && seg[2] == 0) // benchmarking 2001:2::/48
+                || (seg[0] == 0x0100 && seg[1..4] == [0, 0, 0]); // discard-only 100::/64
             always || (!allow_private && private)
         }
     }
@@ -206,8 +226,9 @@ mod tests {
             "127.0.0.1", "10.0.0.5", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254",
             "169.254.170.2", "100.64.0.1", "0.0.0.0", "0.1.2.3", "224.0.0.1", "255.255.255.255", "240.0.0.1",
             "198.18.0.1", "192.0.0.1", "::1", "::", "fe80::1", "fc00::1", "fd00:ec2::254", "ff02::1",
-            "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.1", "64:ff9b::a9fe:a9fe",
-            "2002:7f00:1::1", "::7f00:1",
+            "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:0:169.254.169.254", "::ffff:10.0.0.1",
+            "64:ff9b::a9fe:a9fe", "64:ff9b:1::169.254.169.254", "2002:7f00:1::1", "::7f00:1",
+            "::169.254.169.254", "2001:0:4136:e378:8000:63bf:5601:5601", "100::1", "2001:2::1", "2001::1",
         ] {
             assert!(blocked(ip), "{ip} should be blocked");
         }
@@ -228,6 +249,10 @@ mod tests {
         assert!(!p("fd12::1"));
         assert!(p("169.254.169.254"));
         assert!(p("::ffff:169.254.169.254"));
+        assert!(p("::ffff:0:169.254.169.254"));
+        assert!(p("::169.254.169.254"));
+        assert!(p("64:ff9b:1::169.254.169.254"));
+        assert!(p("2001:0:4136:e378:8000:63bf:5601:5601"));
         assert!(p("fd00:ec2::254"));
         assert!(p("fe80::1"));
         assert!(p("0.0.0.0"));

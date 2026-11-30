@@ -46,7 +46,7 @@ fn assert_private_no_store(headers: &axum::http::HeaderMap) {
     );
     assert_eq!(
         headers.get(header::VARY).and_then(|v| v.to_str().ok()),
-        Some("Authorization")
+        Some("Authorization, Cookie")
     );
     assert_eq!(
         headers
