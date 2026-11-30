@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/endpoints';
 import { BoardViewport, type ViewportMode } from '../components/BoardViewport';
 import { useSession } from '../context/SessionContext';
@@ -8,6 +8,8 @@ import { canAccessTab, hasPermission } from '../lib/rbac';
 import { buildKiCadDeepLink } from '../lib/safeUrl';
 import type { EcoStatus } from '../types/domain';
 import { NewBoardPanel } from './codev/NewBoardPanel';
+import { RevisionFiles } from './codev/RevisionFiles';
+import { artifactUrl, listArtifacts, releaseRevision, type RevisionArtifact } from './codev/artifacts';
 
 const ECO_TONE: Record<EcoStatus, Tone> = {
   draft: 'plain',
@@ -34,7 +36,7 @@ const ECO_NEXT: Record<EcoStatus, Array<{ to: EcoStatus; label: string; decides?
 const MODES: Array<[ViewportMode, string]> = [
   ['pcb', 'PCB Layout'],
   ['schematic', 'Schematic'],
-  ['3d', '3D Iso'],
+  ['files', 'CAD & files'],
 ];
 
 const LAYERS = ['F.Cu', 'B.Cu', 'F.SilkS', 'Edge.Cuts'] as const;
@@ -61,6 +63,45 @@ export const CoDevView: React.FC = () => {
   const board = boards.find((b) => b.id === selectedBoardId) ?? boards[0];
   const [selectedRevisionId, setSelectedRevisionId] = useState(board?.revisions[0]?.id ?? '');
 
+  // The selected revision's design files (renders, models, gerbers). Sandbox boards have none to fetch.
+  const revisionForFiles = board ? (board.revisions.find((r) => r.id === selectedRevisionId) ?? board.revisions[0]) : undefined;
+  const filesBoardId = board?.id ?? '';
+  const filesRevisionId = revisionForFiles?.id ?? '';
+  // Keyed by revision: a list fetched for another board is never applied to this one.
+  const filesKey = `${filesBoardId}:${filesRevisionId}`;
+  const [artifactStore, setArtifactStore] = useState<{ key: string; list: RevisionArtifact[] }>({ key: '', list: [] });
+  const artifacts = artifactStore.key === filesKey ? artifactStore.list : [];
+  const [artifactsState, setArtifactsState] = useState<{ loading: boolean; error: string | null }>({
+    loading: false,
+    error: null,
+  });
+  const [artifactsTick, setArtifactsTick] = useState(0);
+  const reloadArtifacts = useCallback(() => setArtifactsTick((n) => n + 1), []);
+  useEffect(() => {
+    if (sandboxMode || !filesBoardId || !filesRevisionId) {
+      setArtifactStore({ key: '', list: [] });
+      setArtifactsState({ loading: false, error: null });
+      return;
+    }
+    let live = true;
+    setArtifactsState({ loading: true, error: null });
+    listArtifacts(filesBoardId, filesRevisionId).then(
+      (list) => {
+        if (!live) return;
+        setArtifactStore({ key: `${filesBoardId}:${filesRevisionId}`, list });
+        setArtifactsState({ loading: false, error: null });
+      },
+      (err: unknown) => {
+        if (!live) return;
+        setArtifactStore({ key: '', list: [] });
+        setArtifactsState({ loading: false, error: err instanceof Error ? err.message : 'request failed' });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [sandboxMode, filesBoardId, filesRevisionId, artifactsTick]);
+
   if (!principal) return null;
 
   if (!board) {
@@ -70,7 +111,7 @@ export const CoDevView: React.FC = () => {
           num="01"
           eyebrow="Boards"
           title="Co-Development & Design Review"
-          sub="Inspect layout, schematic and 3D views in the browser, pin review comments to coordinates, read revision diffs and run ECOs without a local KiCad."
+          sub="Review KiCad renders and placement in the browser, pin comments to coordinates, keep each revision's CAD files, read diffs and run ECOs without a local KiCad."
         />
         {creatingBoard && (
           <NewBoardPanel
@@ -249,13 +290,40 @@ export const CoDevView: React.FC = () => {
 
   const openCount = board.comments.filter((c) => !c.resolved).length;
 
+  // The render for the view on screen: the active layer's own SVG when one was pushed, else the board's.
+  const pcbRenders = artifacts.filter((a) => a.kind === 'pcb_svg');
+  const pcbRender = pcbRenders.find((a) => a.name === activeLayer) ?? pcbRenders.find((a) => a.name === '') ?? pcbRenders[0];
+  const schRender = artifacts.find((a) => a.kind === 'schematic_svg');
+  const shown = mode === 'schematic' ? schRender : pcbRender;
+  const renderUrl = shown && currentRevision ? artifactUrl(board.id, currentRevision.id, shown.kind, shown.name) : null;
+  const isNewestRevision = !currentRevision || currentRevision.id === board.revisions[0]?.id;
+  const revisionStatus = (currentRevision as { status?: string } | undefined)?.status;
+
+  const handleReleaseRevision = async () => {
+    if (!currentRevision) return;
+    try {
+      if (!sandboxMode) await releaseRevision(board.id, currentRevision.id);
+      setBoards((prev) =>
+        prev.map((b) =>
+          b.id === board.id
+            ? { ...b, revisions: b.revisions.map((r) => (r.id === currentRevision.id ? { ...r, status: 'released' } : r)) }
+            : b,
+        ),
+      );
+      recordAudit('board.revision_released', `${board.slug} ${currentRevision.tag}`);
+      notify('success', `${currentRevision.tag} released. Changes to it now go through the approval gate.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not release the revision');
+    }
+  };
+
   return (
     <>
       <PageHead
         num="01"
         eyebrow="Boards"
         title="Co-Development & Design Review"
-        sub="Inspect layout, schematic and 3D views in the browser, pin review comments to coordinates, read revision diffs and run ECOs without a local KiCad."
+        sub="Review KiCad renders and placement in the browser, pin comments to coordinates, keep each revision's CAD files, read diffs and run ECOs without a local KiCad."
       >
         <select
           aria-label="Select Board"
@@ -344,23 +412,49 @@ export const CoDevView: React.FC = () => {
               </>
             }
           >
-            <BoardViewport
-              board={board}
-              mode={mode}
-              activeLayer={activeLayer}
-              selectedCommentId={selectedCommentId}
-              onSelectComment={setSelectedCommentId}
-              onPlacePin={(coords) => {
-                if (canComment) setPendingPin(coords);
-              }}
-            />
-            <div className="panel-foot">
-              <span>
-                {board.widthMm} × {board.heightMm} mm · {board.layerCount} layers ·{' '}
-                {board.components.length} components
-              </span>
-              <span>{canComment ? 'click the canvas to pin a comment' : 'read-only'}</span>
-            </div>
+            {mode === 'files' ? (
+              <RevisionFiles
+                boardId={board.id}
+                revisionId={currentRevision?.id ?? null}
+                artifacts={artifacts}
+                loading={artifactsState.loading}
+                error={artifactsState.error}
+                canWrite={canWriteBoard}
+                offline={sandboxMode}
+                onChanged={reloadArtifacts}
+                notify={notify}
+              />
+            ) : (
+              <>
+                <BoardViewport
+                  board={board}
+                  mode={mode}
+                  activeLayer={activeLayer}
+                  renderUrl={renderUrl}
+                  showPlacement={isNewestRevision}
+                  selectedCommentId={selectedCommentId}
+                  onSelectComment={setSelectedCommentId}
+                  onPlacePin={(coords) => {
+                    if (canComment) setPendingPin(coords);
+                  }}
+                  onOpenFiles={() => setMode('files')}
+                />
+                <div className="panel-foot">
+                  <span>
+                    {mode === 'schematic' ? (
+                      renderUrl ? 'schematic sheet · KiCad render' : 'no render'
+                    ) : (
+                      <>
+                        {board.widthMm > 0 && board.heightMm > 0 ? `${board.widthMm} × ${board.heightMm} mm · ` : ''}
+                        {board.layerCount} layers · {board.components.length} components ·{' '}
+                        {renderUrl ? 'KiCad render' : 'placement view'}
+                      </>
+                    )}
+                  </span>
+                  <span>{canComment ? 'click the canvas to pin a comment' : 'read-only'}</span>
+                </div>
+              </>
+            )}
           </Panel>
 
           <Panel
@@ -381,16 +475,35 @@ export const CoDevView: React.FC = () => {
             }
           >
             {currentRevision && (
-              <div className="panel-note">
-                {currentRevision.summary}
-                <span className="faint">
-                  {' '}
-                  — {currentRevision.author}, {fmtTime(currentRevision.createdAt)}
+              <div className="panel-note row">
+                <span className="grow">
+                  {currentRevision.summary || 'No summary'}
+                  <span className="faint">
+                    {' '}
+                    — {currentRevision.author}, {fmtTime(currentRevision.createdAt)}
+                  </span>
                 </span>
+                {revisionStatus === 'released' ? (
+                  <Tag tone="ok">released</Tag>
+                ) : (
+                  canWriteBoard && (
+                    <button type="button" className="btn btn-sm" onClick={() => void handleReleaseRevision()}>
+                      Release revision
+                    </button>
+                  )
+                )}
               </div>
             )}
-            {board.diffs.length === 0 ? (
-              <Empty title="No changes against the previous revision" variant="compact" />
+            {board.revisions.length === 0 && (
+              <Empty title="No revisions pushed" variant="compact">
+                Push the first revision from Backplane or from KiCad on a Boat VM.
+              </Empty>
+            )}
+            {board.revisions.length === 0 ? null : board.diffs.length === 0 ? (
+              <Empty
+                title={board.revisions.length === 1 ? 'First revision: nothing to compare yet' : 'No changes against the previous revision'}
+                variant="compact"
+              />
             ) : (
               <div className="tbl-wrap">
                 <table className="tbl">
