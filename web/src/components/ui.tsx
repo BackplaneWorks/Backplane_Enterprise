@@ -225,8 +225,8 @@ export const Stat: React.FC<StatProps> = ({ label, value, sub, tone, onClick }) 
 };
 
 interface PageHeadProps {
-  num: string;
-  eyebrow: string;
+  num?: string;
+  eyebrow?: string;
   title: string;
   sub?: React.ReactNode;
   children?: React.ReactNode;
@@ -235,10 +235,12 @@ interface PageHeadProps {
 export const PageHead: React.FC<PageHeadProps> = ({ num, eyebrow, title, sub, children }) => (
   <header className="page-head">
     <div>
-      <div className="eyebrow">
-        <span className="eyebrow-num">{num}</span>
-        {eyebrow}
-      </div>
+      {eyebrow && (
+        <div className="eyebrow">
+          {num && <span className="eyebrow-num">{num}</span>}
+          {eyebrow}
+        </div>
+      )}
       <h1 className="page-title">{title}</h1>
       {sub && <p className="page-sub">{sub}</p>}
     </div>

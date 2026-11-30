@@ -307,11 +307,11 @@ test.describe('Live RBAC Matrix, ECO Four-Eyes & Dark-Theme Full-App Audit (Zero
       const nav = page.locator('nav.nav');
       const tabs = [
         { buttonName: /^Overview/i, heading: null, shot: 'live-dark-overview' },
-        { buttonName: /^Boards & Review/i, heading: /Co-Development & Design Review/i, shot: 'live-dark-boards' },
-        { buttonName: /^Library/i, heading: /Private KiCad HTTP Library/i, shot: 'live-dark-library' },
-        { buttonName: /^Orders/i, heading: /Purchasing, BOM/i, shot: 'live-dark-orders' },
-        { buttonName: /^Workspace/i, heading: /Agents, Machines & Secrets/i, shot: null },
-        { buttonName: /^Admin/i, heading: /Enterprise Admin Console/i, shot: 'live-dark-admin' },
+        { buttonName: /^Boards & Review/i, heading: /^Boards & Review$/i, shot: 'live-dark-boards' },
+        { buttonName: /^Library/i, heading: /^Part Library$/i, shot: 'live-dark-library' },
+        { buttonName: /^Orders/i, heading: /^Orders & BOM$/i, shot: 'live-dark-orders' },
+        { buttonName: /^Workspace/i, heading: /^Workspace$/i, shot: null },
+        { buttonName: /^Admin/i, heading: /^Admin$/i, shot: 'live-dark-admin' },
       ];
 
       for (const tab of tabs) {
@@ -356,12 +356,11 @@ test.describe('Live RBAC Matrix, ECO Four-Eyes & Dark-Theme Full-App Audit (Zero
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto('/#/admin');
       await expect(page.getByText('live session')).toBeVisible();
-      await expect(page.getByRole('heading', { name: /Enterprise Admin Console/i })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Admin' })).toBeVisible();
 
       // 1. Boat VMs sub-tab
       await page.getByRole('tab', { name: 'Boat VMs', exact: true }).click();
       await expect(page.getByRole('heading', { name: 'Managed VM fleet' })).toBeVisible();
-      await expect(page.getByText(/outbound mTLS relay/i)).toBeVisible();
       await assertNoHorizontalOverflow(page, 'admin-boat-vms');
       await saveShot(page, 'live-admin-boat-vms');
 

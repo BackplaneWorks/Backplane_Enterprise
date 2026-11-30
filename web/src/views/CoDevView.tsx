@@ -140,12 +140,7 @@ export const CoDevView: React.FC = () => {
   if (!board) {
     return (
       <>
-        <PageHead
-          num="01"
-          eyebrow="Boards"
-          title="Co-Development & Design Review"
-          sub="Review KiCad renders and placement in the browser, pin comments to coordinates, keep each revision's CAD files, read diffs and run ECOs without a local KiCad."
-        />
+        <PageHead title="Boards & Review" />
         {creatingBoard && (
           <NewBoardPanel
             onCancel={() => setCreatingBoard(false)}
@@ -157,7 +152,7 @@ export const CoDevView: React.FC = () => {
         )}
         <section className="panel">
           <Empty
-            title="No boards in this organization yet"
+            title="No boards yet"
             icon="board"
             variant="canvas"
             actions={
@@ -169,7 +164,7 @@ export const CoDevView: React.FC = () => {
                 )}
                 {canAccessTab(principal, 'librarian') && (
                   <button type="button" className="btn" onClick={() => navigate('librarian')}>
-                    Set up the part library
+                    Part library
                   </button>
                 )}
                 {canAccessTab(principal, 'admin') && (
@@ -180,8 +175,7 @@ export const CoDevView: React.FC = () => {
               </>
             }
           >
-            A board shows up here when its first revision is pushed from Backplane or from KiCad on
-            a Boat VM. Reviewers can then drop pin comments on the layout and open ECOs against it.
+            Push a revision from Backplane or KiCad to start reviewing.
           </Empty>
         </section>
       </>
@@ -374,12 +368,7 @@ export const CoDevView: React.FC = () => {
 
   return (
     <>
-      <PageHead
-        num="01"
-        eyebrow="Boards"
-        title="Co-Development & Design Review"
-        sub="Review KiCad renders and placement in the browser, pin comments to coordinates, keep each revision's CAD files, read diffs and run ECOs without a local KiCad."
-      >
+      <PageHead title="Boards & Review">
         <select
           aria-label="Select Board"
           className="select auto"
@@ -404,7 +393,7 @@ export const CoDevView: React.FC = () => {
             role="switch"
             aria-checked={sharedExternally}
             className="switch"
-            title="External reviewers (a contract manufacturer, a customer) see only boards shared with them."
+            title="External reviewers see only boards shared with them."
             onClick={() => void handleToggleShare()}
           >
             {sharedExternally ? 'Shared with reviewers' : 'Internal only'}
@@ -423,7 +412,7 @@ export const CoDevView: React.FC = () => {
           value={kicadTarget}
           onChange={(e) => setKicadTarget(e.target.value as 'local' | 'boat_vm')}
         >
-          <option value="boat_vm">Boat VM (Zero-Tailscale)</option>
+          <option value="boat_vm">Boat VM</option>
           <option value="local">Local KiCad</option>
         </select>
 
@@ -565,7 +554,7 @@ export const CoDevView: React.FC = () => {
             )}
             {board.revisions.length === 0 && (
               <Empty title="No revisions pushed" variant="compact">
-                Push the first revision from Backplane or from KiCad on a Boat VM.
+                Push a revision from Backplane or KiCad.
               </Empty>
             )}
             {diffKey && !sandboxMode && olderDiff.key === diffKey && olderDiff.error && (
@@ -652,9 +641,7 @@ export const CoDevView: React.FC = () => {
 
             {board.comments.length === 0 && !pendingPin ? (
               <Empty title="No review comments" variant="compact">
-                {canComment
-                  ? 'Click anywhere on the board to pin the first comment to a coordinate or refdes.'
-                  : 'Nothing has been flagged on this board.'}
+                {canComment ? 'Click the canvas to pin a comment.' : 'No comments yet.'}
               </Empty>
             ) : (
               board.comments.map((cmt, idx) => (
@@ -697,9 +684,7 @@ export const CoDevView: React.FC = () => {
           <Panel title="Engineering change orders" meta={board.ecos.length || undefined}>
             {board.ecos.length === 0 && (
               <Empty title="No ECOs on this board" variant="compact">
-                {canWriteBoard
-                  ? 'Open one below to put a change through engineering review.'
-                  : 'Changes under review are listed here.'}
+                {canWriteBoard ? 'Open an ECO below.' : 'No ECOs yet.'}
               </Empty>
             )}
             {board.ecos.map((eco) => (
@@ -720,7 +705,7 @@ export const CoDevView: React.FC = () => {
                           type="button"
                           className={`btn btn-sm${step.primary ? ' btn-primary' : ''}`}
                           disabled={ownChange}
-                          title={ownChange ? 'Four eyes: someone other than the author decides.' : undefined}
+                          title={ownChange ? 'Another reviewer must approve.' : undefined}
                           onClick={() => void handleTransitionEco(eco.id, eco.code, step.to)}
                         >
                           {step.label}

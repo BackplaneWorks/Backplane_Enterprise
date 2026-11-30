@@ -81,11 +81,11 @@ export const LoginView: React.FC = () => {
   };
 
   const sandboxRoles: Array<{ role: Role; label: string; desc: string }> = [
-    { role: 'engineer', label: 'Engineer', desc: 'Co-Dev, pin comments, diffs, ECOs, Boat VM' },
-    { role: 'librarian', label: 'Librarian', desc: 'Parts, lifecycle, IPC-7351, .kicad_httplib' },
-    { role: 'purchasing', label: 'Purchasing', desc: 'BOM, alternates, RFQ, encrypted orders' },
-    { role: 'org_admin', label: 'Org Admin', desc: 'SSO/RBAC, Boat VMs, ZDR, gates, KMS, Stripe' },
-    { role: 'external_reviewer', label: 'CM / Reviewer', desc: 'Read-only board review & pin comments' },
+    { role: 'engineer', label: 'Engineer', desc: 'Boards, comments, diffs, ECOs' },
+    { role: 'librarian', label: 'Librarian', desc: 'Parts, footprints, KiCad library' },
+    { role: 'purchasing', label: 'Purchasing', desc: 'BOM, alternates, RFQ, orders' },
+    { role: 'org_admin', label: 'Org Admin', desc: 'Members, SSO, VMs, policy, billing' },
+    { role: 'external_reviewer', label: 'CM / Reviewer', desc: 'Read-only board review & comments' },
   ];
 
   const hasDiscovered = discoveredProviders !== null && discoveredProviders.length > 0;
@@ -103,35 +103,12 @@ export const LoginView: React.FC = () => {
           <h1 className="login-headline">
             One workspace for agents, boards, parts and <em>orders</em>.
           </h1>
-          <p className="login-lede">
-            Your team&apos;s Backplane in one place: shared agents and Boat machines, KiCad and
-            SolidCraft review in the browser, a private part library for every seat, and orders with
-            approvals on a hash-chained audit trail.
-          </p>
         </div>
-
-        <dl className="login-spec">
-          <dt>Session</dt>
-          <dd>HttpOnly cookie, CSRF header on every write</dd>
-          <dt>Tenancy</dt>
-          <dd>Postgres row-level security per organization</dd>
-          <dt>Keys</dt>
-          <dd>Per-tenant KMS envelope, AES-256-GCM</dd>
-          <dt>Relay</dt>
-          <dd>Outbound mTLS to Boat VMs, certs ≤ 24 h</dd>
-          <dt>Library</dt>
-          <dd>kicad_httplib v1, scoped bearer tokens</dd>
-          <dt>Vault</dt>
-          <dd>Write-only secrets, every reveal audited</dd>
-        </dl>
       </section>
 
       <section className="login-form">
         <div className="login-box">
-          <div>
-            <h2 className="login-title">Sign in</h2>
-            <p className="dim prose">Use your organization&apos;s identity provider.</p>
-          </div>
+          <h2 className="login-title">Sign in</h2>
 
           <form
             className="field"
@@ -158,8 +135,7 @@ export const LoginView: React.FC = () => {
             </div>
             {lookedUpSlug && !hasDiscovered && (
               <span className="field-hint">
-                No identity providers are published for <span className="mono">{lookedUpSlug}</span>
-                . The standard options below still work once an admin configures one.
+                No identity providers configured for <span className="mono">{lookedUpSlug}</span>.
               </span>
             )}
           </form>
@@ -246,12 +222,9 @@ export const LoginView: React.FC = () => {
           {sandboxEnabled && (
             <section className="panel">
               <header className="panel-head">
-                <h3 className="panel-title">Sandbox role preview</h3>
+                <h3 className="panel-title">Sandbox preview</h3>
                 <Tag tone="warn">demo data</Tag>
               </header>
-              <div className="panel-note">
-                Explore each role with synthetic data. Nothing is sent to a backend.
-              </div>
               <div>
                 {sandboxRoles.map((item) => (
                   <button
@@ -272,7 +245,7 @@ export const LoginView: React.FC = () => {
           )}
 
           <div className="login-foot">
-            <span>SSO only · no passwords stored</span>
+            <span />
             <ThemeSwitch />
           </div>
         </div>

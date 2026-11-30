@@ -161,9 +161,7 @@ export const LlmPolicySection: React.FC = () => {
         }
       >
         <div className="panel-note">
-          With ZDR-only on, agents may route only to providers you have marked as under a
-          zero-data-retention contract. Turn it on if your organization&apos;s own provider agreement
-          requires it.
+          Restrict agents to providers with a zero-data-retention contract.
         </div>
         <dl className="kv flush wide">
           <dt>Zero data retention</dt>
@@ -237,7 +235,7 @@ export const LlmPolicySection: React.FC = () => {
       <Panel title="Provider allowlist" meta={llmPolicy.providers.length || undefined}>
         {llmPolicy.providers.length === 0 ? (
           <Empty title="No providers allowed" variant="compact">
-            Add a model below to start an allowlist. Until then agents cannot call any LLM.
+            Add a model below to allow LLM access.
           </Empty>
         ) : (
           <div className="tbl-wrap">

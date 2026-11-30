@@ -207,9 +207,7 @@ export const BotsSection: React.FC = () => {
       }
     >
       <div className="panel-note">
-        Agents your org publishes. They appear in everyone’s desktop app and on their Boats, run on a
-        model the LLM policy allows, and use vault secrets by name. External MCP servers need a second
-        person’s approval.
+        Team agents available in the desktop app and on Boats.
       </div>
 
       {editing !== null && (
@@ -239,7 +237,7 @@ export const BotsSection: React.FC = () => {
                 onChange={(e) => patch({ handle: e.target.value })}
               />
               <span className="field-hint">
-                {editing === 'new' ? 'How people address it: @handle. Cannot be changed later.' : 'Fixed once published.'}
+                {editing === 'new' ? 'Used as @handle. Cannot be changed later.' : 'Cannot be changed.'}
               </span>
             </label>
             <label className="field">
@@ -276,7 +274,7 @@ export const BotsSection: React.FC = () => {
                 value={draft.model}
                 onChange={(e) => patch({ model: e.target.value })}
               />
-              <span className="field-hint">Must be allowed by the org LLM policy, now and whenever the bot runs.</span>
+              <span className="field-hint">Must match the org LLM policy.</span>
             </label>
           </div>
 
@@ -323,10 +321,8 @@ export const BotsSection: React.FC = () => {
                 onChange={(e) => setServers(e.target.value)}
               />
               <span className="field-hint">
-                One https URL per line.{' '}
-                {serverCount > 0 && !llmPolicy.allowExternalMcp
-                  ? 'Saving opens an approval request; the bot stays hidden until someone else approves.'
-                  : 'Leave empty to use built-in tools only.'}
+                One https URL per line.
+                {serverCount > 0 && !llmPolicy.allowExternalMcp ? ' Requires approval.' : ''}
               </span>
             </label>
             <label className="field">
@@ -338,7 +334,7 @@ export const BotsSection: React.FC = () => {
                 value={secretNames}
                 onChange={(e) => setSecretNames(e.target.value)}
               />
-              <span className="field-hint">Names of org secrets the bot looks up when it runs. They must exist.</span>
+              <span className="field-hint">Comma-separated org secret names.</span>
             </label>
           </div>
 
@@ -346,7 +342,7 @@ export const BotsSection: React.FC = () => {
             legend="Available to"
             value={draft.allowedRoles}
             onChange={(allowedRoles) => patch({ allowedRoles })}
-            hint="Leave all unticked to offer it to everyone who may use LLMs."
+            hint="Leave empty to allow all members."
           />
 
           {formError && (
@@ -383,8 +379,8 @@ export const BotsSection: React.FC = () => {
             }
           >
             {canManage
-              ? 'Publish a reviewer, a BOM buyer or a release checker once, and the whole team gets it.'
-              : 'When your org publishes a bot for your role, it shows up here and in your desktop app.'}
+              ? 'Publish a bot to share it with your team.'
+              : 'Published bots appear here and in the desktop app.'}
           </Empty>
         )
       ) : (
@@ -487,15 +483,13 @@ export const BotsSection: React.FC = () => {
                         <td colSpan={canManage ? 6 : 5}>
                           {bot.policyBlocked ? (
                             <div className="note error">
-                              Hidden from members: {bot.policyBlocked}. Edit the bot to use an allowed model, or
-                              change the LLM policy.
+                              Hidden from members: {bot.policyBlocked}.
                             </div>
                           ) : (
                             <div className="note warn between">
                               <span>
-                                Hidden from members until its external MCP servers are approved:{' '}
-                                <span className="mono">{bot.mcpServers.join(', ')}</span>. The person who asked
-                                cannot approve their own request.
+                                Pending approval for external MCP servers:{' '}
+                                <span className="mono">{bot.mcpServers.join(', ')}</span>.
                               </span>
                               {seesApprovals && (
                                 <button type="button" className="btn btn-sm" onClick={() => navigate('admin', 'gates')}>

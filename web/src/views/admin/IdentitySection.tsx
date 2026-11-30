@@ -317,7 +317,7 @@ export const IdentitySection: React.FC = () => {
                     value={clientSecret}
                     onChange={(e) => setClientSecret(e.target.value)}
                   />
-                  <span className="field-hint">Write-only: sealed with the tenant key, never shown again.</span>
+                  <span className="field-hint">Encrypted at rest, never shown again.</span>
                 </label>
               </div>
             ) : (
@@ -359,7 +359,7 @@ export const IdentitySection: React.FC = () => {
                   value={domains}
                   onChange={(e) => setDomains(e.target.value)}
                 />
-                <span className="field-hint">Only addresses at these domains may sign in through this provider.</span>
+                <span className="field-hint">Only these domains can sign in.</span>
               </label>
               <label className="field">
                 <span className="field-cap">New members</span>
@@ -411,8 +411,7 @@ export const IdentitySection: React.FC = () => {
                 </button>
               }
             >
-              Members sign in through your IdP: Google Workspace, Microsoft Entra ID, any OIDC issuer or
-              SAML 2.0. There are no passwords to manage here.
+              Configure Google Workspace, Entra ID, OIDC, or SAML 2.0.
             </Empty>
           )
         ) : (
@@ -521,7 +520,7 @@ export const IdentitySection: React.FC = () => {
                 Cancel
               </button>
               <span className="field-hint">
-                No e-mail is sent: the address is pre-approved and becomes active on its first SSO sign-in.
+                Pre-approves this email for SSO sign-in.
               </span>
             </div>
           </form>
@@ -530,7 +529,7 @@ export const IdentitySection: React.FC = () => {
         {users.length === 0 ? (
           !inviting && (
             <Empty title="No members" icon="people" variant="compact">
-              Invite a member, or let a provider admit people on their first SSO sign-in.
+              Invite a member or enable auto-join on an identity provider.
             </Empty>
           )
         ) : (

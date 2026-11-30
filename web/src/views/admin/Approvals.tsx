@@ -72,7 +72,7 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
     <Panel title={title} meta={`${pendingCount} pending`}>
       {pendingApprovals.length === 0 ? (
         <Empty title="Queue is clear" icon="gate" variant="compact">
-          Requests that trip a gate wait here for a second person. Nobody can approve their own request.
+          Actions requiring approval appear here.
         </Empty>
       ) : (
         pendingApprovals.map((item) => {
@@ -148,7 +148,7 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
                       Reject
                     </button>
                     {item.canDecide === false && (
-                      <span className="dim sm">Four eyes: someone other than the requester decides.</span>
+                      <span className="dim sm">Another approver must decide.</span>
                     )}
                   </div>
                 ))}
@@ -225,7 +225,7 @@ export const GatesPanel: React.FC = () => {
     <Panel title="Human approval gates" meta={approvalGates.length || undefined}>
       {approvalGates.length === 0 ? (
         <Empty title="No gates defined" icon="gate" variant="compact">
-          Gates force a human sign-off before an agent or member can take a risky action.
+          Require approval before risky actions.
         </Empty>
       ) : (
         approvalGates.map((gate) => {

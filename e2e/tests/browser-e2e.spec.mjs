@@ -93,7 +93,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       await page.goto('/');
 
       await page.getByRole('button', { name: /Enter as Org Admin/i }).click();
-      await expect(page.getByRole('heading', { name: 'Enterprise Admin Console' })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Admin' })).toBeVisible();
       await expect(page.getByText(/DEMO DATA — Sandbox preview active/i)).toBeVisible();
 
       const adminTabs = [
@@ -167,7 +167,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
 
       // Engineer: Co-Dev
       await page.getByRole('button', { name: /Enter as Engineer/i }).click();
-      await expect(page.getByRole('heading', { name: 'Co-Development & Design Review' })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Boards & Review' })).toBeVisible();
       await expect(page.locator('nav.nav').getByRole('button', { name: /^Admin/i })).toHaveCount(0);
 
       await page.getByRole('button', { name: 'Schematic' }).click();
@@ -181,7 +181,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
 
       // Switch to Librarian via preview switcher
       await page.getByLabel('Preview Role Switch').selectOption('librarian');
-      await expect(page.getByRole('heading', { name: /Web Librarian/i })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Part Library' })).toBeVisible();
       await page.getByRole('button', { name: '+ New Library Part' }).click();
       await page.getByPlaceholder('RP2350A').fill('TPS62827');
       await page.getByPlaceholder('Raspberry Pi').fill('TI');
@@ -196,7 +196,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
 
       // Switch to Purchasing
       await page.getByLabel('Preview Role Switch').selectOption('purchasing');
-      await expect(page.getByRole('heading', { name: /Purchasing, BOM/i })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Orders & BOM' })).toBeVisible();
       const altBtn = page.getByRole('button', { name: /1 Alternate\(s\)/i }).first();
       if (await altBtn.isVisible()) {
         await altBtn.click();

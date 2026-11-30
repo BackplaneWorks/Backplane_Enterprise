@@ -47,7 +47,7 @@ export const RevisionFiles: React.FC<RevisionFilesProps> = ({
   if (!revisionId) {
     return (
       <Empty title="No revision yet" icon="board" variant="canvas">
-        Files attach to a revision. Push the first one from Backplane or from KiCad on a Boat VM.
+        Push a revision before attaching files.
       </Empty>
     );
   }
@@ -97,8 +97,7 @@ export const RevisionFiles: React.FC<RevisionFilesProps> = ({
         </div>
       ) : artifacts.length === 0 ? (
         <Empty title={loading ? 'Loading files…' : 'No files on this revision'} icon="board" variant="compact">
-          {!loading &&
-            'KiCad renders, gerbers and STEP or SolidCraft models pushed with a revision are kept here, sealed with the tenant key.'}
+          {!loading && 'Renders, gerbers, and STEP or SolidCraft models appear here.'}
         </Empty>
       ) : (
         <div className="tbl-wrap">

@@ -9,7 +9,7 @@ import type { BoatVm } from '../../types/domain';
 import { copyText, errText, LoadError, OneTimeValue, useLoad, useWorkspaceApi } from './shared';
 
 const TUNNEL: Record<BoatVm['tunnelState'], { tone: Tone; label: string }> = {
-  connected_mtls: { tone: 'ok', label: 'connected · mTLS' },
+  connected_mtls: { tone: 'ok', label: 'connected' },
   waking: { tone: 'warn', label: 'waking' },
   stopped: { tone: 'idle', label: 'stopped' },
 };
@@ -74,7 +74,7 @@ export const MachinesSection: React.FC = () => {
       recordAudit(`vm.${action}`, vm.name);
       notify(
         'success',
-        action === 'wake' ? `Wake requested for ${vm.name}. It connects over outbound mTLS once it is up.` : `${vm.name} stopped.`,
+        action === 'wake' ? `Wake requested for ${vm.name}.` : `${vm.name} stopped.`,
       );
     } catch (err) {
       notify('error', errText(err, `Could not ${action} the Boat`));
@@ -151,11 +151,7 @@ export const MachinesSection: React.FC = () => {
           )
         }
       >
-        <div className="panel-note">
-          A Boat is a managed Backplane machine with KiCad and SolidCraft, reached through this server’s
-          relay over outbound mTLS: no VPN, no open ports. Your desktop app links to it with the bridge
-          command below.
-        </div>
+        <div className="panel-note">Managed machines with KiCad and SolidCraft.</div>
 
         {adding && (
           <form className="panel-foot inset-form" onSubmit={(e) => void handleCreate(e)}>
@@ -180,7 +176,7 @@ export const MachinesSection: React.FC = () => {
         {boatVms.length === 0 ? (
           !adding && (
             <Empty
-              title={canManage ? 'No Boats yet' : 'No Boat is assigned to you'}
+              title={canManage ? 'No Boats yet' : 'No Boat assigned'}
               icon="vm"
               variant="compact"
               actions={
@@ -192,8 +188,8 @@ export const MachinesSection: React.FC = () => {
               }
             >
               {canManage
-                ? 'Create one, enroll the container or VM with a single-use token, and it dials in on its own.'
-                : 'An org admin assigns Boats. Once you have one it appears here with its connect command.'}
+                ? 'Create a Boat and enroll it with a single-use token.'
+                : 'Ask an admin to assign a Boat to you.'}
             </Empty>
           )
         ) : (
@@ -280,7 +276,7 @@ export const MachinesSection: React.FC = () => {
                             <OneTimeValue
                               label={`Enrollment token for ${vm.name}`}
                               value={enrollment.token}
-                              note="Single use, valid 15 minutes. Pass it to the Boat as ENROLLMENT_TOKEN together with VM_ID; it trades it for its mTLS certificate and is never needed again."
+                              note="Single-use, expires in 15 minutes. Pass as ENROLLMENT_TOKEN with VM_ID."
                               onDone={() => setEnrollment(null)}
                             />
                           </td>
@@ -302,9 +298,7 @@ export const MachinesSection: React.FC = () => {
                               </div>
                               <pre className="code">{bridgeCommand(origin, vm.id)}</pre>
                               <span className="field-hint">
-                                Runs on your workstation, loopback only. The token file holds an access token
-                                from the Access section. Then pair the two apps as usual: projects, threads
-                                and bots sync through the relay.
+                                Run on your workstation with a token from Access tokens.
                               </span>
                             </div>
                           </td>
@@ -331,16 +325,14 @@ export const MachinesSection: React.FC = () => {
         }
       >
         <div className="panel-note">
-          Phones signed in to this server get your agents’ alerts. A device belongs to one account: nobody
-          else, admins included, can see it or send to it.
+          Devices registered to your account for agent alerts. Private to you.
         </div>
         {push.error ? (
           <LoadError text={push.error} onRetry={() => void push.reload()} />
         ) : devices.length === 0 ? (
           !push.loading && (
             <Empty title="No phone registered" icon="mail" variant="compact">
-              In the Backplane iOS app open Settings → Notifications → Enterprise Push, enter this server’s
-              address and an access token, and sign in.
+              In the Backplane iOS app, open Settings → Notifications → Enterprise Push.
             </Empty>
           )
         ) : (

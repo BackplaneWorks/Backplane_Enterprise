@@ -248,9 +248,7 @@ export const SettingsSection: React.FC = () => {
           }
         >
           <div className="panel-note">
-            The desktop app and Boats back up here on their own and restore on a new machine. Settings
-            are encrypted with your org’s key; only you can read your snapshots. Credentials are refused:
-            they belong in the vault.
+            Automatic backups from the desktop app and Boats. Encrypted and private to you.
           </div>
 
           {adding && (
@@ -337,8 +335,7 @@ export const SettingsSection: React.FC = () => {
                   </button>
                 }
               >
-                Add this Enterprise server in the desktop app’s settings and it backs up on every change.
-                You can also paste an export here.
+                Connect this server in the desktop app, or paste a JSON export here.
               </Empty>
             )
           ) : (
@@ -500,8 +497,7 @@ export const SettingsSection: React.FC = () => {
         }
       >
         <div className="panel-note">
-          Defaults every member starts from. A member’s own settings win, except the locked keys: those
-          always take the org’s value.
+          Default settings for all members. Locked keys cannot be overridden.
         </div>
 
         {editingBase && (
@@ -525,7 +521,7 @@ export const SettingsSection: React.FC = () => {
                   value={baseLocked}
                   onChange={(e) => setBaseLocked(e.target.value)}
                 />
-                <span className="field-hint">Dotted paths that must be set above. Members cannot override them.</span>
+                <span className="field-hint">Dotted paths members cannot override.</span>
               </label>
               <label className="field">
                 <span className="field-cap">Note</span>
@@ -589,8 +585,8 @@ export const SettingsSection: React.FC = () => {
           !baseline.loading && (
             <Empty title="No org baseline" icon="gate" variant="compact">
               {canPublish
-                ? 'Publish defaults for the team, and lock the keys the org decides: the KiCad runtime, telemetry, the default model.'
-                : 'Your org has not published default settings. Your own settings apply as they are.'}
+                ? 'Set team defaults and lock required keys.'
+                : 'No org defaults set.'}
             </Empty>
           )
         )}

@@ -172,17 +172,7 @@ export const LibrarianView: React.FC = () => {
 
   return (
     <>
-      <PageHead
-        num="02"
-        eyebrow="Library"
-        title="Web Librarian & Private KiCad HTTP Library"
-        sub={
-          <>
-            Parametric parts, lifecycle approvals, where-used impact and IPC-7351 footprints, served
-            to KiCad over a tenant-isolated <code>.kicad_httplib</code>.
-          </>
-        }
-      >
+      <PageHead title="Part Library">
         <button type="button" className="btn" onClick={() => setHttpLibOpen(true)}>
           Generate .kicad_httplib
         </button>
@@ -190,15 +180,15 @@ export const LibrarianView: React.FC = () => {
       </PageHead>
 
       <div className="stats">
-        <Stat label="Parts" value={parts.length} sub="in this tenant" />
+        <Stat label="Parts" value={parts.length} sub="total" />
         <Stat label="Released" value={countBy('Released')} tone={countBy('Released') ? 'ok' : 'plain'} sub="orderable" />
-        <Stat label="In review" value={countBy('In Review')} sub="awaiting librarian" />
-        <Stat label="Draft" value={countBy('Draft')} sub="not yet submitted" />
+        <Stat label="In review" value={countBy('In Review')} sub="pending" />
+        <Stat label="Draft" value={countBy('Draft')} sub="in progress" />
         <Stat
           label="Obsolete"
           value={countBy('Obsolete')}
           tone={countBy('Obsolete') ? 'bad' : 'plain'}
-          sub="blocked from new designs"
+          sub="blocked"
         />
       </div>
 
@@ -217,8 +207,7 @@ export const LibrarianView: React.FC = () => {
                     placeholder={suggestedPartNumber}
                   />
                   <span className="field-hint">
-                    Your organization&apos;s own number, unique in the library. Empty takes the next one:{' '}
-                    {suggestedPartNumber}.
+                    Leave blank to use {suggestedPartNumber}.
                   </span>
                 </label>
                 <label className="field">
@@ -345,7 +334,7 @@ export const LibrarianView: React.FC = () => {
                 <button type="submit" className="btn btn-primary">
                   Save Part to Tenant Library
                 </button>
-                <span className="faint">Saved as Draft · footprint regenerates as you type</span>
+                <span className="faint">Saved as Draft</span>
               </div>
             </form>
             <div className="panel-body">
@@ -370,9 +359,7 @@ export const LibrarianView: React.FC = () => {
               </>
             }
           >
-            Add a part to generate its IPC-7351 footprint and schematic symbol. Released parts are
-            served straight into KiCad&apos;s symbol chooser for every seat in{' '}
-            {principal.tenantName}.
+            Add a part to generate its symbol and footprint for KiCad.
           </Empty>
         </section>
       ) : (
@@ -608,8 +595,7 @@ export const LibrarianView: React.FC = () => {
               ) : (
                 <Panel title="Footprint">
                   <Empty title="No IPC-7351 spec on this part" variant="compact">
-                    The part was created without land-pattern dimensions, so there is no generated
-                    footprint to preview. Its KiCad footprint field is served as stored.
+                    No land-pattern dimensions on this part.
                   </Empty>
                 </Panel>
               )}

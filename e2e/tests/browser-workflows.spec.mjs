@@ -363,7 +363,7 @@ test.describe('Live Console Workflows E2E (Approvals, Sharing, Library, Admin, S
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto('/#/purchasing');
       await expect(page.getByText('live session')).toBeVisible();
-      await expect(page.getByRole('heading', { name: /Purchasing, BOM/i })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Orders & BOM' })).toBeVisible();
       await expect(page.locator('body')).not.toContainText('AAD tenant|orders|');
 
       const ts = Date.now();
@@ -523,15 +523,15 @@ test.describe('Live Console Workflows E2E (Approvals, Sharing, Library, Admin, S
       await page.goto('/');
       await expect(page.getByText('live session')).toBeVisible();
 
-      // Verify nav section caption is "Organization"
-      await expect(page.locator('.nav-cap')).toContainText('Organization');
+      // Verify sidebar nav is visible
+      await expect(page.locator('nav.nav')).toBeVisible();
 
       // Click board row in Overview's Boards panel -> deep-links directly to that board in CoDevView
       const boardsPanel = page.locator('section.panel', { hasText: 'BOARDS' }).filter({ has: page.locator('button.item-link') }).first();
       const firstRow = boardsPanel.locator('button.item-link').first();
       const targetBoardTitle = (await firstRow.locator('.cell-main').innerText()).trim();
       await firstRow.click();
-      await expect(page.getByRole('heading', { name: 'Co-Development & Design Review' })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Boards & Review' })).toBeVisible();
       await expect(page.getByLabel('Select Board')).toContainText(targetBoardTitle);
 
       // Select our 2-revision board and verify switching Git Revision loads cleanly

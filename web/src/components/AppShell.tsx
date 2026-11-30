@@ -92,7 +92,6 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         </div>
 
         <nav className="nav">
-          <div className="nav-cap">Organization</div>
           {TABS.filter((t) => canAccessTab(principal, t.id)).map((tab) => {
             const count = counts[tab.id];
             return (
@@ -163,10 +162,10 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           <div className="top-meta">
             <span className="hide-narrow">
               {boatVms.length === 0 ? (
-                <Status tone="idle">relay · no VMs enrolled</Status>
+                <Status tone="idle">no VMs</Status>
               ) : (
                 <Status tone={connectedVmCount > 0 ? 'ok' : 'idle'}>
-                  relay · {connectedVmCount}/{boatVms.length} VMs on mTLS
+                  {connectedVmCount}/{boatVms.length} VMs online
                 </Status>
               )}
             </span>
@@ -188,8 +187,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         {sandboxMode && (
           <div className="banner" role="alert">
             <strong>
-              DEMO DATA — Sandbox preview active. Orders, KMS keys, and audit logs are synthetic and
-              not connected to a live Backplane tenant.
+              DEMO DATA — Sandbox preview active. Demo data only; not connected to a live tenant.
             </strong>
           </div>
         )}

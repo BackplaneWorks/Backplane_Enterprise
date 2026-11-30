@@ -59,12 +59,7 @@ export const WorkspaceView: React.FC<{ initialSection?: WorkspaceSection }> = ({
 
   return (
     <>
-      <PageHead
-        num="04"
-        eyebrow="Workspace"
-        title="Agents, Machines & Secrets"
-        sub="Where your team’s Backplane runs, the bots it shares, the secrets they use, and your own settings on every machine."
-      />
+      <PageHead title="Workspace" />
       <div className="tabs" role="tablist" aria-label="Workspace sections">
         {sections.map((s) => (
           <button

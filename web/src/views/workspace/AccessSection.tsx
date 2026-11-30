@@ -89,8 +89,7 @@ export const AccessSection: React.FC = () => {
       }
     >
       <div className="panel-note">
-        Access tokens sign in your desktop app, Boats, phone and scripts as you. A token can do less than
-        you, never more, and stops working when your role changes or you are suspended.
+        Tokens for the desktop app, Boats, mobile app, and scripts.
       </div>
 
       {created && (
@@ -98,7 +97,7 @@ export const AccessSection: React.FC = () => {
           <OneTimeValue
             label="New access token"
             value={created}
-            note="Shown once. Store it in the app or a 0600 file now; it cannot be read again, only revoked."
+            note="Shown once. Save it now; it cannot be viewed again."
             onDone={() => setCreated(null)}
           />
         </div>
@@ -157,8 +156,8 @@ export const AccessSection: React.FC = () => {
             )}
             <span className="field-hint">
               {limited
-                ? 'A scoped token cannot reach your settings backups or phones; give it secrets:read to use the vault.'
-                : 'Use a full token for the desktop app and Boats; narrow it for scripts and CI.'}
+                ? 'Restricted to selected scopes.'
+                : 'Full access for your role.'}
             </span>
           </fieldset>
           <div className="row">

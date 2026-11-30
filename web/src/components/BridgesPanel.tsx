@@ -165,7 +165,7 @@ export const BridgesPanel: React.FC = () => {
       setName('');
       setTargetUrl('');
       recordAudit('bridge.created', cleanName);
-      notify('success', `Bridge "${cleanName}" created with envelope-encrypted secrets.`);
+      notify('success', `Bridge "${cleanName}" created.`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to create bridge');
     }
@@ -268,8 +268,7 @@ export const BridgesPanel: React.FC = () => {
             </button>
           </div>
           <div className="prose dim">
-            Shown once in memory only (never stored in browser storage). Copy now; it cannot be
-            retrieved again.
+            Shown once. Copy now; it cannot be viewed again.
           </div>
           <pre className="code">
             {[
@@ -291,8 +290,7 @@ export const BridgesPanel: React.FC = () => {
       <Panel title="Bridges" meta={bridges.length ? `${bridges.length} configured` : undefined}>
         {bridges.length === 0 ? (
           <Empty title="No bridges yet" icon="bridge" variant="compact">
-            Connect a team channel or an external agent with the form below. Every bridge gets its
-            own signing secret and a sandboxed peer that can only read boards and leave comments.
+            Connect a team channel or external agent below.
           </Empty>
         ) : (
           <div className="tbl-wrap">
@@ -381,11 +379,9 @@ export const BridgesPanel: React.FC = () => {
         )}
       </Panel>
 
-      <Panel title="New bridge" meta="HMAC · Ed25519 · RS256">
+      <Panel title="New bridge">
         <div className="panel-note">
-          Natively signed webhooks in both directions, plus an optional MCP/A2A peer limited to{' '}
-          <code>boards:read</code> and <code>boards:comment</code>. Peers get no shell, no private
-          library and no secrets.
+          Signed webhooks and optional read/comment agent peers.
         </div>
         <form className="panel-body stack" onSubmit={(e) => void handleCreateBridge(e)}>
           <div className="form-grid three">
@@ -538,9 +534,7 @@ export const BridgesPanel: React.FC = () => {
             </div>
             {peerEnabled && (
               <span className="field-hint">
-                Proposals filed by this bridge are attributed to the bridge creator; under four-eyes
-                approval policy, a different admin must approve them (unless self-approval is
-                enabled).
+                Proposals from this bridge require approval from another admin.
               </span>
             )}
           </div>

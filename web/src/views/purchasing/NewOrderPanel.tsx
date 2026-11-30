@@ -75,7 +75,7 @@ export const NewOrderPanel: React.FC<NewOrderPanelProps> = ({ boardName, quantit
   };
 
   return (
-    <Panel title="New order" meta={`drafted by ${principal?.email ?? 'you'} · sealed with the tenant key`}>
+    <Panel title="New order" meta={`drafted by ${principal?.email ?? 'you'}`}>
       <form className="panel-body stack" onSubmit={(e) => void handleSubmit(e)}>
         <div className="form-grid three">
           <label className="field span-2">
@@ -162,7 +162,7 @@ export const NewOrderPanel: React.FC<NewOrderPanelProps> = ({ boardName, quantit
           <button type="button" className="btn btn-sm" onClick={onDone}>
             Cancel
           </button>
-          <span className="field-hint">A draft places nothing. Placing an order needs an approver.</span>
+          <span className="field-hint">Drafts require approval before placing.</span>
         </div>
       </form>
     </Panel>

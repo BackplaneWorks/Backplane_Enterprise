@@ -77,7 +77,7 @@ const secret = (over: Record<string, unknown>) => ({
 async function openWorkspace(section: string) {
   window.history.replaceState(null, '', `/#/workspace/${section}`);
   render(<App />);
-  await waitFor(() => expect(screen.getByText('Agents, Machines & Secrets')).toBeInTheDocument());
+  await waitFor(() => expect(screen.getByRole('heading', { name: 'Workspace' })).toBeInTheDocument());
 }
 
 describe('workspace', () => {

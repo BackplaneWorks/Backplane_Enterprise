@@ -104,7 +104,7 @@ export const VaultSection: React.FC = () => {
       });
       secrets.setData((prev) => [...(prev ?? []), created]);
       recordAudit('vault.secret_created', `${scope}:${created.name}`);
-      notify('success', `${created.name} stored. The value is sealed and will not be shown unless revealed.`);
+      notify('success', `${created.name} stored.`);
       setAdding(false);
     } catch (err) {
       setFormError(errText(err, 'Could not store the secret'));
@@ -206,16 +206,14 @@ export const VaultSection: React.FC = () => {
             value={value}
             onChange={(e) => setValue(e.target.value)}
           />
-          <span className="field-hint">
-            Write-only: sealed with the org key. Reading it back is a reveal, and every reveal is in the audit log.
-          </span>
+          <span className="field-hint">Encrypted at rest. Every reveal is logged.</span>
         </label>
         {forScope === 'org' && (
           <RolePicker
             legend="Shared with"
             value={roles}
             onChange={setRoles}
-            hint="Org admins can always reveal an org secret. Leave all unticked to keep it to admins."
+            hint="Org admins always have access."
           />
         )}
         {formError && (
@@ -368,9 +366,7 @@ export const VaultSection: React.FC = () => {
                             value={rotateValue}
                             onChange={(e) => setRotateValue(e.target.value)}
                           />
-                          <span className="field-hint">
-                            The old value is replaced. Agents and Boats get the new one on their next lookup.
-                          </span>
+                          <span className="field-hint">Replaces the current value.</span>
                         </label>
                         <div className="row">
                           <button type="submit" className="btn btn-primary btn-sm">
@@ -406,8 +402,7 @@ export const VaultSection: React.FC = () => {
                     <td colSpan={5}>
                       <div className="between">
                         <span>
-                          Delete <b className="mono">{secret.name}</b>? Bots and scripts that look it up by name will
-                          stop working. This cannot be undone.
+                          Delete <b className="mono">{secret.name}</b>? This cannot be undone.
                         </span>
                         <div className="row tight nowrap">
                           <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleDelete(secret)}>
@@ -451,16 +446,13 @@ export const VaultSection: React.FC = () => {
           )
         }
       >
-        <div className="panel-note">
-          API keys and tokens the team shares, by role. Agents and Boats look them up by name; nothing is
-          ever stored in settings or on a board. Every reveal is recorded in the audit log.
-        </div>
+        <div className="panel-note">Shared by role. Every reveal is logged.</div>
         {addForm('org')}
         {org.length === 0
           ? !(adding && scope === 'org') &&
             !secrets.loading && (
               <Empty
-                title={canManageOrg ? 'No org secrets yet' : 'Nothing is shared with your role'}
+                title={canManageOrg ? 'No org secrets yet' : 'Nothing shared with your role'}
                 icon="key"
                 variant="compact"
                 actions={
@@ -472,8 +464,8 @@ export const VaultSection: React.FC = () => {
                 }
               >
                 {canManageOrg
-                  ? 'Store a distributor or fab key once and share it with the roles that need it.'
-                  : 'An org admin decides which roles can use each org secret.'}
+                  ? 'Store shared API keys and tokens here.'
+                  : 'Ask an admin to share secrets with your role.'}
               </Empty>
             )
           : rows(org)}
@@ -491,8 +483,7 @@ export const VaultSection: React.FC = () => {
         }
       >
         <div className="panel-note">
-          Private to you. Nobody else can list or reveal these, org admins included. A personal secret
-          wins over an org secret of the same name when your agents look it up.
+          Private to you. Overrides org secrets of the same name.
         </div>
         {addForm('user')}
         {mine.length === 0
@@ -508,7 +499,7 @@ export const VaultSection: React.FC = () => {
                   </button>
                 }
               >
-                Keep your own tokens here instead of in a dotfile on each machine.
+                Store personal API keys and tokens here.
               </Empty>
             )
           : rows(mine)}

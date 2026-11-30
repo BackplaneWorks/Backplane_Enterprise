@@ -71,12 +71,12 @@ export const AuditLogPanel: React.FC<{ actions?: React.ReactNode }> = ({ actions
   return (
     <Panel
       title="Audit log"
-      meta={`${query.trim() ? `${shown.length} of ` : ''}${auditLogs.length} loaded · hash-chained`}
+      meta={`${query.trim() ? `${shown.length} of ` : ''}${auditLogs.length} loaded`}
       actions={actions}
     >
       {auditLogs.length === 0 ? (
         <Empty title="No audit entries" variant="compact">
-          Each entry commits to the one before it, so any edit or deletion breaks the chain.
+          Activity in this organization is recorded here.
         </Empty>
       ) : (
         <>

@@ -52,7 +52,7 @@ export const AdminView: React.FC = () => {
         notify(
           'success',
           action === 'wake'
-            ? `Wake requested for ${updated.name ?? vmId}. It connects over outbound mTLS once booted.`
+            ? `Wake requested for ${updated.name ?? vmId}.`
             : `Boat VM ${updated.name ?? vmId} stopped.`,
         );
         return;
@@ -69,7 +69,7 @@ export const AdminView: React.FC = () => {
         ),
       );
       recordAudit(`vm.${action}`, vmId);
-      notify('success', `Boat VM ${vmId} ${action === 'wake' ? 'connected via outbound mTLS' : 'stopped'}.`);
+      notify('success', `Boat VM ${vmId} ${action === 'wake' ? 'woken' : 'stopped'}.`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'VM action failed');
     }
@@ -155,12 +155,7 @@ export const AdminView: React.FC = () => {
 
   return (
     <>
-      <PageHead
-        num="05"
-        eyebrow="Admin"
-        title="Enterprise Admin Console"
-        sub="Identity and roles, the Boat VM fleet, LLM routing policy, human approval gates, bridges, billing, tenant keys and the hash-chained audit log."
-      />
+      <PageHead title="Admin" />
 
       <div className="tabs" role="tablist">
         {SECTIONS.map(([id, label]) => (
@@ -182,12 +177,12 @@ export const AdminView: React.FC = () => {
       {subTab === 'vms' && (
         <>
           <div className="stats">
-            <Stat label="Enrolled" value={boatVms.length} sub="managed KiCad seats" />
+            <Stat label="Enrolled" value={boatVms.length} sub="Boat VMs" />
             <Stat
-              label="On mTLS"
+              label="Connected"
               value={vmsUp}
               tone={vmsUp > 0 ? 'ok' : 'plain'}
-              sub="outbound tunnels up"
+              sub="online"
             />
             <Stat
               label="Metered this month"
@@ -199,15 +194,13 @@ export const AdminView: React.FC = () => {
               }
               sub="across the fleet"
             />
-            <Stat label="Client cert TTL" value="≤ 24 h" sub="auto-renewed by the VM" />
+            <Stat label="Cert TTL" value="≤ 24 h" sub="auto-renewed" />
           </div>
 
-          <Panel title="Managed VM fleet" meta="outbound mTLS relay · no inbound ports">
+          <Panel title="Managed VM fleet">
             {boatVms.length === 0 ? (
               <Empty title="No Boat VMs enrolled" icon="vm" variant="canvas">
-                A Boat VM is a managed KiCad seat that dials out to the relay over mTLS, so nothing
-                listens on your network. Once the operator enrolls one for a member it appears here
-                with its tunnel state, certificate expiry and metered hours.
+                Enrolled Boat VMs appear here with their status and usage.
               </Empty>
             ) : (
               <div className="tbl-wrap">
@@ -385,7 +378,6 @@ export const AdminView: React.FC = () => {
         <>
           <Panel
             title="Tenant encryption key"
-            meta="envelope encryption"
             actions={
               <button
                 type="button"

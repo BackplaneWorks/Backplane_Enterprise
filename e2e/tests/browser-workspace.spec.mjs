@@ -119,7 +119,7 @@ test.describe('Workspace & CAD Viewer E2E', () => {
 
       await page.getByRole('button', { name: /Enter as Org Admin/i }).click();
       await page.locator('nav.nav').getByRole('button', { name: /^Workspace/i }).click();
-      await expect(page.getByRole('heading', { name: /Agents, Machines & Secrets/i })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Workspace' })).toBeVisible();
 
       for (const tabLabel of ['Machines', 'Shared bots', 'Vault', 'Settings sync', 'Access tokens']) {
         await page.getByRole('tab', { name: tabLabel, exact: true }).click();
@@ -130,7 +130,7 @@ test.describe('Workspace & CAD Viewer E2E', () => {
 
       // Switch to Purchasing and verify New order form + no internal AAD string leaked
       await page.getByLabel('Preview Role Switch').selectOption('purchasing');
-      await expect(page.getByRole('heading', { name: /Purchasing, BOM/i })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Orders & BOM' })).toBeVisible();
       await expect(page.locator('body')).not.toContainText('AAD tenant|orders|');
 
       await page.getByRole('button', { name: 'New order', exact: true }).click();
@@ -161,7 +161,7 @@ test.describe('Workspace & CAD Viewer E2E', () => {
 
       // 1. Machines
       await page.locator('nav.nav').getByRole('button', { name: /^Workspace/i }).click();
-      await expect(page.getByRole('heading', { name: /Agents, Machines & Secrets/i })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Workspace' })).toBeVisible();
       await expect(page.getByRole('tab', { name: 'Machines', exact: true })).toHaveAttribute('aria-selected', 'true');
       await page.waitForLoadState('networkidle');
       await assertNoHorizontalOverflow(page, 'live-ws-machines 1440px');

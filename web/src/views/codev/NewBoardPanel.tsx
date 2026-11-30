@@ -89,7 +89,7 @@ export const NewBoardPanel: React.FC<{
                 setSlug(e.target.value.toLowerCase());
               }}
             />
-            <span className="field-hint">Lowercase letters, digits and dashes. Used in links and KiCad paths.</span>
+            <span className="field-hint">Lowercase letters, digits, and dashes.</span>
           </label>
         </div>
         <div className="form-grid three">

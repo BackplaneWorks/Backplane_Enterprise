@@ -115,9 +115,7 @@ export const HttpLibModal: React.FC<HttpLibModalProps> = ({ open, onClose }) => 
 
         <div className="modal-body">
           <p className="prose dim">
-            A tenant-isolated <code>kicad_httplib</code> v1 configuration. Tokens are SHA-256 hashed
-            on the server, never stored in browser storage, and cleared from memory when you close
-            this dialog.
+            Download a KiCad HTTP library config for this organization.
           </p>
 
           <div className="step">
@@ -177,8 +175,7 @@ export const HttpLibModal: React.FC<HttpLibModalProps> = ({ open, onClose }) => 
             <div className="grow">
               <div className="cell-main">Add it in KiCad</div>
               <div className="prose dim">
-                Preferences → Manage Symbol Libraries → add the file as an HTTP library. Released
-                parts appear in the symbol chooser.
+                Preferences → Manage Symbol Libraries → add as an HTTP library.
               </div>
             </div>
           </div>

@@ -29,7 +29,7 @@ describe('Backplane Enterprise Web Portal E2E Workflows', () => {
 
     fireEvent.click(screen.getByText('Enter as Engineer'));
     await waitFor(() => {
-      expect(screen.getByText('Co-Development & Design Review')).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Boards & Review' })).toBeInTheDocument();
     });
     expect(screen.getByText(/DEMO DATA — Sandbox preview active/i)).toBeInTheDocument();
 
@@ -72,7 +72,7 @@ describe('Backplane Enterprise Web Portal E2E Workflows', () => {
 
     fireEvent.click(screen.getByText('Enter as Librarian'));
     await waitFor(() => {
-      expect(screen.getByText(/Web Librarian & Private KiCad HTTP Library/i)).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Part Library' })).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByText('+ New Library Part'));
@@ -101,7 +101,7 @@ describe('Backplane Enterprise Web Portal E2E Workflows', () => {
 
     fireEvent.click(screen.getByText('Enter as Purchasing'));
     await waitFor(() => {
-      expect(screen.getByText(/Purchasing, BOM & Encrypted Orders/i)).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Orders & BOM' })).toBeInTheDocument();
     });
 
     const altButtons = screen.getAllByText(/1 Alternate\(s\)/);
@@ -121,7 +121,7 @@ describe('Backplane Enterprise Web Portal E2E Workflows', () => {
 
     fireEvent.click(screen.getByText('Enter as Org Admin'));
     await waitFor(() => {
-      expect(screen.getByText('Enterprise Admin Console')).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Admin' })).toBeInTheDocument();
     });
 
     // LLM Policy & ZDR toggle
@@ -131,7 +131,7 @@ describe('Backplane Enterprise Web Portal E2E Workflows', () => {
     // Boat VMs wake
     fireEvent.click(screen.getByText('Boat VMs'));
     fireEvent.click(screen.getByText('Wake VM'));
-    expect(screen.getByText(/connected via outbound mTLS/)).toBeInTheDocument();
+    expect(screen.getByText(/Boat VM .* woken\./)).toBeInTheDocument();
 
     // Approval Gates
     fireEvent.click(screen.getByText('Approval Gates'));

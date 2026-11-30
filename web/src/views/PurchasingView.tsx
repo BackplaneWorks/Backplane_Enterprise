@@ -281,12 +281,7 @@ export const PurchasingView: React.FC = () => {
 
   return (
     <>
-      <PageHead
-        num="03"
-        eyebrow="Orders"
-        title="Purchasing, BOM & Encrypted Orders"
-        sub="Live BOM stock and alternates, sanitized RFQ export, a KMS-encrypted order ledger, Stripe checkout and mailbox order tracking."
-      >
+      <PageHead title="Orders & BOM">
         {hasBoard && (
           <>
             <select
@@ -361,8 +356,8 @@ export const PurchasingView: React.FC = () => {
             }
           >
             {hasBoard
-              ? 'BOM lines are extracted when a board revision is pushed with its schematic.'
-              : 'Once a board revision is pushed, its BOM appears here with live fab stock, pricing and drop-in alternates.'}
+              ? 'Push a schematic revision to populate the BOM.'
+              : 'Push a board revision to view its BOM and pricing.'}
           </Empty>
         ) : (
           <div className="tbl-wrap">
@@ -465,7 +460,6 @@ export const PurchasingView: React.FC = () => {
       <div className="cols-2">
         <Panel
           title="Order ledger"
-          meta="AES-256-GCM envelope"
           actions={
             canWriteOrders &&
             !creatingOrder && (
@@ -477,8 +471,7 @@ export const PurchasingView: React.FC = () => {
         >
           {orders.length === 0 ? (
             <Empty title="No orders yet" icon="key" variant="compact">
-              Orders are stored envelope-encrypted under this tenant&apos;s data key. Draft one here,
-              or send a board to the fab from Backplane.
+              Draft an order here or send a board to the fab from Backplane.
             </Empty>
           ) : (
             <>
@@ -524,7 +517,7 @@ export const PurchasingView: React.FC = () => {
                   {order.fabReference ? `ref ${order.fabReference} · ` : ''}
                   {order.trackingNumber ? `tracking ${order.trackingNumber} · ` : ''}
                   {order.paymentState === 'pending' ? 'payment due · ' : order.paymentState === 'paid' ? 'paid · ' : ''}
-                  sealed with DEK v{order.envelopeKeyVersion} · updated {fmtTime(order.updatedAt)}
+                  updated {fmtTime(order.updatedAt)}
                 </div>
 
                 {(() => {
@@ -605,8 +598,8 @@ export const PurchasingView: React.FC = () => {
           {orderEmails.length === 0 ? (
             <Empty title="No order mail parsed" icon="mail" variant="compact">
               {mailConnectors.length === 0
-                ? 'Connect the mailbox your fab replies to. Confirmations and shipping notices are parsed into proposed order states for you to apply.'
-                : 'Fab confirmations and shipping notices will appear here as proposed state changes.'}
+                ? 'Connect a mailbox to track fab confirmations and shipping notices.'
+                : 'Confirmations and shipping notices appear here.'}
             </Empty>
           ) : (
             orderEmails.map((evt) => (

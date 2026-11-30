@@ -113,7 +113,7 @@ export const OverviewView: React.FC = () => {
           key: 'idp',
           done: idps.length > 0,
           label: 'Connect an identity provider',
-          detail: 'Google Workspace, Entra ID, OIDC or SAML',
+          detail: 'Google Workspace, Entra ID, OIDC, or SAML',
           tab: 'admin',
           section: 'sso',
         },
@@ -121,14 +121,14 @@ export const OverviewView: React.FC = () => {
           key: 'parts',
           done: parts.length > 0,
           label: 'Add the first library part',
-          detail: 'Parametric part with an IPC-7351 footprint',
+          detail: 'Create a part with a footprint',
           tab: 'librarian',
         },
         {
           key: 'vm',
           done: boatVms.length > 0,
           label: 'Enroll a Boat VM',
-          detail: 'Managed KiCad seat over outbound mTLS',
+          detail: 'Managed KiCad workstation',
           tab: 'admin',
           section: 'vms',
         },
@@ -136,14 +136,14 @@ export const OverviewView: React.FC = () => {
           key: 'mail',
           done: mailConnectors.length > 0,
           label: 'Connect an orders mailbox',
-          detail: 'Gmail or Microsoft 365 order tracking',
+          detail: 'Gmail or Microsoft 365',
           tab: 'purchasing',
         },
         {
           key: 'bridge',
           done: bridges.length > 0,
           label: 'Bridge a team channel',
-          detail: 'Slack, Teams, Discord or a signed webhook',
+          detail: 'Slack, Teams, Discord, or webhook',
           tab: 'admin',
           section: 'bridges',
         },
@@ -155,13 +155,10 @@ export const OverviewView: React.FC = () => {
   return (
     <>
       <PageHead
-        num="00"
-        eyebrow="Overview"
         title={principal.tenantName}
         sub={
           <>
-            Signed in as {personName(principal.displayName, principal.email)} ·{' '}
-            {roleLabel(principal.role)}
+            {personName(principal.displayName, principal.email)} · {roleLabel(principal.role)}
           </>
         }
       />
@@ -203,20 +200,20 @@ export const OverviewView: React.FC = () => {
             label="Pending approvals"
             value={pending.length}
             tone={pending.length > 0 ? 'warn' : 'plain'}
-            sub="four-eyes queue"
+            sub="awaiting sign-off"
             onClick={() => navigate('admin', 'gates')}
           />
         )}
         {isAdmin && (
           <Stat
-            label="VM relay"
+            label="Boat VMs"
             value={
               <>
                 {vmsUp}
-                <small> / {boatVms.length} on mTLS</small>
+                <small> / {boatVms.length} online</small>
               </>
             }
-            sub={boatVms.length === 0 ? 'none enrolled' : 'outbound tunnels'}
+            sub={boatVms.length === 0 ? 'none enrolled' : 'connected'}
             onClick={() => navigate('admin', 'vms')}
           />
         )}
@@ -230,8 +227,8 @@ export const OverviewView: React.FC = () => {
 
           <Panel title="Needs attention" meta={attention.length > 0 ? attention.length : undefined}>
             {attention.length === 0 ? (
-              <Empty title="Nothing is waiting on you" variant="compact">
-                Approvals, orders awaiting sign-off and open review comments show up here.
+              <Empty title="All clear" variant="compact">
+                Approvals, orders, and review comments appear here.
               </Empty>
             ) : (
               <div>
@@ -278,23 +275,19 @@ export const OverviewView: React.FC = () => {
           )}
 
           {isAdmin && (
-            <Panel title="Governance">
+            <Panel title="Organization">
               <dl className="kv flush">
                 <dt>Members</dt>
                 <dd>{users.length}</dd>
                 <dt>Identity providers</dt>
                 <dd>{idps.length === 0 ? 'none configured' : idps.length}</dd>
-                <dt>LLM routing</dt>
+                <dt>LLM policy</dt>
                 <dd className={llmPolicy.zdrRequired ? 'c-ok' : undefined}>
-                  {llmPolicy.zdrRequired ? 'ZDR only' : 'provider allowlist'} ·{' '}
+                  {llmPolicy.zdrRequired ? 'ZDR only' : 'Allowlist'} ·{' '}
                   {llmPolicy.providers.length} providers
                 </dd>
-                <dt>Tenant DEK</dt>
-                <dd>
-                  {keyInfo.activeVersion > 0
-                    ? `v${keyInfo.activeVersion} · ${keyInfo.provider}`
-                    : '—'}
-                </dd>
+                <dt>Encryption key</dt>
+                <dd>{keyInfo.activeVersion > 0 ? `v${keyInfo.activeVersion}` : '—'}</dd>
               </dl>
             </Panel>
           )}
@@ -303,7 +296,6 @@ export const OverviewView: React.FC = () => {
         {seesAudit ? (
           <Panel
             title="Recent activity"
-            meta="audit log"
             actions={
               <button
                 type="button"
@@ -315,8 +307,8 @@ export const OverviewView: React.FC = () => {
             }
           >
             {auditLogs.length === 0 ? (
-              <Empty title="No activity recorded yet" variant="compact">
-                Every change to parts, boards, orders and policy lands in the hash-chained log.
+              <Empty title="No activity yet" variant="compact">
+                Changes to parts, boards, orders, and settings appear here.
               </Empty>
             ) : (
               <div className="tbl-wrap">
@@ -353,8 +345,8 @@ export const OverviewView: React.FC = () => {
         ) : (
           <Panel title="Boards" meta={boards.length}>
             {boards.length === 0 ? (
-              <Empty title="No boards shared with you yet" icon="board" variant="compact">
-                Boards appear here once a revision is pushed to this organization.
+              <Empty title="No boards yet" icon="board" variant="compact">
+                Boards appear here once a revision is pushed.
               </Empty>
             ) : (
               <div>

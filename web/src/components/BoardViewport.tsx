@@ -136,8 +136,7 @@ export const BoardViewport: React.FC<BoardViewportProps> = ({
             )
           }
         >
-          Backplane uploads the schematic as an SVG when a revision is pushed from KiCad. One can also be
-          attached by hand under CAD &amp; files.
+          Push a schematic SVG from KiCad or attach one under CAD &amp; files.
         </Empty>
       </div>
     );
