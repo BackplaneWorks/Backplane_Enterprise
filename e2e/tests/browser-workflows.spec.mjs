@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { test, expect } from '@playwright/test';
-import { apiFetch, BASE_URL, cookieNameForBaseUrl, isSandboxMode } from '../lib/api-client.mjs';
+import {
+  apiFetch,
+  BASE_URL,
+  cookieNameForBaseUrl,
+  getOrMintSessionCookie,
+  isSandboxMode,
+} from '../lib/api-client.mjs';
 
 const SCREENSHOT_DIR = path.resolve(process.cwd(), 'artifacts/screenshots');
 
@@ -70,45 +76,6 @@ async function saveShot(page, name) {
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, `${name}.png`), fullPage: false });
 }
 
-async function mintSessionCookieFor(persona) {
-  const startRes = await fetch(`${BASE_URL}/v1/auth/oauth/start`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ orgSlug: 'acme', provider: 'oidc' }),
-    redirect: 'manual',
-  });
-  expect(startRes.status).toBe(200);
-  const startJson = await startRes.json();
-
-  const rawSet =
-    typeof startRes.headers.getSetCookie === 'function'
-      ? startRes.headers.getSetCookie()
-      : [startRes.headers.get('set-cookie')].filter(Boolean);
-  const loginPair = rawSet.map((s) => s.split(';')[0].trim()).find((p) => p.includes('bpe_login='));
-  expect(loginPair).toBeTruthy();
-
-  const idpRes = await fetch(`${startJson.authorizeUrl}&persona=${encodeURIComponent(persona)}`, {
-    redirect: 'manual',
-  });
-  expect([302, 303, 307]).toContain(idpRes.status);
-  const cbUrl = idpRes.headers.get('location');
-  expect(cbUrl).toBeTruthy();
-
-  const cbRes = await fetch(cbUrl, {
-    headers: { Cookie: loginPair },
-    redirect: 'manual',
-  });
-  expect([302, 303]).toContain(cbRes.status);
-
-  const cbCookies =
-    typeof cbRes.headers.getSetCookie === 'function'
-      ? cbRes.headers.getSetCookie()
-      : [cbRes.headers.get('set-cookie')].filter(Boolean);
-  const sessPair = cbCookies.map((s) => s.split(';')[0].trim()).find((p) => p.includes('bpe_session='));
-  expect(sessPair).toBeTruthy();
-  return sessPair.split('=').slice(1).join('=');
-}
-
 async function injectSession(context, rawSessionValue) {
   const val = rawSessionValue.includes('=') ? rawSessionValue.split('=').slice(1).join('=') : rawSessionValue;
   await context.addCookies([
@@ -167,7 +134,7 @@ test.describe('Live Console Workflows E2E (Approvals, Sharing, Library, Admin, S
     expect(reqPlace.status).toBe(202);
     expect(reqPlace.json.approvalRequestId).toBeTruthy();
 
-    const buyerSession = await mintSessionCookieFor('buyer@acme.test');
+    const buyerSession = await getOrMintSessionCookie('buyer@acme.test');
     const ctx = await browser.newContext();
     try {
       await injectSession(ctx, buyerSession);
@@ -221,7 +188,7 @@ test.describe('Live Console Workflows E2E (Approvals, Sharing, Library, Admin, S
     });
     expect(board.status).toBe(201);
 
-    const extSession = await mintSessionCookieFor('ext@acme.test');
+    const extSession = await getOrMintSessionCookie('ext@acme.test');
     const extCtx = await browser.newContext();
     const adminCtx = await browser.newContext();
     try {
@@ -355,7 +322,7 @@ test.describe('Live Console Workflows E2E (Approvals, Sharing, Library, Admin, S
 
     const ctx = await browser.newContext();
     try {
-      const userSession = await mintSessionCookieFor(email);
+      const userSession = await getOrMintSessionCookie(email, { cache: false });
       await injectSession(ctx, userSession);
 
       const page = await ctx.newPage();
@@ -546,7 +513,7 @@ test.describe('Live Console Workflows E2E (Approvals, Sharing, Library, Admin, S
     expect(rev2.status).toBe(201);
 
     // Engineer sees the Boards panel on Overview (not Audit Log) with board deep-link rows
-    const engSession = await mintSessionCookieFor('eng@acme.test');
+    const engSession = await getOrMintSessionCookie('eng@acme.test');
     const ctx = await browser.newContext();
     try {
       await injectSession(ctx, engSession);

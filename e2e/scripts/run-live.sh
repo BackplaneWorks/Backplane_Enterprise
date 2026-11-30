@@ -37,30 +37,80 @@ export BP_PURCHASING_TOKEN="$(python3 -c 'import json,sys; print(json.load(open(
 export BP_REVIEWER_TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["acme"]["external_reviewer"])' "${TOKENS_FILE}")"
 export BP_TENANT_B_TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["beta"]["org_admin"])' "${TOKENS_FILE}")"
 
-# Mint a fresh browser session cookie via local HTTPS OIDC + PKCE for interactive/CSRF tests
-COOKIE_JAR="$(mktemp)"
-trap 'rm -f "${COOKIE_JAR}"' EXIT
+# Reuse or mint a browser session cookie via local HTTPS OIDC + PKCE without printing secrets
+SESSION_CACHE_FILE="${LOCAL_DIR}/session-cache.json"
+export BP_SESSION_CACHE_FILE="${SESSION_CACHE_FILE}"
 
-CA_CERT="${LOCAL_DIR}/local-oidc-ca.crt"
-CURL_TLS_ARGS=(-k)
-if [[ -f "${CA_CERT}" ]]; then
-  CURL_TLS_ARGS=(--cacert "${CA_CERT}")
+COOKIE_NAME="bpe_session"
+if [[ "${BP_BASE_URL}" == https://* ]]; then
+  COOKIE_NAME="__Host-bpe_session"
+fi
+ADMIN_CACHE_KEY="${BP_BASE_URL%/}|acme|admin@acme.test"
+
+CACHED_SESSION="$(python3 -c '
+import json, os, sys
+path, key = sys.argv[1], sys.argv[2]
+if os.path.isfile(path):
+    try:
+        data = json.load(open(path))
+        v = data.get(key, "")
+        if isinstance(v, str):
+            print(v, end="")
+    except Exception:
+        pass
+' "${SESSION_CACHE_FILE}" "${ADMIN_CACHE_KEY}")"
+
+SESSION_VAL=""
+if [[ -n "${CACHED_SESSION}" ]]; then
+  if curl -fsS -H "Cookie: ${COOKIE_NAME}=${CACHED_SESSION}" "${BP_BASE_URL}/v1/me" >/dev/null 2>&1; then
+    SESSION_VAL="${CACHED_SESSION}"
+  fi
 fi
 
-AUTH_URL="$(curl -fsS -c "${COOKIE_JAR}" -X POST "${BP_BASE_URL}/v1/auth/oauth/start" \
-  -H 'Content-Type: application/json' \
-  -d '{"orgSlug":"acme","provider":"oidc"}' \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["authorizeUrl"])')"
+if [[ -z "${SESSION_VAL}" ]]; then
+  COOKIE_JAR="$(mktemp)"
+  trap 'rm -f "${COOKIE_JAR}"' EXIT
 
-# Follow local-oidc authorize -> callback into cookie jar
-CB_URL="$(curl -fsS "${CURL_TLS_ARGS[@]}" -D - -o /dev/null "${AUTH_URL}&persona=admin@acme.test" \
-  | awk 'tolower($1)=="location:" {sub(/\r$/,"",$2); print $2; exit}')"
+  CA_CERT="${LOCAL_DIR}/local-oidc-ca.crt"
+  CURL_TLS_ARGS=(-k)
+  if [[ -f "${CA_CERT}" ]]; then
+    CURL_TLS_ARGS=(--cacert "${CA_CERT}")
+  fi
 
-if [[ -n "${CB_URL}" ]]; then
-  curl -fsS -b "${COOKIE_JAR}" -c "${COOKIE_JAR}" -o /dev/null "${CB_URL}"
+  AUTH_URL="$(curl -fsS -c "${COOKIE_JAR}" -X POST "${BP_BASE_URL}/v1/auth/oauth/start" \
+    -H 'Content-Type: application/json' \
+    -d '{"orgSlug":"acme","provider":"oidc"}' \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["authorizeUrl"])')"
+
+  # Follow local-oidc authorize -> callback into cookie jar
+  CB_URL="$(curl -fsS "${CURL_TLS_ARGS[@]}" -D - -o /dev/null "${AUTH_URL}&persona=admin@acme.test" \
+    | awk 'tolower($1)=="location:" {sub(/\r$/,"",$2); print $2; exit}')"
+
+  if [[ -n "${CB_URL}" ]]; then
+    curl -fsS -b "${COOKIE_JAR}" -c "${COOKIE_JAR}" -o /dev/null "${CB_URL}"
+  fi
+
+  SESSION_VAL="$(awk '$6=="bpe_session" || $6=="__Host-bpe_session" {print $7; exit}' "${COOKIE_JAR}")"
+  if [[ -n "${SESSION_VAL}" ]]; then
+    python3 -c '
+import json, os, sys
+path, key, val = sys.argv[1], sys.argv[2], sys.argv[3]
+os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+data = {}
+if os.path.isfile(path):
+    try:
+        data = json.load(open(path))
+    except Exception:
+        data = {}
+data[key] = val
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(data, f, indent=2)
+os.chmod(path, 0o600)
+' "${SESSION_CACHE_FILE}" "${ADMIN_CACHE_KEY}" "${SESSION_VAL}"
+  fi
 fi
 
-SESSION_VAL="$(awk '$6=="bpe_session" || $6=="__Host-bpe_session" {print $7; exit}' "${COOKIE_JAR}")"
 if [[ -n "${SESSION_VAL}" ]]; then
   export BP_SESSION_COOKIE="${SESSION_VAL}"
 fi

@@ -12,14 +12,14 @@ PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install
 ## Suites (`e2e/tests/`)
 
 - `api-security.spec.mjs`: Auth/CSRF, token-kind isolation, multi-tenant isolation, 5-role RBAC & `canViewApprovals` matrix, normalized Axum `4xx` (`422`/`400`/`415`/`405`) JSON envelopes, CSP/security headers.
-- `security-pentest.spec.mjs`: SVG/document XSS sandboxing, SSRF & open-redirect defenses, path traversal & `413` body-limit checks, forged tenant-swap, intra-tenant privacy, four-eyes & last-admin lockout, HMAC/Stripe webhook forgery.
+- `security-pentest.spec.mjs`: SVG/document XSS sandboxing, Order document upload traversal sanitization & CSP/attachment download headers, HttpLib `/artifacts/*` + `.kicad_httplib` security headers, SSRF & open-redirect defenses, path traversal & `413` body-limit checks, forged tenant-swap, intra-tenant privacy, four-eyes & last-admin lockout, HMAC/Stripe webhook forgery, SAML SP metadata/bad-cert `422`/XXE.
 - `api-functional.spec.mjs`: Core board/revision/ECO lifecycle, KiCad `kicad_httplib` v1 + scoped tokens, orders, BOM swap, Boat VMs + live `bp-boat-acme-1` mTLS check, `mock-apns` push & `410` retirement, DEK rotation + audit chain.
 - `api-workspace.spec.mjs`: `bp-ent-workspace` settings snapshots/baseline (`304`/`409`/`422`), secrets vault write-only/reveal/audit redaction, shared org bots governance.
 - `api-billing.spec.mjs`: Live HTTPS `mock-stripe` (`:8445`) seat checkout, billing portal, signed webhook + idempotent replay + stale timestamp `400`, usage flush, RBAC.
-- `api-desktop-auth.spec.mjs`: Desktop OAuth+PKCE loopback flow + single-use verifier burn, audit `?before=&limit=` cursor pagination + hash continuity, cross-role approval queue scoping, settings `baseSha` `409` conflict.
+- `api-desktop-auth.spec.mjs`: Desktop OAuth+PKCE loopback flow + single-use verifier burn + suspended-user desktop code burn/reactivation `401`, audit `?before=&limit=` cursor pagination + hash continuity, cross-role approval queue scoping, settings `baseSha` `409` conflict.
 - `api-bridges-orders.spec.mjs`: Bidirectional HTTPS webhook bridge (`X-BP-Signature` HMAC + `/rotate-secret` + replay), paid order four-eyes → Stripe Checkout → signed webhook → auto-placed, `demo-controller` CAD artifacts.
 - `api-mailbox.spec.mjs`: Live Gmail & Microsoft Graph OAuth+PKCE (`mock-mail:8446`), DMARC auto-apply (`shipped`), spoof quarantine, RBAC, human apply, customer notification.
-- `browser-e2e.spec.mjs`, `browser-workspace.spec.mjs`, `browser-workflows.spec.mjs`: Headless Chromium E2E across sandbox & local HTTPS OIDC (`admin`, `buyer`, `ext`), light/dark themes, 1440/768/390px viewports, Workspace 5 tabs, Board CAD/SVG + sharing switch, Library clone/delete, Overview approvals, Admin LLM policy/Audit filter, Purchasing ledger, and session-ended / load-error recovery.
+- `browser-e2e.spec.mjs`, `browser-workspace.spec.mjs`, `browser-workflows.spec.mjs`, `browser-rbac-matrix.spec.mjs`: Headless Chromium E2E across sandbox & local HTTPS OIDC (`admin`, `buyer`, `eng`, `lib`, `ext`), light/dark 6-tab visual sweep, 1440/768/390px viewports, Workspace 5 tabs, Board CAD/SVG + sharing switch + ECO four-eyes + 8-char commit SHA, Library clone/delete & released-part `202` gate rejection on Overview, Overview approvals/deep-links, Admin LLM policy/Audit filter, Purchasing ledger, and offline probe / session-ended / load-error recovery.
 - `restart-persistence.spec.mjs`: Seeds encrypted boards, orders, settings snapshots, and vault secrets before container restarts and verifies full decryption afterwards.
 
 ## Modes

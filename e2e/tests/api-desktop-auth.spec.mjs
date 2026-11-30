@@ -286,4 +286,66 @@ test.describe('Desktop OAuth PKCE, Audit Pagination, Approval Scoping & Settings
     expect(verify.status).toBe(200);
     expect(verify.json?.ok).toBe(true);
   });
+
+  test('Wave 9 suspended-user desktop code is burned on 401 and cannot be replayed after reactivation', async () => {
+    const adminSession = process.env.BP_SESSION_COOKIE;
+    test.skip(process.env.BP_LOCAL_OIDC !== '1' || !adminSession, 'Requires BP_LOCAL_OIDC=1 and BP_SESSION_COOKIE');
+
+    const ts = Date.now();
+    const email = `qa-desk-susp-${ts}@acme.test`;
+    const invite = await apiFetch('/v1/admin/users', {
+      sessionCookie: adminSession,
+      method: 'POST',
+      body: { email, displayName: 'QA Desktop Suspend Probe', role: 'engineer' },
+    });
+    expect(invite.status).toBe(201);
+    const userId = invite.json.id;
+
+    try {
+      const pkce = makePkce();
+      const flow = await runDesktopOidcFlow({
+        persona: email,
+        desktopRedirect: 'http://127.0.0.1:49153/callback',
+        desktopChallenge: pkce.challenge,
+      });
+
+      const suspendRes = await apiFetch(`/v1/admin/users/${userId}/status`, {
+        sessionCookie: adminSession,
+        method: 'PATCH',
+        body: { status: 'suspended' },
+      });
+      expect(suspendRes.status).toBe(200);
+
+      // Valid verifier for suspended user returns 401 AND burns the single-use code
+      const suspendedExchange = await apiFetch('/v1/auth/desktop/token', {
+        method: 'POST',
+        body: {
+          code: flow.code,
+          codeVerifier: pkce.verifier,
+          deviceName: 'QA Suspended Desktop',
+        },
+      });
+      expect(suspendedExchange.status).toBe(401);
+
+      const reactivateRes = await apiFetch(`/v1/admin/users/${userId}/status`, {
+        sessionCookie: adminSession,
+        method: 'PATCH',
+        body: { status: 'active' },
+      });
+      expect(reactivateRes.status).toBe(200);
+
+      // Replaying the burned code after reactivation must still fail with 401
+      const replayAfterReactivate = await apiFetch('/v1/auth/desktop/token', {
+        method: 'POST',
+        body: {
+          code: flow.code,
+          codeVerifier: pkce.verifier,
+          deviceName: 'QA Reactivated Replay',
+        },
+      });
+      expect(replayAfterReactivate.status).toBe(401);
+    } finally {
+      await apiFetch(`/v1/admin/users/${userId}`, { sessionCookie: adminSession, method: 'DELETE' });
+    }
+  });
 });
