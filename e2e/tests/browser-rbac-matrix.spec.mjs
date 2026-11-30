@@ -341,4 +341,65 @@ test.describe('Live RBAC Matrix, ECO Four-Eyes & Dark-Theme Full-App Audit (Zero
       await ctx.close();
     }
   });
+
+  test('Admin sub-tabs interactive & visual audit: Boat VMs, Approval Gates edit/restore, External Bridges, and Mail & Stripe Billing', async ({
+    browser,
+  }) => {
+    const adminSession = process.env.BP_SESSION_COOKIE;
+    test.skip(!adminSession, 'Requires BP_SESSION_COOKIE');
+
+    const ctx = await browser.newContext();
+    try {
+      await injectSession(ctx, adminSession);
+      const page = await ctx.newPage();
+      const mon = attachMonitors(page);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto('/#/admin');
+      await expect(page.getByText('live session')).toBeVisible();
+      await expect(page.getByRole('heading', { name: /Enterprise Admin Console/i })).toBeVisible();
+
+      // 1. Boat VMs sub-tab
+      await page.getByRole('tab', { name: 'Boat VMs', exact: true }).click();
+      await expect(page.getByRole('heading', { name: 'Managed VM fleet' })).toBeVisible();
+      await expect(page.getByText(/outbound mTLS relay/i)).toBeVisible();
+      await assertNoHorizontalOverflow(page, 'admin-boat-vms');
+      await saveShot(page, 'live-admin-boat-vms');
+
+      // 2. Approval Gates sub-tab + live threshold edit & restore
+      await page.getByRole('tab', { name: 'Approval Gates', exact: true }).click();
+      await expect(page.getByRole('heading', { name: 'Human approval gates' })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Approval queue' })).toBeVisible();
+
+      const budgetItem = page.locator('.item', { hasText: 'Spend over the LLM budget' }).first();
+      await expect(budgetItem).toBeVisible();
+      await budgetItem.getByRole('button', { name: 'Edit', exact: true }).click();
+      await budgetItem.locator('input[inputmode="decimal"]').fill('250');
+      await budgetItem.getByRole('button', { name: 'Save gate', exact: true }).click();
+      await expect(page.getByText('Spend over the LLM budget: gate updated.')).toBeVisible();
+      await expect(budgetItem).toContainText('over $250.00');
+      await saveShot(page, 'live-admin-approval-gates');
+
+      // Restore empty threshold
+      await budgetItem.getByRole('button', { name: 'Edit', exact: true }).click();
+      await budgetItem.locator('input[inputmode="decimal"]').fill('');
+      await budgetItem.getByRole('button', { name: 'Save gate', exact: true }).click();
+      await expect(page.getByText('Spend over the LLM budget: gate updated.')).toBeVisible();
+
+      // 3. External Bridges sub-tab
+      await page.getByRole('tab', { name: 'External Bridges', exact: true }).click();
+      await expect(page.getByRole('heading', { name: 'New bridge' })).toBeVisible();
+      await assertNoHorizontalOverflow(page, 'admin-bridges');
+      await saveShot(page, 'live-admin-bridges');
+
+      // 4. Mail & Stripe Billing sub-tab
+      await page.getByRole('tab', { name: 'Mail & Stripe Billing', exact: true }).click();
+      await expect(page.getByRole('button', { name: 'Open Stripe Billing Portal' })).toBeVisible();
+      await assertNoHorizontalOverflow(page, 'admin-billing');
+      await saveShot(page, 'live-admin-billing');
+
+      mon.assertClean('live-admin-subtabs-audit');
+    } finally {
+      await ctx.close();
+    }
+  });
 });
