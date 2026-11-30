@@ -15,12 +15,19 @@ use uuid::Uuid;
 /// Cap on unauthenticated signature failures per bridge per minute before
 /// shedding load with 429 (separate from the verified delivery quota).
 const PRE_AUTH_FAILURE_RPM: usize = 30;
+const DEFAULT_MAX_TRACKED_KEYS: usize = 8_192;
 
-#[derive(Default)]
 pub struct BridgeRateLimiter {
+    max_keys: usize,
     verified: Mutex<HashMap<(TenantId, Uuid), VecDeque<i64>>>,
     pre_auth_failures: Mutex<HashMap<(TenantId, Uuid), VecDeque<i64>>>,
     last_rejection_audit: Mutex<HashMap<(TenantId, Uuid), i64>>,
+}
+
+impl Default for BridgeRateLimiter {
+    fn default() -> Self {
+        Self::with_max_keys(DEFAULT_MAX_TRACKED_KEYS)
+    }
 }
 
 impl BridgeRateLimiter {
@@ -28,19 +35,33 @@ impl BridgeRateLimiter {
         Self::default()
     }
 
+    pub fn with_max_keys(max_keys: usize) -> Self {
+        Self {
+            max_keys: max_keys.max(1),
+            verified: Mutex::new(HashMap::new()),
+            pre_auth_failures: Mutex::new(HashMap::new()),
+            last_rejection_audit: Mutex::new(HashMap::new()),
+        }
+    }
+
     fn consume_from(
         map: &Mutex<HashMap<(TenantId, Uuid), VecDeque<i64>>>,
+        max_keys: usize,
         tenant: TenantId,
         bridge_id: Uuid,
         limit: usize,
         now: i64,
     ) -> Result<()> {
         let cutoff = now - 60;
-        let mut guard = map.lock().unwrap();
-        if guard.len() > 2048 {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= max_keys {
             guard.retain(|_, q| q.back().is_some_and(|&ts| ts > cutoff));
         }
-        let q = guard.entry((tenant, bridge_id)).or_default();
+        let key = (tenant, bridge_id);
+        if !guard.contains_key(&key) && guard.len() >= max_keys {
+            return Err(Error::TooManyRequests);
+        }
+        let q = guard.entry(key).or_default();
         while q.front().is_some_and(|&ts| ts <= cutoff) {
             q.pop_front();
         }
@@ -61,7 +82,7 @@ impl BridgeRateLimiter {
         now: i64,
     ) -> Result<()> {
         let limit = rpm.clamp(1, 600) as usize;
-        Self::consume_from(&self.verified, tenant, bridge_id, limit, now)
+        Self::consume_from(&self.verified, self.max_keys, tenant, bridge_id, limit, now)
     }
 
     /// Separate small pre-auth failure bucket so unauthenticated floods cannot
@@ -74,6 +95,7 @@ impl BridgeRateLimiter {
     ) -> Result<()> {
         Self::consume_from(
             &self.pre_auth_failures,
+            self.max_keys,
             tenant,
             bridge_id,
             PRE_AUTH_FAILURE_RPM,
@@ -84,15 +106,22 @@ impl BridgeRateLimiter {
     /// Returns `true` at most once per 60 seconds per bridge so unauthenticated
     /// invalid signatures cannot grow the append-only audit chain without bound.
     pub fn should_audit_rejection(&self, tenant: TenantId, bridge_id: Uuid, now: i64) -> bool {
-        let mut guard = self.last_rejection_audit.lock().unwrap();
-        if guard.len() > 2048 {
+        let mut guard = self
+            .last_rejection_audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= self.max_keys {
             let cutoff = now - 60;
             guard.retain(|_, &mut ts| ts > cutoff);
         }
-        match guard.get(&(tenant, bridge_id)) {
+        let key = (tenant, bridge_id);
+        if !guard.contains_key(&key) && guard.len() >= self.max_keys {
+            return false;
+        }
+        match guard.get(&key) {
             Some(&last) if now - last < 60 => false,
             _ => {
-                guard.insert((tenant, bridge_id), now);
+                guard.insert(key, now);
                 true
             }
         }
@@ -146,5 +175,28 @@ mod tests {
         assert!(!rl.should_audit_rejection(t, b, 1_005));
         assert!(!rl.should_audit_rejection(t, b, 1_059));
         assert!(rl.should_audit_rejection(t, b, 1_060));
+    }
+
+    #[test]
+    fn caps_tracked_keys_under_unknown_bridge_flood() {
+        let rl = BridgeRateLimiter::with_max_keys(2);
+        let t = TenantId::new();
+        let b1 = Uuid::new_v4();
+        let b2 = Uuid::new_v4();
+        let b3 = Uuid::new_v4();
+
+        assert!(rl.check_pre_auth_failure_bucket(t, b1, 1_000).is_ok());
+        assert!(rl.check_pre_auth_failure_bucket(t, b2, 1_000).is_ok());
+        assert!(matches!(
+            rl.check_pre_auth_failure_bucket(t, b3, 1_000),
+            Err(Error::TooManyRequests)
+        ));
+        assert!(rl.should_audit_rejection(t, b1, 1_000));
+        assert!(rl.should_audit_rejection(t, b2, 1_000));
+        assert!(!rl.should_audit_rejection(t, b3, 1_000));
+
+        // After the 60s window expires, stale buckets prune cleanly and new keys succeed.
+        assert!(rl.check_pre_auth_failure_bucket(t, b3, 1_061).is_ok());
+        assert!(rl.should_audit_rejection(t, b3, 1_061));
     }
 }

@@ -55,26 +55,42 @@ pub(crate) fn role_strings(roles: &[Role]) -> Vec<String> {
     roles.iter().map(|r| r.as_str().to_string()).collect()
 }
 
+const DEFAULT_MAX_TRACKED_KEYS: usize = 20_000;
+
 /// Fixed-window counter per key (in-process backstop).
 #[derive(Clone)]
 pub(crate) struct RateLimiter {
     max: u32,
     window: Duration,
+    max_keys: usize,
     hits: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
 }
 
 impl RateLimiter {
     pub(crate) fn new(max: u32, window: Duration) -> Self {
-        Self { max: max.max(1), window, hits: Arc::new(Mutex::new(HashMap::new())) }
+        Self::with_max_keys(max, window, DEFAULT_MAX_TRACKED_KEYS)
     }
 
-    /// Count `n` hits; false when the key would go over its limit.
+    pub(crate) fn with_max_keys(max: u32, window: Duration, max_keys: usize) -> Self {
+        Self {
+            max: max.max(1),
+            window,
+            max_keys: max_keys.max(1),
+            hits: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Count `n` hits; false when the key would go over its limit or when the
+    /// table is full of active keys from a distinct-key flood.
     pub(crate) fn allow_n(&self, key: &str, n: u32) -> bool {
         let now = Instant::now();
         let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
-        if hits.len() > 20_000 {
+        if hits.len() >= self.max_keys {
             let window = self.window;
             hits.retain(|_, (start, _)| now.duration_since(*start) < window);
+        }
+        if !hits.contains_key(key) && hits.len() >= self.max_keys {
+            return false;
         }
         let entry = hits.entry(key.to_string()).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
@@ -103,6 +119,16 @@ mod tests {
         assert!(l.allow_n("a", 2));
         assert!(!l.allow_n("a", 2));
         assert!(l.allow_n("b", 3));
+    }
+
+    #[test]
+    fn limiter_caps_tracked_keys_under_flood() {
+        let l = RateLimiter::with_max_keys(3, Duration::from_millis(20), 2);
+        assert!(l.allow_n("k1", 1));
+        assert!(l.allow_n("k2", 1));
+        assert!(!l.allow_n("k3", 1));
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(l.allow_n("k3", 1));
     }
 
     #[test]
