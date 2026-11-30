@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { ApiError, SESSION_ENDED_EVENT } from '../api/client';
 import { api } from '../api/endpoints';
 import {
   INITIAL_APPROVAL_GATES,
@@ -127,6 +128,10 @@ interface SessionContextValue {
   enterSandboxAsRole: (role: Role) => void;
   signOut: () => Promise<void>;
   refreshAll: () => Promise<void>;
+  /** What the last load could not read (names for the banner); empty when all is current. */
+  loadErrors: string[];
+  /** The session ended under the page; the sign-in view says so. */
+  sessionEnded: boolean;
 
   // Shared domain stores (synced with API when live, mutated in-memory in sandbox)
   boards: BoardProject[];
@@ -171,6 +176,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [activeTab, setActiveTabState] = useState<NavTab>('codev');
   const [adminSection, setAdminSection] = useState<AdminSection>('llm');
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [loadErrors, setLoadErrors] = useState<string[]>([]);
+  const [sessionEnded, setSessionEnded] = useState(false);
 
   const [boards, setBoards] = useState<BoardProject[]>([]);
   const [parts, setParts] = useState<LibraryPart[]>([]);
@@ -289,41 +296,85 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     // Ask only for what this principal may read: a 403 is noise in the console and the audit log.
     const can = (perm: Permission) => hasPermission(me, perm);
     const jobs: Array<Promise<unknown>> = [];
-    const load = <T,>(allowed: boolean, fetcher: () => Promise<T>, apply: (value: T) => void) => {
+    // What could not be read. An empty list must mean "none", never "the request failed".
+    const failed: string[] = [];
+    const load = <T,>(what: string, allowed: boolean, fetcher: () => Promise<T>, apply: (value: T) => void) => {
       if (!allowed) return;
-      jobs.push(fetcher().then(apply, () => undefined));
+      jobs.push(
+        fetcher().then(apply, (err: unknown) => {
+          // 401 ends the session (handled globally); 403 means the server knows better than
+          // the permission list we were given; 404 means this server does not have the
+          // feature. None of those is a failure to show: a 5xx or a dropped connection is.
+          if (err instanceof ApiError && [401, 403, 404].includes(err.status)) return;
+          failed.push(what);
+        }),
+      );
     };
 
-    load(can('BoardsRead'), api.listBoards, setBoards);
-    load(can('PartsRead'), api.listParts, setParts);
-    load(can('OrdersRead'), api.listOrders, setOrders);
-    load(can('VmUse') || can('VmManage'), api.listBoatVms, setBoatVms);
+    load('boards', can('BoardsRead'), api.listBoards, setBoards);
+    load('parts', can('PartsRead'), api.listParts, setParts);
+    load('orders', can('OrdersRead'), api.listOrders, setOrders);
+    load('machines', can('VmUse') || can('VmManage'), api.listBoatVms, setBoatVms);
 
     const admin = can('AdminManage');
-    load(admin, api.listUsers, setUsers);
-    load(admin, api.listIdps, setIdps);
-    load(admin, api.getLlmPolicy, setLlmPolicy);
-    load(admin, api.listApprovalGates, (res) => setApprovalGates(res.gates));
-    load(admin, api.getKeyInfo, setKeyInfo);
-    load(admin, api.listBridges, setBridges);
+    load('members', admin, api.listUsers, setUsers);
+    load('identity providers', admin, api.listIdps, setIdps);
+    load('LLM policy', admin, api.getLlmPolicy, setLlmPolicy);
+    load('approval gates', admin, api.listApprovalGates, (res) => setApprovalGates(res.gates));
+    load('tenant keys', admin, api.getKeyInfo, setKeyInfo);
+    load('bridges', admin, api.listBridges, setBridges);
     // The queue is also open to gate approvers; `/v1/me` says whether this caller is one
     // (older servers do not: fall back to the default approver roles).
     const seesQueue =
       typeof me.canViewApprovals === 'boolean'
         ? me.canViewApprovals
         : admin || can('OrdersApprove') || can('PartsRelease');
-    load(seesQueue, api.listPendingApprovals, setPendingApprovals);
-    load(can('AuditRead'), api.listAuditLogs, setAuditLogs);
-    load(can('BillingManage'), api.getBillingSummary, setBilling);
-    load(can('MailManage'), api.listMailConnectors, setMailConnectors);
-    load(can('MailManage'), api.listOrderEmails, setOrderEmails);
+    load('approvals', seesQueue, api.listPendingApprovals, setPendingApprovals);
+    load('audit log', can('AuditRead'), api.listAuditLogs, setAuditLogs);
+    load('billing', can('BillingManage'), api.getBillingSummary, setBilling);
+    load('mailboxes', can('MailManage'), api.listMailConnectors, setMailConnectors);
+    load('order mail', can('MailManage'), api.listOrderEmails, setOrderEmails);
 
     await Promise.all(jobs);
+    setLoadErrors(failed);
   }, []);
 
   const refreshAll = useCallback(async () => {
     if (sandboxMode || !principal) return;
     await loadLiveResources(principal);
+  }, [loadLiveResources, principal, sandboxMode]);
+
+  // A session that ends under the page (expired, revoked, signed out elsewhere) goes back to
+  // sign-in with the reason, instead of leaving a console where every action fails.
+  useEffect(() => {
+    if (sandboxMode || !principal) return;
+    const onEnded = () => {
+      setPrincipal(null);
+      applyStores('empty');
+      setLoadErrors([]);
+      setSessionEnded(true);
+      setToast(null);
+    };
+    window.addEventListener(SESSION_ENDED_EVENT, onEnded);
+    return () => window.removeEventListener(SESSION_ENDED_EVENT, onEnded);
+  }, [applyStores, principal, sandboxMode]);
+
+  // Come back to the tab and the data is current: re-read when the window regains focus,
+  // at most twice a minute.
+  useEffect(() => {
+    if (sandboxMode || !principal) return;
+    let last = Date.now();
+    const onFocus = () => {
+      if (document.visibilityState === 'hidden' || Date.now() - last < 30_000) return;
+      last = Date.now();
+      void loadLiveResources(principal);
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
   }, [loadLiveResources, principal, sandboxMode]);
 
   useEffect(() => {
@@ -407,6 +458,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         enterSandboxAsRole,
         signOut,
         refreshAll,
+        loadErrors,
+        sessionEnded,
         boards,
         setBoards,
         parts,

@@ -14,7 +14,7 @@ const OAUTH_ERROR_LABELS: Record<string, string> = {
 };
 
 export const LoginView: React.FC = () => {
-  const { enterSandboxAsRole, notify } = useSession();
+  const { enterSandboxAsRole, notify, sessionEnded } = useSession();
   const [orgSlug, setOrgSlug] = useState(isSandboxEnabled() ? 'aeroworks' : '');
   const [busyProvider, setBusyProvider] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -164,6 +164,11 @@ export const LoginView: React.FC = () => {
             )}
           </form>
 
+          {sessionEnded && !errorMsg && (
+            <div className="note" role="status">
+              <span>Your session ended. Sign in again to continue.</span>
+            </div>
+          )}
           {errorMsg && (
             <div className="note error" role="alert">
               <span>{errorMsg}</span>

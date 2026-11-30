@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useSession } from '../context/SessionContext';
 import { initials, personName } from '../lib/format';
 import { canAccessTab, roleLabel } from '../lib/rbac';
@@ -34,6 +34,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     toast,
     clearToast,
     signOut,
+    refreshAll,
+    loadErrors,
     enterSandboxAsRole,
     boatVms,
     boards,
@@ -48,6 +50,16 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     const timer = window.setTimeout(clearToast, 7000);
     return () => window.clearTimeout(timer);
   }, [toast, clearToast]);
+
+  const [retrying, setRetrying] = useState(false);
+  const retry = async () => {
+    setRetrying(true);
+    try {
+      await refreshAll();
+    } finally {
+      setRetrying(false);
+    }
+  };
 
   if (!principal) return null;
 
@@ -179,6 +191,18 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               DEMO DATA — Sandbox preview active. Orders, KMS keys, and audit logs are synthetic and
               not connected to a live Backplane tenant.
             </strong>
+          </div>
+        )}
+
+        {loadErrors.length > 0 && (
+          <div className="banner bad" role="alert">
+            <span>
+              Could not load {loadErrors.join(', ')}. What you see for {loadErrors.length === 1 ? 'it' : 'them'} may be
+              empty or out of date.
+            </span>
+            <button type="button" className="btn btn-sm" disabled={retrying} onClick={() => void retry()}>
+              {retrying ? 'Retrying…' : 'Retry'}
+            </button>
           </div>
         )}
 

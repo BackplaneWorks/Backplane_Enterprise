@@ -675,3 +675,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* A load failure: said plainly above the page, with the way out beside it. */
+.banner.bad {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom-color: var(--bad-line);
+  background: color-mix(in srgb, var(--bad) 7%, transparent);
+  color: var(--bad);
+}

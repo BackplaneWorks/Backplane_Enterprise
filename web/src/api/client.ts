@@ -18,6 +18,9 @@ export interface RequestOptions {
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
+/** Fired on `window` when a request other than the session probe answers 401: the session ended. */
+export const SESSION_ENDED_EVENT = 'bp:session-ended';
+
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const method = options.method ?? 'GET';
   const headers: Record<string, string> = {
@@ -53,6 +56,9 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
       if (parsed.error?.message) message = parsed.error.message;
     } catch {
       // keep HTTP fallback
+    }
+    if (response.status === 401 && path !== '/v1/me' && !path.startsWith('/v1/auth/') && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event(SESSION_ENDED_EVENT));
     }
     throw new ApiError(response.status, code, message);
   }
