@@ -874,15 +874,22 @@ dependencies = [
 name = "bp-ent-sectest"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "axum",
+ "bp-ent-bridges",
  "bp-ent-core",
  "bp-ent-orders",
+ "bp-ent-push",
  "bp-ent-relay",
+ "bp-ent-workspace",
  "http 1.5.0",
+ "http-body-util",
  "rustls-pemfile",
  "serde_json",
  "sqlx",
  "time",
  "tokio",
+ "tower",
  "uuid",
 ]
 

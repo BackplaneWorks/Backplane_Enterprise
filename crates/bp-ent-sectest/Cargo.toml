@@ -13,10 +13,17 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+axum.workspace = true
+bp-ent-bridges = { path = "../bp-ent-bridges" }
 bp-ent-core = { path = "../bp-ent-core", features = ["testkit"] }
-http.workspace = true
-serde_json.workspace = true
 bp-ent-orders = { path = "../bp-ent-orders" }
+bp-ent-push = { path = "../bp-ent-push" }
 bp-ent-relay = { path = "../bp-ent-relay" }
+bp-ent-workspace = { path = "../bp-ent-workspace" }
+http.workspace = true
+http-body-util = "0.1"
 rustls-pemfile = "2"
+serde_json.workspace = true
 time.workspace = true
+tower.workspace = true
