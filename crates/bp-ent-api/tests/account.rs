@@ -250,3 +250,64 @@ async fn the_last_member_closes_the_workspace_and_the_purge_removes_it() {
     let parts: i64 = h.admin_scalar(t, "SELECT count(*) FROM library_parts WHERE tenant_id = $1").await;
     assert_eq!(parts, 0);
 }
+
+#[tokio::test]
+async fn export_includes_linked_sign_ins_and_invitations_and_a_pending_invite_does_not_block_closing() {
+    let h = harness!();
+    let t = h.db.tenant("pending-home").await;
+    let (me, cookie) = h.session(t, Role::OrgAdmin).await;
+    let invite_mine = uuid::Uuid::new_v4();
+    let invite_other = uuid::Uuid::new_v4();
+    {
+        let mut tx = h.db.admin_pool().begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)").bind(t.0.to_string()).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO social_identities (provider, subject, tenant_id, user_id) VALUES ('github', '4242', $1, $2)")
+            .bind(t.0)
+            .bind(me.user_id.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // One invitation that was sent to me (accepted), one pending for someone else.
+        for (id, email, accepted) in [(invite_mine, me.email.to_lowercase(), true), (invite_other, "friend@example.test".to_string(), false)] {
+            sqlx::query(
+                "INSERT INTO invitations (id, tenant_id, email, role, token_hash, expires_at, accepted_at, accepted_by) \
+                 VALUES ($1, $2, $3, 'engineer', $4, now() + interval '7 days', CASE WHEN $5 THEN now() END, CASE WHEN $5 THEN $6 END)",
+            )
+            .bind(id)
+            .bind(t.0)
+            .bind(&email)
+            .bind(uuid::Uuid::new_v4().as_bytes().repeat(2))
+            .bind(accepted)
+            .bind(me.user_id.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO users (id, tenant_id, email, name, role, status) VALUES ($1, $2, 'friend@example.test', '', 'engineer', 'invited')")
+            .bind(uuid::Uuid::new_v4())
+            .bind(t.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let (s, doc, _) = h.call(Method::GET, "/v1/me/export", Cred::Cookie(&cookie), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(doc["linkedAccounts"][0]["provider"], "github");
+    assert_eq!(doc["linkedAccounts"][0]["subject"], "4242");
+    let invites = doc["invitations"].as_array().unwrap();
+    assert_eq!(invites.len(), 1, "only invitations addressed to me: {invites:?}");
+    assert_eq!(invites[0]["id"], invite_mine.to_string());
+    assert!(!doc.to_string().contains("friend@example.test"));
+
+    // The only person who ever joined may close the workspace; the pending
+    // invitation dies with it.
+    let (s, body) = h.delete_me(&me, &cookie).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["workspaceClosed"], true);
+    let open: i64 = h.admin_scalar(t, "SELECT count(*) FROM invitations WHERE tenant_id = $1 AND accepted_at IS NULL AND revoked_at IS NULL").await;
+    assert_eq!(open, 0);
+    let linked: i64 = h.admin_scalar(t, "SELECT count(*) FROM social_identities WHERE tenant_id = $1").await;
+    assert_eq!(linked, 0, "sign-in links go with the account");
+}

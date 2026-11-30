@@ -154,6 +154,49 @@ pub async fn build_export(tx: &mut Tx, p: &Principal) -> Result<Value> {
         }
     }
 
+    // Google / GitHub accounts linked for sign-in (ids only, as stored).
+    let mut linked_accounts = Vec::new();
+    if table_exists(tx, "social_identities").await? {
+        for r in sqlx::query("SELECT provider, subject, created_at FROM social_identities WHERE tenant_id = $1 AND user_id = $2 ORDER BY created_at")
+            .bind(t)
+            .bind(u)
+            .fetch_all(&mut **tx)
+            .await?
+        {
+            linked_accounts.push(json!({
+                "provider": r.get::<String, _>("provider"),
+                "subject": r.get::<String, _>("subject"),
+                "linkedAt": rfc3339(r.get("created_at")),
+            }));
+        }
+    }
+
+    // Invitations addressed to this person in this workspace (never the
+    // token, nor who sent it: that is another person's data).
+    let mut invitations = Vec::new();
+    if table_exists(tx, "invitations").await? {
+        let email: String = r.get("email");
+        for r in sqlx::query(
+            "SELECT id, role, created_at, expires_at, accepted_at, revoked_at FROM invitations \
+             WHERE tenant_id = $1 AND (email = $2 OR accepted_by = $3) ORDER BY created_at",
+        )
+        .bind(t)
+        .bind(&email)
+        .bind(u)
+        .fetch_all(&mut **tx)
+        .await?
+        {
+            invitations.push(json!({
+                "id": r.get::<uuid::Uuid, _>("id"),
+                "role": r.get::<String, _>("role"),
+                "createdAt": rfc3339(r.get("created_at")),
+                "expiresAt": rfc3339(r.get("expires_at")),
+                "acceptedAt": rfc3339_opt(r.get("accepted_at")),
+                "revokedAt": rfc3339_opt(r.get("revoked_at")),
+            }));
+        }
+    }
+
     // The caller's own actions: counts per action, and the latest entries
     // (what and on which item; details can name other people, so they stay out).
     let actor = p.user_id.to_string();
@@ -190,6 +233,8 @@ pub async fn build_export(tx: &mut Tx, p: &Principal) -> Result<Value> {
         "credentials": tokens,
         "settingsBackup": settings_backup,
         "pushDevices": push_devices,
+        "linkedAccounts": linked_accounts,
+        "invitations": invitations,
         "audit": {"total": total, "byAction": by_action, "recent": recent, "recentLimit": EXPORT_AUDIT_LIMIT},
     }))
 }
@@ -234,7 +279,10 @@ pub async fn delete_account(tx: &mut Tx, p: &Principal) -> Result<(Outcome, bool
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('bpe-admins:' || $1, 0))").bind(t.to_string()).execute(&mut **tx).await?;
     let me = sqlx::query("SELECT role, status FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE").bind(t).bind(u).fetch_one(&mut **tx).await?;
     let (role, status): (String, String) = (me.get("role"), me.get("status"));
-    let others: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE tenant_id = $1 AND id <> $2 AND status <> 'deleted'").bind(t).bind(u).fetch_one(&mut **tx).await?;
+    // Members who joined (active or suspended). Pending invitees never
+    // joined: they do not keep a workspace open, their invitations are
+    // revoked when it closes.
+    let others: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE tenant_id = $1 AND id <> $2 AND status IN ('active', 'suspended')").bind(t).bind(u).fetch_one(&mut **tx).await?;
     let close = others == 0;
 
     if close {
@@ -281,6 +329,12 @@ pub async fn delete_account(tx: &mut Tx, p: &Principal) -> Result<(Outcome, bool
         sqlx::query("UPDATE tenants SET status = 'deleted', deleted_at = now() WHERE id = $1").bind(t).execute(&mut **tx).await?;
         sqlx::query("DELETE FROM tenant_directory WHERE tenant_id = $1 AND kind = 'slug'").bind(t).execute(&mut **tx).await?;
         sqlx::query("INSERT INTO deleted_tenants (tenant_id) VALUES ($1)").bind(t).execute(&mut **tx).await?;
+        if table_exists(tx, "invitations").await? {
+            sqlx::query("UPDATE invitations SET revoked_at = now() WHERE tenant_id = $1 AND accepted_at IS NULL AND revoked_at IS NULL")
+                .bind(t)
+                .execute(&mut **tx)
+                .await?;
+        }
         audit::append_system(tx, p.tenant_id, "account", "tenant.closed", &format!("tenant:{t}"), json!({"reason": "last member deleted their account"})).await?;
     }
     Ok((outcome, close))

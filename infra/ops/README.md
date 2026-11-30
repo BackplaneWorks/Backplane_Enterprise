@@ -21,7 +21,9 @@ sudo install -d -m 700 /etc/backplane /var/backups/backplane
 # manager + a printed copy in the safe. Only the public recipient lives here.
 age-keygen -o backplane-backup.key          # on your workstation
 age-keygen -y backplane-backup.key | sudo tee /etc/backplane/backup.recipients
-# (no age? use a passphrase file instead: openssl rand -base64 48 > /etc/backplane/backup.pass)
+# (no age? use a passphrase file instead: openssl rand -base64 48 > /etc/backplane/backup.pass
+#  — fallback only: openssl CBC has no MAC, so tampering is caught only by the manifest
+#  inside the archive. Use age in production.)
 
 sudo tee /etc/backplane/backup.env >/dev/null <<'EOF'
 COMPOSE_FILE=/opt/backplane/infra/docker/docker-compose.yml

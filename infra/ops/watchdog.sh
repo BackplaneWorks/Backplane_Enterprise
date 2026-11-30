@@ -8,7 +8,8 @@
 #   - disk and inode use of each path in WATCH_PATHS (default "/ /var/lib/docker")
 #     against DISK_WARN_PCT / DISK_CRIT_PCT (80 / 90)
 #   - compose containers reported unhealthy or restarting (when COMPOSE_FILE exists)
-#   - the newest successful backup is younger than BACKUP_MAX_AGE_HOURS (26)
+#   - the newest successful backup is younger than BACKUP_MAX_AGE_HOURS (26),
+#     and so is the newest off-host upload (unless BACKUP_REQUIRE_OFFHOST=0)
 #
 # Alerts go to syslog (logger) and, when ALERT_WEBHOOK_URL is set, as JSON
 # {"text": ...} to that URL (Slack/Discord-compatible incoming webhook; the URL
@@ -33,6 +34,9 @@ DISK_CRIT_PCT="${DISK_CRIT_PCT:-90}"
 COMPOSE_FILE="${COMPOSE_FILE:-/opt/backplane/infra/docker/docker-compose.yml}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/backplane}"
 BACKUP_MAX_AGE_HOURS="${BACKUP_MAX_AGE_HOURS:-26}"
+# 1 (default): a backup only counts once it is off-host (uploaded). Set 0 on
+# a host that deliberately keeps backups local.
+BACKUP_REQUIRE_OFFHOST="${BACKUP_REQUIRE_OFFHOST:-1}"
 ALERT_WEBHOOK_URL="${ALERT_WEBHOOK_URL:-}"
 ALERT_REPEAT_MIN="${ALERT_REPEAT_MIN:-60}"
 STATE_DIR="${STATE_DIR:-/var/lib/backplane-watchdog}"
@@ -83,6 +87,15 @@ if [[ -d "$BACKUP_DIR" ]]; then
   else
     age_h=$(( ($(date +%s) - $(stat -c %Y "$marker")) / 3600 ))
     (( age_h >= BACKUP_MAX_AGE_HOURS )) && WARN+=("last backup ${age_h}h ago")
+  fi
+  if [[ "$BACKUP_REQUIRE_OFFHOST" == "1" ]]; then
+    upload="$BACKUP_DIR/.last-upload-ok"
+    if [[ ! -f "$upload" ]]; then
+      WARN+=("no off-host backup upload recorded (set BACKUP_S3_URI, or BACKUP_REQUIRE_OFFHOST=0)")
+    else
+      up_h=$(( ($(date +%s) - $(stat -c %Y "$upload")) / 3600 ))
+      (( up_h >= BACKUP_MAX_AGE_HOURS )) && WARN+=("last off-host backup upload ${up_h}h ago")
+    fi
   fi
 fi
 
