@@ -19,12 +19,46 @@ const ORDER_TONE: Record<OrderState, Tone> = {
   cancelled: 'bad',
 };
 
+// What a person may do next with an order (the server's `check_transition`). Placing it
+// (`ordered`) is the approver's step; fulfilment after that usually arrives by order mail.
+const ORDER_NEXT: Record<OrderState, Array<{ to: OrderState; label: string; approver?: boolean; quiet?: boolean }>> = {
+  draft: [
+    { to: 'quote_requested', label: 'Request quote' },
+    { to: 'pending_approval', label: 'Send for approval' },
+    { to: 'cancelled', label: 'Cancel', quiet: true },
+  ],
+  quote_requested: [
+    { to: 'pending_approval', label: 'Send for approval' },
+    { to: 'draft', label: 'Back to draft', quiet: true },
+    { to: 'cancelled', label: 'Cancel', quiet: true },
+  ],
+  pending_approval: [
+    { to: 'ordered', label: 'Approve & Place PO', approver: true },
+    { to: 'draft', label: 'Back to draft', quiet: true },
+    { to: 'cancelled', label: 'Cancel', quiet: true },
+  ],
+  ordered: [
+    { to: 'in_fabrication', label: 'Mark in fabrication' },
+    { to: 'on_hold', label: 'Hold', quiet: true },
+  ],
+  in_fabrication: [
+    { to: 'shipped', label: 'Mark shipped' },
+    { to: 'on_hold', label: 'Hold', quiet: true },
+  ],
+  shipped: [{ to: 'delivered', label: 'Mark delivered' }],
+  delivered: [],
+  on_hold: [{ to: 'cancelled', label: 'Cancel order', quiet: true }],
+  cancelled: [],
+};
+
 const LIFECYCLE_TONE: Record<PartLifecycle, Tone> = {
   Draft: 'warn',
   'In Review': 'accent',
   Released: 'ok',
   Obsolete: 'bad',
 };
+
+import { NewOrderPanel } from './purchasing/NewOrderPanel';
 
 export const PurchasingView: React.FC = () => {
   const {
@@ -50,6 +84,7 @@ export const PurchasingView: React.FC = () => {
   const [buildQty, setBuildQty] = useState(25);
   const [alternatesLineId, setAlternatesLineId] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState('');
+  const [creatingOrder, setCreatingOrder] = useState(false);
 
   // Live tenants read the BOM for the chosen board; the sandbox carries its own.
   useEffect(() => {
@@ -405,12 +440,32 @@ export const PurchasingView: React.FC = () => {
         )}
       </Panel>
 
+      {creatingOrder && (
+        <NewOrderPanel
+          boardName={boards.find((b) => b.id === selectedBoardId)?.name ?? ''}
+          quantity={buildQty}
+          bomTotalUsd={totalBomUnitUsd * buildQty}
+          onDone={() => setCreatingOrder(false)}
+        />
+      )}
+
       <div className="cols-2">
-        <Panel title="Order ledger" meta="AES-256-GCM envelope">
+        <Panel
+          title="Order ledger"
+          meta="AES-256-GCM envelope"
+          actions={
+            canWriteOrders &&
+            !creatingOrder && (
+              <button type="button" className="btn btn-sm" onClick={() => setCreatingOrder(true)}>
+                New order
+              </button>
+            )
+          }
+        >
           {orders.length === 0 ? (
             <Empty title="No orders yet" icon="key" variant="compact">
-              Orders are stored envelope-encrypted under this tenant&apos;s data key. They are
-              created when a board is sent to the fab from Backplane.
+              Orders are stored envelope-encrypted under this tenant&apos;s data key. Draft one here,
+              or send a board to the fab from Backplane.
             </Empty>
           ) : (
             orders.map((order) => (
@@ -426,34 +481,37 @@ export const PurchasingView: React.FC = () => {
                   <span className="num nowrap">{usd(order.totalCents / 100)}</span>
                 </div>
                 <div className="item-meta break">
-                  ref {order.fabReference} · DEK v{order.envelopeKeyVersion} · AAD{' '}
-                  {order.aadBinding}
-                  {order.trackingNumber ? ` · tracking ${order.trackingNumber}` : ''} · updated{' '}
-                  {fmtTime(order.updatedAt)}
+                  {order.fabReference ? `ref ${order.fabReference} · ` : ''}
+                  {order.trackingNumber ? `tracking ${order.trackingNumber} · ` : ''}
+                  {order.paymentState === 'pending' ? 'payment due · ' : order.paymentState === 'paid' ? 'paid · ' : ''}
+                  sealed with DEK v{order.envelopeKeyVersion} · updated {fmtTime(order.updatedAt)}
                 </div>
 
-                {(canWriteOrders || (canApproveOrders && order.state === 'pending_approval')) && (
-                  <div className="row tight">
-                    {canApproveOrders && order.state === 'pending_approval' && (
-                      <button
-                        type="button"
-                        className="btn btn-success btn-sm"
-                        onClick={() => void handleTransitionOrder(order, 'ordered')}
-                      >
-                        Approve &amp; Place PO
-                      </button>
-                    )}
-                    {canWriteOrders && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => void handleStripeCheckout(order)}
-                      >
-                        Pay via Stripe Checkout
-                      </button>
-                    )}
-                  </div>
-                )}
+                {(() => {
+                  const steps = ORDER_NEXT[order.state].filter((x) => (x.approver ? canApproveOrders : canWriteOrders));
+                  // Card payment is taken once an approver has passed the order and it is still awaiting payment.
+                  const payable = canApproveOrders && order.state === 'pending_approval' && order.paymentState === 'pending';
+                  if (steps.length === 0 && !payable) return null;
+                  return (
+                    <div className="item-actions">
+                      {steps.map((step) => (
+                        <button
+                          key={step.to}
+                          type="button"
+                          className={`btn btn-sm${step.approver ? ' btn-success' : step.quiet ? ' btn-ghost' : ''}`}
+                          onClick={() => void handleTransitionOrder(order, step.to)}
+                        >
+                          {step.label}
+                        </button>
+                      ))}
+                      {payable && (
+                        <button type="button" className="btn btn-sm" onClick={() => void handleStripeCheckout(order)}>
+                          Pay via Stripe Checkout
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             ))
           )}

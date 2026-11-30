@@ -176,6 +176,18 @@ export const api = {
       body: { mpn },
     }),
   listOrders: () => apiRequest<OrderRecord[]>('/v1/orders'),
+  createOrder: (payload: {
+    title: string;
+    boardName: string;
+    quantity: number;
+    currency: string;
+    totalCents: number;
+    vendorName: string;
+    fabReference: string;
+    quoteNotes: string;
+    paymentRequired: boolean;
+    customerEmail?: string;
+  }) => apiRequest<OrderRecord>('/v1/orders', { method: 'POST', body: payload }),
   transitionOrder: (orderId: string, state: OrderState) =>
     apiRequest<OrderRecord>(`/v1/orders/${encodeURIComponent(orderId)}/transition`, {
       method: 'POST',

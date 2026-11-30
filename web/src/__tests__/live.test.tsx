@@ -245,4 +245,37 @@ describe('live session', () => {
     expect(body.unitPriceUsd).toBe(0);
     expect(body.datasheetUrl).toBe('');
   });
+
+  it('drafts an order and moves it only along the steps the server allows', async () => {
+    const writes: Write[] = [];
+    const order = {
+      id: 'o-1', orderNumber: 'BP-TEST1', boardName: 'Aether', quantity: 25, totalCents: 12500, state: 'draft',
+      fabReference: 'Q-77', envelopeKeyVersion: 2, aadBinding: 'x', approvalRequired: true, paymentState: 'not_required',
+      updatedAt: '2026-11-30T00:00:00Z',
+    };
+    serve(
+      { ...base, role: 'purchasing', canViewApprovals: true, permissions: ['orders:read', 'orders:write', 'orders:approve', 'mail:manage', 'boards:read'] },
+      { '/v1/orders': [], '/v1/boards': [], '/v1/mail/connectors': [], '/v1/mail/events': [], '/v1/admin/approvals': [] },
+      writes,
+      (w) => (w.path === '/v1/orders' ? order : { ...order, state: (w.body as { state: string }).state }),
+    );
+    window.history.replaceState(null, '', '/#/purchasing');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('No orders yet')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('New order'));
+    fireEvent.change(screen.getByPlaceholderText('Motor controller rev C × 25'), { target: { value: 'Aether pilot build' } });
+    fireEvent.change(screen.getByPlaceholderText('from the quote'), { target: { value: '125' } });
+    fireEvent.click(screen.getByText('Draft order'));
+    await waitFor(() => expect(screen.getByText('BP-TEST1')).toBeInTheDocument());
+    expect(writes[0].body).toMatchObject({ title: 'Aether pilot build', quantity: 25, currency: 'USD', totalCents: 12500, paymentRequired: false });
+    expect(writes[0].body).not.toHaveProperty('customerEmail');
+
+    // A draft offers the next steps, never placement.
+    expect(screen.queryByText('Approve & Place PO')).toBeNull();
+    expect(screen.queryByText('Pay via Stripe Checkout')).toBeNull();
+    fireEvent.click(screen.getByText('Send for approval'));
+    await waitFor(() => expect(screen.getByText('Approve & Place PO')).toBeInTheDocument());
+    expect(writes[1]).toEqual({ method: 'POST', path: '/v1/orders/o-1/transition', body: { state: 'pending_approval' } });
+  });
 });
