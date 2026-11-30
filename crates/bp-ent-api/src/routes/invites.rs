@@ -265,7 +265,7 @@ async fn preview(State(st): State<ApiState>, ConnectInfo(peer): ConnectInfo<Sock
         "SELECT i.email, i.role, i.expires_at, t.name, t.slug, \
                 EXISTS (SELECT 1 FROM identity_providers p WHERE p.tenant_id = i.tenant_id AND p.enabled) AS sso \
          FROM invitations i JOIN tenants t ON t.id = i.tenant_id \
-         WHERE i.tenant_id = $1 AND i.token_hash = $2 AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now()",
+         WHERE i.tenant_id = $1 AND t.status = 'active' AND i.token_hash = $2 AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now()",
     )
     .bind(tenant.0)
     .bind(sha256(q.token.as_bytes()).as_slice())

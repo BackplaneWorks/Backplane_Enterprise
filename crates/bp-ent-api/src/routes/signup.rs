@@ -247,7 +247,8 @@ pub async fn intent_from(st: &ApiState, req: &StartReq) -> Result<Intent> {
         let mut tx = st.ctx.db.tenant_tx(tenant).await?;
         let open: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM invitations WHERE tenant_id = $1 AND token_hash = $2 \
-             AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > now())",
+             AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > now()) \
+             AND EXISTS (SELECT 1 FROM tenants WHERE id = $1 AND status = 'active')",
         )
         .bind(tenant.0)
         .bind(&token_hash)
@@ -586,7 +587,11 @@ async fn find_login(ctx: &AppCtx, who: &SocialIdentity, org_slug: Option<&str>) 
             sso_only = true;
             continue;
         }
-        let row = sqlx::query("SELECT status, last_login_at FROM users WHERE tenant_id = $1 AND id = $2")
+        // Only an active workspace (not suspended, not closed).
+        let row = sqlx::query(
+            "SELECT u.status, u.last_login_at FROM users u JOIN tenants t ON t.id = u.tenant_id \
+             WHERE u.tenant_id = $1 AND u.id = $2 AND t.status = 'active'",
+        )
             .bind(tenant.0)
             .bind(user.0)
             .fetch_optional(&mut *tx)
@@ -616,6 +621,15 @@ async fn find_login(ctx: &AppCtx, who: &SocialIdentity, org_slug: Option<&str>) 
 /// activate (or create) the member with the invited role, mark the
 /// invitation used, link the social account. Single use under row lock.
 pub async fn accept_invitation(tx: &mut Tx, tenant: TenantId, token_hash: &[u8], who: &SocialIdentity) -> Result<UserId> {
+    // A closed or suspended workspace takes no one in. FOR SHARE: a
+    // concurrent close (UPDATE tenants) waits for us, or we see its result.
+    let active: Option<bool> = sqlx::query_scalar("SELECT status = 'active' FROM tenants WHERE id = $1 FOR SHARE")
+        .bind(tenant.0)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if active != Some(true) {
+        return Err(Error::conflict("this invitation has expired, was revoked or was already used"));
+    }
     let inv = sqlx::query(
         "SELECT id, email, role FROM invitations WHERE tenant_id = $1 AND token_hash = $2 \
          AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > now() FOR UPDATE",

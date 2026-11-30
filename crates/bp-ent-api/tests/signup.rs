@@ -263,6 +263,23 @@ async fn signup_login_desktop_and_invitations() {
     let dave: String = h.scalar("SELECT status FROM users WHERE email = $1", "dave@acme.io").await;
     assert_eq!(dave, "invited", "dave can still join through the org SSO");
 
+    // 5c. A workspace that is closed or suspended takes no one in, and its
+    //     members cannot sign in with Google / GitHub.
+    let (_, gone_session) = h.signup(json!({ "provider": "github", "kind": "team", "orgName": "Gone", "orgSlug": "gone-co" }), "501|gina@gone.io|Gina").await;
+    let gone_session = gone_session.unwrap();
+    let (_, inv5, _) = h.call(Method::POST, "/v1/admin/invitations", &[(SESSION, &gone_session)], Some(json!({ "email": "hal@gone.io", "role": "engineer" }))).await;
+    let t5 = url::Url::parse(inv5["acceptUrl"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "token").unwrap().1.to_string();
+    let (st5, flow5) = h.start(json!({ "provider": "github", "invite": t5 })).await;
+    sqlx::query("UPDATE tenants SET status = 'suspended' WHERE slug = 'gone-co'").execute(h.db.admin_pool()).await.unwrap();
+    let (to, sess) = h.finish(&st5, &flow5, "502|hal@gone.io|Hal").await;
+    assert!(to.ends_with("/invite?error=invite_invalid") && sess.is_none(), "{to}");
+    let (s, _, _) = h.call(Method::GET, &format!("/v1/invites/preview?token={}", urlencode(&t5)), &[], None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = h.call(Method::POST, "/v1/signup/start", &[], Some(json!({ "provider": "github", "invite": t5 }))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (to, sess) = h.signup(json!({ "provider": "github", "intent": "login" }), "501|gina@gone.io|Gina").await;
+    assert!(to.ends_with("/login?error=no_account") && sess.is_none(), "{to}");
+
     // 6. One account owns at most MAX_OWNED_WORKSPACES workspaces.
     for _ in 1..bp_ent_api::routes::signup::MAX_OWNED_WORKSPACES {
         let (to, _) = h.signup(json!({ "provider": "github" }), "101|ada@example.com|Ada").await;
