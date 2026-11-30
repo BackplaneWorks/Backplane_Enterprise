@@ -17,21 +17,12 @@ const SECTIONS: Array<[AdminSection, string]> = [
   ['audit', 'KMS & Audit Log'],
 ];
 
-// The ids are the API's (`LlmProvider`, snake_case); the labels are for people.
-const LLM_PROVIDER_LABEL: Record<string, string> = {
-  anthropic: 'Anthropic',
-  openai: 'OpenAI',
-  google: 'Google',
-  aws_bedrock: 'AWS Bedrock',
-  azure_openai: 'Azure OpenAI',
-  self_hosted: 'Self-hosted',
-};
-
 type ChainState = 'unchecked' | 'valid' | 'broken';
 
 import { ApprovalQueue, GatesPanel } from './admin/Approvals';
 import { AuditLogPanel } from './admin/AuditSection';
 import { IdentitySection } from './admin/IdentitySection';
+import { LlmPolicySection } from './admin/LlmPolicySection';
 
 export const AdminView: React.FC = () => {
   const {
@@ -40,8 +31,6 @@ export const AdminView: React.FC = () => {
     sandboxMode,
     boatVms,
     setBoatVms,
-    llmPolicy,
-    setLlmPolicy,
     mailConnectors,
     billing,
     auditLogs,
@@ -51,8 +40,6 @@ export const AdminView: React.FC = () => {
     recordAudit,
   } = useSession();
 
-  const [newModel, setNewModel] = useState('');
-  const [newModelProvider, setNewModelProvider] = useState('anthropic');
   const [chain, setChain] = useState<{ state: ChainState; count?: number }>({ state: 'unchecked' });
 
   const handleToggleVm = async (vmId: string, action: 'wake' | 'stop') => {
@@ -85,72 +72,6 @@ export const AdminView: React.FC = () => {
       notify('success', `Boat VM ${vmId} ${action === 'wake' ? 'connected via outbound mTLS' : 'stopped'}.`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'VM action failed');
-    }
-  };
-
-  const handleToggleZdr = async () => {
-    const next = { ...llmPolicy, zdrRequired: !llmPolicy.zdrRequired };
-    try {
-      if (!sandboxMode) {
-        await api.updateLlmPolicy(next);
-      }
-      setLlmPolicy(next);
-      recordAudit('admin.llm_policy.zdr_toggled', `zdrRequired=${String(next.zdrRequired)}`);
-      notify(
-        'success',
-        next.zdrRequired
-          ? 'ZDR-only LLM routing enforced for this organization.'
-          : 'ZDR-only constraint relaxed (standard provider allowlist active).',
-      );
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to update LLM policy');
-    }
-  };
-
-  const handleAddAllowedModel = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = newModel.trim();
-    if (!trimmed) return;
-    const existing = llmPolicy.providers.some((p) => p.provider === newModelProvider);
-    const nextProviders = existing
-      ? llmPolicy.providers.map((p) =>
-          p.provider === newModelProvider
-            ? { ...p, models: Array.from(new Set([...p.models, trimmed])) }
-            : p,
-        )
-      : [...llmPolicy.providers, { provider: newModelProvider, models: [trimmed], zdr: false }];
-    const next = {
-      ...llmPolicy,
-      providers: nextProviders,
-    };
-    try {
-      if (!sandboxMode) {
-        await api.updateLlmPolicy(next);
-      }
-      setLlmPolicy(next);
-      setNewModel('');
-      recordAudit('admin.llm_policy.model_added', `${newModelProvider}:${trimmed}`);
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to update models');
-    }
-  };
-
-  // Removing a provider's last model removes the provider: an empty allowlist row allows nothing.
-  const handleRemoveModel = async (provider: string, model: string) => {
-    const next = {
-      ...llmPolicy,
-      providers: llmPolicy.providers
-        .map((p) => (p.provider === provider ? { ...p, models: p.models.filter((m) => m !== model) } : p))
-        .filter((p) => p.models.length > 0),
-    };
-    try {
-      if (!sandboxMode) {
-        await api.updateLlmPolicy(next);
-      }
-      setLlmPolicy(next);
-      recordAudit('admin.llm_policy.model_removed', `${provider}:${model}`);
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to update models');
     }
   };
 
@@ -337,124 +258,7 @@ export const AdminView: React.FC = () => {
         </>
       )}
 
-      {subTab === 'llm' && (
-        <>
-          <Panel
-            title="Routing policy"
-            actions={
-              <button
-                type="button"
-                role="switch"
-                aria-checked={llmPolicy.zdrRequired}
-                className="switch"
-                onClick={() => void handleToggleZdr()}
-              >
-                {llmPolicy.zdrRequired ? 'ZDR-Only Enforced: ON' : 'ZDR-Only Enforced: OFF'}
-              </button>
-            }
-          >
-            <div className="panel-note">
-              With ZDR-only on, agents may route only to providers under a zero-data-retention
-              contract. Turn it on if your organization&apos;s own provider agreement requires it.
-            </div>
-            <dl className="kv flush wide">
-              <dt>Zero data retention</dt>
-              <dd className={llmPolicy.zdrRequired ? 'c-ok' : undefined}>
-                {llmPolicy.zdrRequired ? 'required for every request' : 'not required'}
-              </dd>
-              <dt>External MCP servers</dt>
-              <dd>{llmPolicy.allowExternalMcp ? 'allowed' : 'approval gated'}</dd>
-              <dt>Monthly budget</dt>
-              <dd>
-                {llmPolicy.monthlyBudgetCents !== null
-                  ? usd(llmPolicy.monthlyBudgetCents / 100)
-                  : 'no cap'}
-              </dd>
-            </dl>
-          </Panel>
-
-          <Panel title="Provider allowlist" meta={llmPolicy.providers.length || undefined}>
-            {llmPolicy.providers.length === 0 ? (
-              <Empty title="No providers allowed" variant="compact">
-                Add a model ID below to start an allowlist. Until then agents cannot call any LLM.
-              </Empty>
-            ) : (
-              <div className="tbl-wrap">
-                <table className="tbl">
-                  <thead>
-                    <tr>
-                      <th>Provider</th>
-                      <th>Allowed models</th>
-                      <th className="r">Retention</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {llmPolicy.providers.map((prov) => {
-                      const blocked = llmPolicy.zdrRequired && !prov.zdr;
-                      return (
-                        <tr key={prov.provider} className={blocked ? 'off' : ''}>
-                          <td className="cell-main shrink">
-                            {LLM_PROVIDER_LABEL[prov.provider] ?? prov.provider}
-                          </td>
-                          <td>
-                            <div className="row tight">
-                              {prov.models.map((mod) => (
-                                <span key={mod} className="tag tag-x">
-                                  {mod === '*' ? 'any model' : mod}
-                                  <button
-                                    type="button"
-                                    aria-label={`Remove ${mod} from ${LLM_PROVIDER_LABEL[prov.provider] ?? prov.provider}`}
-                                    onClick={() => void handleRemoveModel(prov.provider, mod)}
-                                  >
-                                    ×
-                                  </button>
-                                </span>
-                              ))}
-                            </div>
-                          </td>
-                          <td className="r shrink">
-                            {blocked ? (
-                              <Status tone="bad">blocked by ZDR-only</Status>
-                            ) : (
-                              <Status tone={prov.zdr ? 'ok' : 'idle'}>
-                                {prov.zdr ? 'ZDR' : 'standard'}
-                              </Status>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-            <form className="panel-foot" onSubmit={(e) => void handleAddAllowedModel(e)}>
-              <select
-                className="select fit"
-                aria-label="Provider"
-                value={newModelProvider}
-                onChange={(e) => setNewModelProvider(e.target.value)}
-              >
-                {Object.entries(LLM_PROVIDER_LABEL).map(([id, label]) => (
-                  <option key={id} value={id}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-              <input
-                className="input mono"
-                aria-label="Model ID"
-                placeholder="Add allowed model ID (e.g. claude-haiku-4)"
-                value={newModel}
-                onChange={(e) => setNewModel(e.target.value)}
-              />
-              <button type="submit" className="btn btn-primary btn-sm" disabled={!newModel.trim()}>
-                Allow Model
-              </button>
-            </form>
-          </Panel>
-        </>
-      )}
+      {subTab === 'llm' && <LlmPolicySection />}
 
       {subTab === 'gates' && (
         <div className="cols-2">
