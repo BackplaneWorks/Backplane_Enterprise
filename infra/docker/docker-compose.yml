@@ -134,6 +134,8 @@ services:
       BP_API_BASE_URL: ${BP_API_BASE_URL:-http://localhost:8080}
       BP_INSECURE_COOKIES: ${BP_INSECURE_COOKIES:-1}
       BP_TRUSTED_PROXY_HOPS: ${BP_TRUSTED_PROXY_HOPS:-0}
+      BP_HTTP_ALLOW_PRIVATE: ${BP_HTTP_ALLOW_PRIVATE:-0}
+      BP_EXTRA_CA_CERT_FILE: ${BP_EXTRA_CA_CERT_FILE:-}
       BP_KMS_PROVIDER: local
       BP_KEK: ${BP_KEK:?set BP_KEK=<id>:<32-byte-base64> in .env}
       BP_BOAT_CA_CERT_FILE: /etc/backplane-boat-ca/ca.crt

@@ -1,0 +1,9 @@
+FROM python:3.12-alpine
+
+RUN apk add --no-cache openssl curl
+
+WORKDIR /opt/bp-local
+COPY mock_apns.py /opt/bp-local/mock_apns.py
+COPY local_oidc.py /opt/bp-local/local_oidc.py
+
+RUN chmod +x /opt/bp-local/mock_apns.py /opt/bp-local/local_oidc.py

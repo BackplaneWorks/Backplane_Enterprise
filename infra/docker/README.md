@@ -10,7 +10,7 @@ Single-command self-hosted deployment of the unified Backplane Enterprise binary
 
 > **Production TLS Note:** By default, Compose listens on plain HTTP (`http://localhost:8080`) with `BP_INSECURE_COOKIES=1` for local evaluation. In production self-hosted deployments, terminate TLS 1.3 in front of `app:8080` (Caddy/Traefik/ALB), set `BP_PUBLIC_ORIGIN=https://<your-domain>`, `BP_INSECURE_COOKIES=0`, and `BP_TRUSTED_PROXY_HOPS=1`.
 
-## Quick Start
+## Quick Start (Self-Hosted)
 
 ```bash
 cp infra/docker/.env.example infra/docker/.env
@@ -18,3 +18,13 @@ cp infra/docker/.env.example infra/docker/.env
 # Edit infra/docker/.env with strong passwords
 docker compose -f infra/docker/docker-compose.yml --env-file infra/docker/.env up -d --build
 ```
+
+## Local Zero-AWS Full-Stack Mode (OIDC + Mock APNs + Boat)
+
+`infra/docker/docker-compose.local.yml` adds local HTTPS OIDC (`local-oidc` on `:8444`) and mock APNs (`mock-apns` on `:8099`) sidecars so the entire control plane, SSO login, push gateway, and Boat mTLS relay run end-to-end with zero AWS dependencies:
+
+```bash
+./infra/docker/local/bootstrap-local.sh
+```
+
+This brings up the stack, seeds orgs `acme` (all 5 RBAC roles) and `beta`, configures `local-oidc`, and writes local test tokens (`0600`) to `/tmp/bp-ent-local/tokens.json` plus the local OIDC CA certificate to `/tmp/bp-ent-local/local-oidc-ca.crt`.

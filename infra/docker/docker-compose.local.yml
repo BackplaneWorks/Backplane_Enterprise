@@ -1,0 +1,67 @@
+services:
+  mock-apns:
+    build:
+      context: ./local
+      dockerfile: Dockerfile.local-services
+    restart: unless-stopped
+    command: ["python3", "/opt/bp-local/mock_apns.py"]
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${MOCK_APNS_PORT:-8099}:8099"
+    networks:
+      - bp_internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8099/healthz >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  local-oidc:
+    build:
+      context: ./local
+      dockerfile: Dockerfile.local-services
+    restart: unless-stopped
+    command: ["python3", "/opt/bp-local/local_oidc.py"]
+    environment:
+      OIDC_ISSUER: https://local-oidc:8444
+      OIDC_BROWSER_ORIGIN: https://localhost:8444
+      OIDC_CLIENT_ID: ${LOCAL_OIDC_CLIENT_ID:-bp-local-client}
+      OIDC_CLIENT_SECRET: ${LOCAL_OIDC_SECRET:-bp-local-oidc-secret-change-me}
+    volumes:
+      - local_oidc_ca:/etc/local-oidc-ca
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${LOCAL_OIDC_PORT:-8444}:8444"
+    networks:
+      - bp_internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsSk https://127.0.0.1:8444/healthz >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      boat-ca-init:
+        condition: service_completed_successfully
+      mock-apns:
+        condition: service_healthy
+      local-oidc:
+        condition: service_healthy
+    environment:
+      BP_PUBLIC_ORIGIN: http://localhost:8080
+      BP_API_BASE_URL: http://localhost:8080
+      BP_INSECURE_COOKIES: "1"
+      BP_TRUSTED_PROXY_HOPS: "0"
+      BP_HTTP_ALLOW_PRIVATE: "1"
+      BP_EXTRA_CA_CERT_FILE: /etc/local-oidc-ca/ca.crt
+      BP_APNS_MOCK_URL: http://mock-apns:8099
+      BP_RELAY_MTLS_HOST: app,localhost
+    volumes:
+      - boat_ca:/etc/backplane-boat-ca:ro
+      - local_oidc_ca:/etc/local-oidc-ca:ro
+
+volumes:
+  local_oidc_ca:
