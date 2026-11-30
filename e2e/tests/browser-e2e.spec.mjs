@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { test, expect } from '@playwright/test';
-import { BASE_URL, cookieNameForBaseUrl, isSandboxMode } from '../lib/api-client.mjs';
+import { BASE_URL, cacheSessionCookie, cookieNameForBaseUrl, isSandboxMode } from '../lib/api-client.mjs';
 
 const SCREENSHOT_DIR = path.resolve(process.cwd(), 'artifacts/screenshots');
 
@@ -348,6 +348,12 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       await page.waitForURL((u) => u.origin === new URL(BASE_URL).origin);
       await expect(page.locator('nav.nav')).toBeVisible();
       await expect(page.getByText('live session')).toBeVisible();
+
+      const cookies = await page.context().cookies(BASE_URL);
+      const sessCookie = cookies.find((c) => c.name === cookieNameForBaseUrl(BASE_URL));
+      if (sessCookie?.value) {
+        cacheSessionCookie('ext@acme.test', sessCookie.value);
+      }
 
       const nav = page.locator('nav.nav');
       await expect(nav.getByRole('button', { name: /Library/i })).toHaveCount(0);

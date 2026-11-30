@@ -402,4 +402,81 @@ test.describe('Live RBAC Matrix, ECO Four-Eyes & Dark-Theme Full-App Audit (Zero
       await ctx.close();
     }
   });
+
+  test('Admin SSO & RBAC Live credentials panel (fc86d1e) marks current session "in use" and revokes a member API token -> 401', async ({
+    browser,
+  }) => {
+    const adminSession = process.env.BP_SESSION_COOKIE;
+    test.skip(!adminSession, 'Requires BP_SESSION_COOKIE');
+
+    const engSession = await getOrMintSessionCookie('eng@acme.test');
+    const ts = Date.now();
+    const tokenName = `qa-ui-cred-${ts}`;
+    const mint = await apiFetch('/v1/me/tokens', {
+      sessionCookie: engSession,
+      method: 'POST',
+      body: { name: tokenName, scopes: ['boards:read'] },
+    });
+    expect(mint.status).toBe(201);
+    const scopedToken = mint.json?.token;
+    const tokenId = mint.json?.tokenId;
+    expect(scopedToken).toBeTruthy();
+    expect(tokenId).toBeTruthy();
+
+    const preCheck = await apiFetch('/v1/me', { token: scopedToken });
+    expect(preCheck.status).toBe(200);
+
+    const ctx = await browser.newContext();
+    try {
+      await injectSession(ctx, adminSession);
+      const page = await ctx.newPage();
+      const mon = attachMonitors(page);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto('/#/admin');
+      await expect(page.getByText('live session')).toBeVisible();
+
+      await page.getByRole('tab', { name: 'SSO & RBAC', exact: true }).click();
+      await expect(page.getByRole('heading', { name: 'Live credentials' })).toBeVisible();
+
+      const filter = page.getByLabel('Filter credentials');
+      await expect(filter).toBeVisible();
+
+      // Current session row shows "in use" and cannot be self-revoked
+      await filter.selectOption('session');
+      for (let i = 0; i < 10; i += 1) {
+        if ((await page.locator('tr', { hasText: 'this session' }).count()) > 0) break;
+        const showMore = page.getByRole('button', { name: 'Show more', exact: true });
+        if ((await showMore.count()) === 0) break;
+        await showMore.click();
+      }
+      const selfRow = page.locator('tr', { hasText: 'this session' }).first();
+      await expect(selfRow).toBeVisible();
+      await expect(selfRow).toContainText('in use');
+      await expect(selfRow.getByRole('button', { name: /Revoke/i })).toHaveCount(0);
+
+      // Filter to API tokens, capture Live credentials panel, and revoke eng@acme.test's token in UI
+      await filter.selectOption('user_token');
+      const tokenRow = page.locator('tr', { hasText: tokenName }).first();
+      await expect(tokenRow).toBeVisible();
+      await assertNoHorizontalOverflow(page, 'admin-live-credentials');
+      await saveShot(page, 'live-admin-credentials');
+
+      await tokenRow.getByRole('button', { name: /Revoke/i }).click();
+      await tokenRow.getByRole('button', { name: 'End it', exact: true }).click();
+      await expect(page.getByText('API token of eng@acme.test ended. It stops working at once.')).toBeVisible();
+      await expect(page.locator('tr', { hasText: tokenName })).toHaveCount(0);
+
+      // Revoked token must immediately fail with 401
+      const postCheck = await apiFetch('/v1/me', { token: scopedToken });
+      expect(postCheck.status).toBe(401);
+
+      mon.assertClean('live-admin-credentials-revoke');
+    } finally {
+      await ctx.close();
+      await apiFetch(`/v1/admin/tokens/${tokenId}`, {
+        sessionCookie: adminSession,
+        method: 'DELETE',
+      });
+    }
+  });
 });

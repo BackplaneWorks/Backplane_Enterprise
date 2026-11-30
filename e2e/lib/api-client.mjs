@@ -123,6 +123,15 @@ function writeSessionCache(cacheFile, nextEntries) {
   }
 }
 
+export function cacheSessionCookie(persona, sessionVal, { orgSlug = 'acme', baseUrl = BASE_URL } = {}) {
+  if (!sessionVal) return;
+  const cacheFile = process.env.BP_SESSION_CACHE_FILE || DEFAULT_SESSION_CACHE_FILE;
+  const cacheKey = `${baseUrl}|${orgSlug}|${persona}`;
+  const existing = readSessionCache(cacheFile);
+  existing[cacheKey] = sessionVal;
+  writeSessionCache(cacheFile, existing);
+}
+
 /**
  * Reuse a cached live browser session cookie when /v1/me confirms it is still valid
  * (0 auth rate-limiter hits), otherwise mint a fresh one via the local OIDC IdP.
