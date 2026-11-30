@@ -14,6 +14,7 @@ import type {
   CreateBridgeResponse,
   EcoRecord,
   IdpConfig,
+  NewIdpRequest,
   IdpProviderKind,
   KeyInfo,
   LibraryPart,
@@ -91,6 +92,14 @@ export const api = {
 
   // Co-Development (Boards, Pin Comments, ECOs)
   listBoards: () => apiRequest<BoardProject[]>('/v1/boards'),
+  createBoard: (payload: {
+    name: string;
+    slug: string;
+    description: string;
+    widthMm: number;
+    heightMm: number;
+    layerCount: number;
+  }) => apiRequest<BoardProject>('/v1/boards', { method: 'POST', body: payload }),
   addPinComment: (
     boardId: string,
     payload: Omit<PinComment, 'id' | 'boardId' | 'authorEmail' | 'resolved' | 'createdAt'>,
@@ -205,7 +214,20 @@ export const api = {
       method: 'PATCH',
       body: { role },
     }),
+  inviteUser: (payload: { email: string; displayName: string; role: Role }) =>
+    apiRequest<OrgUser>('/v1/admin/users', { method: 'POST', body: payload }),
+  setUserStatus: (userId: string, status: 'active' | 'suspended') =>
+    apiRequest<OrgUser>(`/v1/admin/users/${encodeURIComponent(userId)}/status`, {
+      method: 'PATCH',
+      body: { status },
+    }),
+  deleteUser: (userId: string) =>
+    apiRequest<void>(`/v1/admin/users/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
   listIdps: () => apiRequest<IdpConfig[]>('/v1/admin/idp'),
+  createIdp: (payload: NewIdpRequest) =>
+    apiRequest<IdpConfig>('/v1/admin/idp', { method: 'POST', body: payload }),
+  deleteIdp: (idpId: string) =>
+    apiRequest<void>(`/v1/admin/idp/${encodeURIComponent(idpId)}`, { method: 'DELETE' }),
   getLlmPolicy: () => apiRequest<LlmPolicy>('/v1/admin/llm-policy'),
   updateLlmPolicy: (policy: LlmPolicy) =>
     apiRequest<LlmPolicy>('/v1/admin/llm-policy', {

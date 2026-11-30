@@ -154,6 +154,7 @@ interface SessionContextValue {
   setKeyInfo: React.Dispatch<React.SetStateAction<KeyInfo>>;
   billing: BillingSummary;
   idps: IdpConfig[];
+  setIdps: React.Dispatch<React.SetStateAction<IdpConfig[]>>;
   users: OrgUser[];
   setUsers: React.Dispatch<React.SetStateAction<OrgUser[]>>;
   bridges: BridgeConfig[];
@@ -365,10 +366,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setSandboxMode(true);
     setActiveTabState(getDefaultTabForRole(role));
     setAdminSection('llm');
-    setToast({
-      kind: 'info',
-      text: `Sandbox preview active as ${nextPrincipal.displayName} (${role}). No backend mutations sent.`,
-    });
+    // The banner and the top bar already say this is the sandbox: no toast over the page.
+    setToast(null);
   }, [applyStores, sandboxMode]);
 
   const signOut = useCallback(async () => {
@@ -429,6 +428,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setKeyInfo,
         billing,
         idps,
+        setIdps,
         users,
         setUsers,
         bridges,

@@ -1173,3 +1173,50 @@ button.item-link:hover {
   flex: none;
   width: auto;
 }
+
+/* A create form opened inside a panel, above its list. */
+.inset-form {
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+/* Row actions under a list item (ECO transitions). */
+.item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+/* A tag with a remove control (allowlisted models). */
+.tag-x {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 0;
+}
+
+.tag-x button {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--faint);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tag-x button:hover {
+  color: var(--bad);
+}
+
+/* Contain absolutely placed children (screen-reader-only captions) inside the scroller,
+   or they widen the page when the table scrolls. */
+.tbl-wrap {
+  position: relative;
+}

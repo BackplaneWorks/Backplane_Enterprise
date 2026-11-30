@@ -4,12 +4,30 @@ import { App } from '../App';
 
 // A live session: `/v1/me` answers, and every other read is recorded so the
 // tests can say exactly which endpoints a role's page load touches.
-function serve(me: Record<string, unknown>, routes: Record<string, unknown> = {}) {
+interface Write {
+  method: string;
+  path: string;
+  body: unknown;
+}
+
+function serve(
+  me: Record<string, unknown>,
+  routes: Record<string, unknown> = {},
+  writes: Write[] = [],
+  answer: (w: Write) => unknown = () => ({}),
+) {
   const seen: string[] = [];
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input).split('?')[0];
+      const method = init?.method ?? 'GET';
+      if (method !== 'GET') {
+        const write = { method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined };
+        writes.push(write);
+        expect((init?.headers as Record<string, string>)['X-BP-CSRF']).toBe('1');
+        return { ok: true, status: 200, statusText: 'OK', json: async () => answer(write) };
+      }
       seen.push(path);
       const body = path === '/v1/me' ? me : routes[path];
       if (body === undefined) {
@@ -86,7 +104,7 @@ describe('live session', () => {
             categoryId: '33333333-0000-4000-8000-000000000001',
             value: '3A buck',
             packageName: 'SOT-23-6',
-            lifecycle: 'draft',
+            lifecycle: 'Draft',
             preferredByFab: false,
             fabStockQty: 0,
             unitPriceUsd: 0.42,
@@ -121,5 +139,86 @@ describe('live session', () => {
     expect(window.location.pathname).toBe('/');
     expect(window.location.search).toBe('');
     expect(window.location.hash).toBe('#/purchasing');
+  });
+
+  const ADMIN = {
+    ...base,
+    role: 'org_admin',
+    permissions: [
+      'parts:read', 'parts:write', 'parts:release', 'boards:read', 'boards:comment', 'boards:write',
+      'orders:read', 'orders:write', 'orders:approve', 'mail:manage', 'billing:manage',
+      'vm:use', 'vm:manage', 'llm:use', 'admin:manage', 'audit:read',
+    ],
+  };
+
+  it('invites a member and adds an identity provider with the fields the API validates', async () => {
+    const writes: Write[] = [];
+    serve(ADMIN, { '/v1/admin/users': [], '/v1/admin/idp': [] }, writes, (w) =>
+      w.path === '/v1/admin/users'
+        ? { id: 'u-2', email: 'sam@aeroworks.example', displayName: 'Sam', role: 'librarian', status: 'invited', lastLoginAt: null }
+        : { id: 'i-1', provider: 'google', displayName: 'Google Workspace', domain: 'aeroworks.example', enabled: true, enforcedSso: true, redirectUri: 'https://bp.example/v1/auth/oauth/callback' },
+    );
+    window.history.replaceState(null, '', '/#/admin/sso');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('No members')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('Invite member'));
+    fireEvent.change(screen.getByPlaceholderText('name@example.com'), { target: { value: ' Sam@AeroWorks.example ' } });
+    fireEvent.change(screen.getByLabelText('Invite role'), { target: { value: 'librarian' } });
+    fireEvent.click(screen.getByText('Send invite'));
+    await waitFor(() => expect(screen.getByText('sam@aeroworks.example')).toBeInTheDocument());
+    expect(writes[0]).toEqual({
+      method: 'POST',
+      path: '/v1/admin/users',
+      body: { email: 'sam@aeroworks.example', displayName: '', role: 'librarian' },
+    });
+
+    fireEvent.click(screen.getAllByText('Add provider')[0]);
+    fireEvent.change(screen.getByPlaceholderText('example.com'), { target: { value: 'aeroworks.example' } });
+    fireEvent.change(screen.getByLabelText('Client ID *'), { target: { value: 'cid' } });
+    fireEvent.change(screen.getByLabelText(/Client secret/), { target: { value: 's3cret' } });
+    const submit = screen.getAllByText('Add provider').find((el) => (el as HTMLButtonElement).type === 'submit');
+    fireEvent.click(submit!);
+    await waitFor(() => expect(screen.getByText('https://bp.example/v1/auth/oauth/callback')).toBeInTheDocument());
+    expect(writes[1].path).toBe('/v1/admin/idp');
+    expect(writes[1].body).toEqual({
+      provider: 'google',
+      displayName: 'Google Workspace',
+      enabled: true,
+      allowedDomains: [],
+      autoProvision: false,
+      defaultRole: 'engineer',
+      directoryId: 'aeroworks.example',
+      clientId: 'cid',
+      clientSecret: 's3cret',
+    });
+    // The secret does not linger in the page once sent.
+    expect(document.body.innerHTML).not.toContain('s3cret');
+  });
+
+  it('creates a board, and keeps the author from approving their own ECO', async () => {
+    const writes: Write[] = [];
+    const eco = { id: 'e-1', code: 'ECO-1', title: 'Add TVS', rationale: 'ESD', status: 'in_review', createdBy: base.email, createdAt: '2026-11-29T10:00:00Z' };
+    const board = { id: 'b-1', name: 'Aether', slug: 'aether', widthMm: 100, heightMm: 80, layerCount: 4, revisions: [], components: [], comments: [], diffs: [], ecos: [eco] };
+    serve(ADMIN, { '/v1/boards': [board] }, writes, (w) =>
+      w.path === '/v1/boards'
+        ? { ...board, id: 'b-2', name: 'Motor controller', slug: 'motor-controller', ecos: [] }
+        : { ...eco, status: 'draft' },
+    );
+    window.history.replaceState(null, '', '/#/codev');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('ECO-1')).toBeInTheDocument());
+
+    expect(screen.getByText('Approve')).toBeDisabled();
+    expect(screen.getByText('Reject')).toBeDisabled();
+    fireEvent.click(screen.getByText('Back to draft'));
+    await waitFor(() => expect(screen.getByText('Submit for review')).toBeInTheDocument());
+    expect(writes[0]).toEqual({ method: 'POST', path: '/v1/boards/b-1/ecos/e-1/transition', body: { status: 'draft' } });
+
+    fireEvent.click(screen.getByText('New board'));
+    fireEvent.change(screen.getByPlaceholderText('Motor controller rev C'), { target: { value: 'Motor controller' } });
+    fireEvent.click(screen.getByText('Create board'));
+    await waitFor(() => expect(screen.getByText(/Motor controller created/)).toBeInTheDocument());
+    expect(writes[1].body).toEqual({ name: 'Motor controller', slug: 'motor-controller', description: '', widthMm: 100, heightMm: 80, layerCount: 4 });
   });
 });

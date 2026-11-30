@@ -3,10 +3,9 @@ import { api } from '../api/endpoints';
 import { BridgesPanel } from '../components/BridgesPanel';
 import { Empty, PageHead, Panel, Stat, Status, Tag } from '../components/ui';
 import { useSession } from '../context/SessionContext';
-import { fmtTime, humanize, personName, shortHash, usd } from '../lib/format';
-import { roleLabel } from '../lib/rbac';
+import { fmtTime, humanize, shortHash, usd } from '../lib/format';
 import { sanitizeExternalUrl } from '../lib/safeUrl';
-import type { AdminSection, Role } from '../types/domain';
+import type { AdminSection } from '../types/domain';
 
 const SECTIONS: Array<[AdminSection, string]> = [
   ['llm', 'LLM Policy & ZDR'],
@@ -28,24 +27,15 @@ const LLM_PROVIDER_LABEL: Record<string, string> = {
   self_hosted: 'Self-hosted',
 };
 
-const IDP_LABEL: Record<string, string> = {
-  google: 'Google Workspace',
-  microsoft: 'Microsoft Entra ID',
-  oidc: 'OpenID Connect',
-  saml: 'SAML 2.0',
-};
-
 type ChainState = 'unchecked' | 'valid' | 'broken';
+
+import { IdentitySection } from './admin/IdentitySection';
 
 export const AdminView: React.FC = () => {
   const {
-    principal,
     adminSection: subTab,
     navigate,
     sandboxMode,
-    users,
-    setUsers,
-    idps,
     boatVms,
     setBoatVms,
     llmPolicy,
@@ -66,19 +56,6 @@ export const AdminView: React.FC = () => {
   const [newModel, setNewModel] = useState('');
   const [newModelProvider, setNewModelProvider] = useState('anthropic');
   const [chain, setChain] = useState<{ state: ChainState; count?: number }>({ state: 'unchecked' });
-
-  const handleRoleChange = async (userId: string, role: Role) => {
-    try {
-      if (!sandboxMode) {
-        await api.updateUserRole(userId, role);
-      }
-      setUsers((prev) => prev.map((u) => (u.id === userId ? { ...u, role } : u)));
-      recordAudit('admin.rbac.role_updated', `${userId} -> ${role}`);
-      notify('success', `Updated user role to ${roleLabel(role)}.`);
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Role update failed');
-    }
-  };
 
   const handleToggleVm = async (vmId: string, action: 'wake' | 'stop') => {
     try {
@@ -155,6 +132,25 @@ export const AdminView: React.FC = () => {
       setLlmPolicy(next);
       setNewModel('');
       recordAudit('admin.llm_policy.model_added', `${newModelProvider}:${trimmed}`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to update models');
+    }
+  };
+
+  // Removing a provider's last model removes the provider: an empty allowlist row allows nothing.
+  const handleRemoveModel = async (provider: string, model: string) => {
+    const next = {
+      ...llmPolicy,
+      providers: llmPolicy.providers
+        .map((p) => (p.provider === provider ? { ...p, models: p.models.filter((m) => m !== model) } : p))
+        .filter((p) => p.models.length > 0),
+    };
+    try {
+      if (!sandboxMode) {
+        await api.updateLlmPolicy(next);
+      }
+      setLlmPolicy(next);
+      recordAudit('admin.llm_policy.model_removed', `${provider}:${model}`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to update models');
     }
@@ -274,110 +270,7 @@ export const AdminView: React.FC = () => {
         ))}
       </div>
 
-      {subTab === 'sso' && (
-        <>
-          <Panel title="Identity providers" meta={idps.length || undefined}>
-            {idps.length === 0 ? (
-              <Empty title="No identity provider configured" icon="people" variant="compact">
-                Members sign in through your IdP: Google Workspace, Microsoft Entra ID, any OIDC
-                issuer or SAML 2.0. Providers are registered with the control plane by the operator;
-                once one exists it is listed here with its verified domain and enforcement mode.
-              </Empty>
-            ) : (
-              <div className="tbl-wrap">
-                <table className="tbl">
-                  <thead>
-                    <tr>
-                      <th>Provider</th>
-                      <th>Verified domain</th>
-                      <th>Enforcement</th>
-                      <th className="r">State</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {idps.map((idp) => (
-                      <tr key={idp.id} className={idp.enabled ? '' : 'off'}>
-                        <td>
-                          <div className="cell-main">
-                            {idp.displayName ?? IDP_LABEL[idp.provider] ?? idp.provider}
-                          </div>
-                          <div className="cell-sub">{idp.provider}</div>
-                        </td>
-                        <td>{idp.domain}</td>
-                        <td className="dim">
-                          {idp.enforcedSso ? 'SSO required' : 'SSO optional'}
-                        </td>
-                        <td className="r">
-                          <Status tone={idp.enabled ? 'ok' : 'idle'}>
-                            {idp.enabled ? 'enabled' : 'disabled'}
-                          </Status>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Panel>
-
-          <Panel title="Members & roles" meta={users.length || undefined}>
-            {users.length === 0 ? (
-              <Empty title="No members" icon="people" variant="compact">
-                Members are provisioned on first SSO sign-in.
-              </Empty>
-            ) : (
-              <div className="tbl-wrap">
-                <table className="tbl">
-                  <thead>
-                    <tr>
-                      <th>Member</th>
-                      <th>Email</th>
-                      <th>Status</th>
-                      <th>Last sign-in</th>
-                      <th className="r">Role</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {users.map((u) => (
-                      <tr key={u.id}>
-                        <td className="cell-main">
-                          {personName(u.displayName, u.email)}
-                          {u.id === principal?.userId && <span className="faint"> (you)</span>}
-                        </td>
-                        <td className="dim">{u.email}</td>
-                        <td>
-                          <Status
-                            tone={
-                              u.status === 'active' ? 'ok' : u.status === 'invited' ? 'accent' : 'bad'
-                            }
-                          >
-                            {u.status}
-                          </Status>
-                        </td>
-                        <td className="faint nowrap">{fmtTime(u.lastLoginAt, 'never')}</td>
-                        <td className="r shrink">
-                          <select
-                            aria-label={`Role for ${u.email}`}
-                            className="select auto"
-                            value={u.role}
-                            onChange={(e) => void handleRoleChange(u.id, e.target.value as Role)}
-                          >
-                            <option value="org_admin">Org Admin</option>
-                            <option value="engineer">Engineer</option>
-                            <option value="librarian">Librarian</option>
-                            <option value="purchasing">Purchasing</option>
-                            <option value="external_reviewer">External Reviewer</option>
-                          </select>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Panel>
-        </>
-      )}
+      {subTab === 'sso' && <IdentitySection />}
 
       {subTab === 'vms' && (
         <>
@@ -541,7 +434,16 @@ export const AdminView: React.FC = () => {
                           <td>
                             <div className="row tight">
                               {prov.models.map((mod) => (
-                                <Tag key={mod}>{mod === '*' ? 'any model' : mod}</Tag>
+                                <span key={mod} className="tag tag-x">
+                                  {mod === '*' ? 'any model' : mod}
+                                  <button
+                                    type="button"
+                                    aria-label={`Remove ${mod} from ${LLM_PROVIDER_LABEL[prov.provider] ?? prov.provider}`}
+                                    onClick={() => void handleRemoveModel(prov.provider, mod)}
+                                  >
+                                    ×
+                                  </button>
+                                </span>
                               ))}
                             </div>
                           </td>

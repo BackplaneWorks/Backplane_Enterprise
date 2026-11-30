@@ -49,6 +49,13 @@ const ROLES = [
   { role: 'purchasing', button: 'Enter as Purchasing', routes: ['overview', 'purchasing'] },
   { role: 'external_reviewer', button: 'Enter as CM / Reviewer', routes: ['overview', 'codev'] },
 ].slice(0, quick ? 1 : undefined);
+// Open states worth a picture: the route, a name, and the buttons to press first.
+const OPEN_STATES = {
+  org_admin: [
+    { route: 'admin/sso', name: 'admin-sso-forms', press: ['Add provider', 'Invite member'] },
+    { route: 'codev', name: 'codev-new-board', press: ['New board'] },
+  ],
+};
 const EXTRA_ROUTES = (process.env.VISUAL_ROUTES || '').split(',').filter(Boolean);
 
 // ---- build ---------------------------------------------------------------
@@ -204,7 +211,15 @@ async function snap(cdp, log, name, vp) {
         }
         return true;
       }).slice(0, 4).map((el) => el.tagName.toLowerCase() + '.' + String(el.className).split(' ').join('.'));
-      return { sideways: de.scrollWidth > de.clientWidth + 1, scrollWidth: de.scrollWidth, wide };
+      const sideways = de.scrollWidth > de.clientWidth + 1;
+      // When the page itself scrolls, name what is wider than it: the first few elements, outermost first.
+      const culprits = sideways
+        ? [...document.querySelectorAll('body *')]
+            .filter((el) => el.scrollWidth > de.clientWidth + 1 || el.getBoundingClientRect().width > de.clientWidth + 1)
+            .slice(0, 5)
+            .map((el) => el.tagName.toLowerCase() + '.' + String(el.className).split(' ').join('.') + '(' + Math.round(el.getBoundingClientRect().width) + ')')
+        : [];
+      return { sideways, scrollWidth: de.scrollWidth, wide: sideways ? culprits : wide };
     })()`,
   );
   if (metrics.sideways) problems.push(`${name}: page scrolls sideways (${metrics.scrollWidth}px > ${vp.w}px) ${metrics.wide.join(', ')}`);
@@ -248,6 +263,20 @@ try {
             await sleep(150);
             await evaluate(cdp, `window.scrollTo(0, 0)`);
             await snap(cdp, log, `${theme}-${vp.name}-${role}-${route.replace('/', '-')}`, vp);
+          }
+          for (const state of OPEN_STATES[role] ?? []) {
+            await evaluate(cdp, `location.hash = '#/${state.route}'`);
+            await sleep(150);
+            for (const label of state.press) {
+              const pressed = await evaluate(
+                cdp,
+                `(() => { const b = [...document.querySelectorAll('button')].find((x) => x.textContent.trim() === ${JSON.stringify(label)}); if (b) b.click(); return !!b; })()`,
+              );
+              if (!pressed) problems.push(`${theme}-${vp.name}-${role}-${state.name}: no "${label}" button`);
+              await sleep(60);
+            }
+            await evaluate(cdp, `window.scrollTo(0, 0)`);
+            await snap(cdp, log, `${theme}-${vp.name}-${role}-${state.name}`, vp);
           }
         }
       });

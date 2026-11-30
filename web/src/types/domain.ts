@@ -82,7 +82,7 @@ export interface BoardDiffEntry {
   detail: string;
 }
 
-export type EcoStatus = 'draft' | 'in_review' | 'approved' | 'implemented';
+export type EcoStatus = 'draft' | 'in_review' | 'approved' | 'rejected' | 'implemented';
 
 export interface EcoRecord {
   id: string;
@@ -334,6 +334,28 @@ export interface IdpConfig {
   displayName?: string;
   enabled: boolean;
   enforcedSso: boolean;
+  allowedDomains?: string[];
+  autoProvision?: boolean;
+  defaultRole?: string;
+  /** What to register at the identity provider. */
+  redirectUri?: string;
+}
+
+/** `POST /v1/admin/idp`. The secret and certificate are write-only. */
+export interface NewIdpRequest {
+  provider: IdpProviderKind;
+  displayName: string;
+  enabled: boolean;
+  allowedDomains: string[];
+  autoProvision: boolean;
+  defaultRole: Role;
+  directoryId?: string;
+  issuer?: string;
+  clientId?: string;
+  clientSecret?: string;
+  samlEntityId?: string;
+  samlSsoUrl?: string;
+  samlCertPem?: string;
 }
 
 export interface OrgUser {

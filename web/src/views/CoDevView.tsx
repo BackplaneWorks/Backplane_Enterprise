@@ -7,12 +7,28 @@ import { fmtTime, humanize } from '../lib/format';
 import { canAccessTab, hasPermission } from '../lib/rbac';
 import { buildKiCadDeepLink } from '../lib/safeUrl';
 import type { EcoStatus } from '../types/domain';
+import { NewBoardPanel } from './codev/NewBoardPanel';
 
 const ECO_TONE: Record<EcoStatus, Tone> = {
   draft: 'plain',
   in_review: 'accent',
   approved: 'ok',
+  rejected: 'bad',
   implemented: 'ok',
+};
+
+// What an ECO may become next (the server's `eco_transition_allowed`). Approving or
+// rejecting is four-eyes: the author cannot decide their own change.
+const ECO_NEXT: Record<EcoStatus, Array<{ to: EcoStatus; label: string; decides?: boolean; primary?: boolean }>> = {
+  draft: [{ to: 'in_review', label: 'Submit for review', primary: true }],
+  in_review: [
+    { to: 'approved', label: 'Approve', decides: true, primary: true },
+    { to: 'rejected', label: 'Reject', decides: true },
+    { to: 'draft', label: 'Back to draft' },
+  ],
+  rejected: [{ to: 'draft', label: 'Reopen as draft' }],
+  approved: [{ to: 'implemented', label: 'Mark implemented', primary: true }],
+  implemented: [],
 };
 
 const MODES: Array<[ViewportMode, string]> = [
@@ -40,6 +56,7 @@ export const CoDevView: React.FC = () => {
   const [ecoTitle, setEcoTitle] = useState('');
   const [ecoRationale, setEcoRationale] = useState('');
   const [kicadTarget, setKicadTarget] = useState<'local' | 'boat_vm'>('boat_vm');
+  const [creatingBoard, setCreatingBoard] = useState(false);
 
   const board = boards.find((b) => b.id === selectedBoardId) ?? boards[0];
   const [selectedRevisionId, setSelectedRevisionId] = useState(board?.revisions[0]?.id ?? '');
@@ -55,6 +72,15 @@ export const CoDevView: React.FC = () => {
           title="Co-Development & Design Review"
           sub="Inspect layout, schematic and 3D views in the browser, pin review comments to coordinates, read revision diffs and run ECOs without a local KiCad."
         />
+        {creatingBoard && (
+          <NewBoardPanel
+            onCancel={() => setCreatingBoard(false)}
+            onCreated={(created) => {
+              setSelectedBoardId(created.id);
+              setCreatingBoard(false);
+            }}
+          />
+        )}
         <section className="panel">
           <Empty
             title="No boards in this organization yet"
@@ -62,8 +88,13 @@ export const CoDevView: React.FC = () => {
             variant="canvas"
             actions={
               <>
+                {hasPermission(principal, 'BoardsWrite') && !creatingBoard && (
+                  <button type="button" className="btn btn-primary" onClick={() => setCreatingBoard(true)}>
+                    New board
+                  </button>
+                )}
                 {canAccessTab(principal, 'librarian') && (
-                  <button type="button" className="btn btn-primary" onClick={() => navigate('librarian')}>
+                  <button type="button" className="btn" onClick={() => navigate('librarian')}>
                     Set up the part library
                   </button>
                 )}
@@ -161,6 +192,23 @@ export const CoDevView: React.FC = () => {
     }
   };
 
+  const handleTransitionEco = async (ecoId: string, code: string, to: EcoStatus) => {
+    try {
+      const updated = sandboxMode ? null : await api.transitionEco(board.id, ecoId, to);
+      setBoards((prev) =>
+        prev.map((b) =>
+          b.id === board.id
+            ? { ...b, ecos: b.ecos.map((x) => (x.id === ecoId ? { ...x, ...(updated ?? {}), status: to } : x)) }
+            : b,
+        ),
+      );
+      recordAudit('board.eco.status_changed', `${code} -> ${to}`);
+      notify('success', `${code} is now ${humanize(to)}.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not change the ECO');
+    }
+  };
+
   const handleCreateEco = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!ecoTitle.trim() || !ecoRationale.trim()) return;
@@ -227,6 +275,12 @@ export const CoDevView: React.FC = () => {
           ))}
         </select>
 
+        {canWriteBoard && (
+          <button type="button" className="btn" onClick={() => setCreatingBoard((v) => !v)}>
+            New board
+          </button>
+        )}
+
         <select
           aria-label="KiCad Launch Target"
           className="select auto"
@@ -241,6 +295,18 @@ export const CoDevView: React.FC = () => {
           Open in KiCad
         </a>
       </PageHead>
+
+      {creatingBoard && (
+        <NewBoardPanel
+          onCancel={() => setCreatingBoard(false)}
+          onCreated={(created) => {
+            setSelectedBoardId(created.id);
+            setSelectedRevisionId('');
+            setPendingPin(null);
+            setCreatingBoard(false);
+          }}
+        />
+      )}
 
       <div className="split">
         <div className="stack lg-gap">
@@ -449,6 +515,28 @@ export const CoDevView: React.FC = () => {
                 </div>
                 <div className="cell-main">{eco.title}</div>
                 <div className="dim prose">{eco.rationale}</div>
+                {canWriteBoard && ECO_NEXT[eco.status].length > 0 && (
+                  <div className="item-actions">
+                    {ECO_NEXT[eco.status].map((step) => {
+                      const ownChange = Boolean(step.decides) && eco.createdBy === principal.email;
+                      return (
+                        <button
+                          key={step.to}
+                          type="button"
+                          className={`btn btn-sm${step.primary ? ' btn-primary' : ''}`}
+                          disabled={ownChange}
+                          title={ownChange ? 'Four eyes: someone other than the author decides.' : undefined}
+                          onClick={() => void handleTransitionEco(eco.id, eco.code, step.to)}
+                        >
+                          {step.label}
+                        </button>
+                      );
+                    })}
+                    {ECO_NEXT[eco.status].some((x) => x.decides) && eco.createdBy === principal.email && (
+                      <span className="faint sm">waiting for another reviewer</span>
+                    )}
+                  </div>
+                )}
               </div>
             ))}
 
