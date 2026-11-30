@@ -26,6 +26,10 @@ use subtle::ConstantTimeEq;
 pub const MAX_INBOUND_BODY: usize = 256 * 1024;
 /// Standard 5-minute replay tolerance.
 pub const DEFAULT_TOLERANCE_SECS: i64 = 300;
+const JWKS_CACHE_TTL: Duration = Duration::from_secs(3600);
+/// Minimum interval before an unknown `kid` triggers a fresh network JWKS
+/// fetch (prevents forged-kid DoS floods while preserving key rotation recovery).
+const JWKS_MIN_FORCE_REFRESH: Duration = Duration::from_secs(30);
 
 /// Trusted Bot Framework OpenID metadata URLs (official Microsoft hosts only).
 const TEAMS_OPENID_METADATA_URL: &str =
@@ -264,7 +268,7 @@ impl StaticJwksProvider {
     pub fn with_rsa_b64(self, kid: impl Into<String>, n_b64url: impl Into<String>, e_b64url: impl Into<String>) -> Self {
         self.keys
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(kid.into(), (n_b64url.into(), e_b64url.into()));
         self
     }
@@ -276,7 +280,11 @@ impl StaticJwksProvider {
             if let (Some(kid), jsonwebtoken::jwk::AlgorithmParameters::RSA(rsa)) =
                 (jwk.common.key_id, jwk.algorithm)
             {
-                provider.keys.lock().unwrap().insert(kid, (rsa.n, rsa.e));
+                provider
+                    .keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(kid, (rsa.n, rsa.e));
             }
         }
         Ok(provider)
@@ -286,7 +294,7 @@ impl StaticJwksProvider {
 #[async_trait]
 impl JwksProvider for StaticJwksProvider {
     async fn decoding_key(&self, kid: &str) -> Result<DecodingKey, SignatureError> {
-        let guard = self.keys.lock().unwrap();
+        let guard = self.keys.lock().unwrap_or_else(|e| e.into_inner());
         let (n, e) = guard.get(kid).ok_or(SignatureError::InvalidJwt)?;
         DecodingKey::from_rsa_components(n, e).map_err(|_| SignatureError::InvalidJwt)
     }
@@ -318,10 +326,12 @@ impl LiveJwksProvider {
             .map_err(|_| SignatureError::InvalidJwt)?;
         let jwks_url = url::Url::parse(&doc.jwks_uri).map_err(|_| SignatureError::InvalidJwt)?;
         let host = jwks_url.host_str().unwrap_or("");
-        if !matches!(
-            host,
-            "login.botframework.com" | "login.microsoftonline.com" | "login.windows.net"
-        ) {
+        if jwks_url.scheme() != "https"
+            || !matches!(
+                host,
+                "login.botframework.com" | "login.microsoftonline.com" | "login.windows.net"
+            )
+        {
             return Err(SignatureError::InvalidJwt);
         }
         let jwk_set: JwkSet = self
@@ -345,13 +355,18 @@ impl LiveJwksProvider {
 impl JwksProvider for LiveJwksProvider {
     async fn decoding_key(&self, kid: &str) -> Result<DecodingKey, SignatureError> {
         let mut guard = self.cache.lock().await;
-        let fresh = guard
-            .as_ref()
-            .is_some_and(|(at, keys)| at.elapsed() < Duration::from_secs(3600) && keys.contains_key(kid));
-        if !fresh {
-            let fetched = self.fetch_keys().await?;
-            *guard = Some((Instant::now(), fetched));
+        if let Some((at, keys)) = guard.as_ref() {
+            let elapsed = at.elapsed();
+            if elapsed < JWKS_CACHE_TTL && keys.contains_key(kid) {
+                let (n, e) = keys.get(kid).ok_or(SignatureError::InvalidJwt)?;
+                return DecodingKey::from_rsa_components(n, e).map_err(|_| SignatureError::InvalidJwt);
+            }
+            if elapsed < JWKS_MIN_FORCE_REFRESH {
+                return Err(SignatureError::InvalidJwt);
+            }
         }
+        let fetched = self.fetch_keys().await?;
+        *guard = Some((Instant::now(), fetched));
         let (_, keys) = guard.as_ref().ok_or(SignatureError::InvalidJwt)?;
         let (n, e) = keys.get(kid).ok_or(SignatureError::InvalidJwt)?;
         DecodingKey::from_rsa_components(n, e).map_err(|_| SignatureError::InvalidJwt)
@@ -507,5 +522,20 @@ mod tests {
         )
         .await;
         assert_eq!(res.unwrap_err(), SignatureError::InvalidJwt);
+    }
+
+    #[tokio::test]
+    async fn live_jwks_provider_throttles_unknown_kid_refreshes() {
+        let provider = LiveJwksProvider::new(bp_ent_core::SafeHttp::new(false).unwrap());
+        {
+            let mut map = HashMap::new();
+            map.insert("known-kid".into(), ("AQAB".into(), "AQAB".into()));
+            *provider.cache.lock().await = Some((Instant::now(), map));
+        }
+        // Within JWKS_MIN_FORCE_REFRESH, unknown kids fail immediately without hitting network.
+        assert_eq!(
+            provider.decoding_key("unknown-kid").await.err(),
+            Some(SignatureError::InvalidJwt)
+        );
     }
 }

@@ -24,18 +24,26 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+const DEFAULT_MAX_TRACKED_KEYS: usize = 20_000;
+
 #[derive(Clone)]
 struct RateLimiter {
     max: u32,
     window: Duration,
+    max_keys: usize,
     hits: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
 }
 
 impl RateLimiter {
     fn new(max: u32, window: Duration) -> Self {
+        Self::with_max_keys(max, window, DEFAULT_MAX_TRACKED_KEYS)
+    }
+
+    fn with_max_keys(max: u32, window: Duration, max_keys: usize) -> Self {
         Self {
             max: max.max(1),
             window,
+            max_keys: max_keys.max(1),
             hits: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -43,9 +51,12 @@ impl RateLimiter {
     fn allow(&self, key: &str) -> bool {
         let now = Instant::now();
         let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
-        if hits.len() > 20_000 {
+        if hits.len() >= self.max_keys {
             let window = self.window;
             hits.retain(|_, (start, _)| now.duration_since(*start) < window);
+        }
+        if !hits.contains_key(key) && hits.len() >= self.max_keys {
+            return false;
         }
         let entry = hits.entry(key.to_string()).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
@@ -663,4 +674,19 @@ async fn send_push(
         failed,
         results,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_rate_limiter_caps_tracked_keys_under_flood() {
+        let rl = RateLimiter::with_max_keys(3, Duration::from_millis(20), 2);
+        assert!(rl.allow("u1"));
+        assert!(rl.allow("u2"));
+        assert!(!rl.allow("u3"));
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(rl.allow("u3"));
+    }
 }
