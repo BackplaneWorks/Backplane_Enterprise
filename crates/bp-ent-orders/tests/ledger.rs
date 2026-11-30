@@ -720,6 +720,13 @@ async fn dunning_grace_read_only_and_restore() {
     let mut tx = db.tenant_tx(a).await.unwrap();
     assert!(sqlx::query("UPDATE billing_accounts SET billing_exempt = true WHERE tenant_id = $1").bind(a.0).execute(&mut *tx).await.is_err());
     drop(tx);
+    // Nor through an insert (a new tenant has no row yet).
+    let mut tx = db.tenant_tx(b).await.unwrap();
+    assert!(sqlx::query("INSERT INTO billing_accounts (tenant_id, billing_exempt) VALUES ($1, true)").bind(b.0).execute(&mut *tx).await.is_err());
+    drop(tx);
+    let mut tx = db.tenant_tx(b).await.unwrap();
+    assert!(sqlx::query("INSERT INTO billing_accounts (tenant_id, grace_until) VALUES ($1, now())").bind(b.0).execute(&mut *tx).await.is_err());
+    drop(tx);
     sqlx::query("UPDATE billing_accounts SET billing_exempt = true, grace_until = now() WHERE tenant_id = $1").bind(a.0).execute(e.db.admin_pool()).await.unwrap();
     assert_eq!(dunning::entitlement(db, a).await.unwrap(), Entitlement::Exempt);
     e.db.cleanup().await;
