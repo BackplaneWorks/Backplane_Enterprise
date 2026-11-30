@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 /// are obsoleted, updated, or deleted on another instance.
 const DEFAULT_TTL: Duration = Duration::from_secs(5);
 const MAX_ENTRIES_PER_TENANT: usize = 512;
+const MAX_TOTAL_ENTRIES: usize = 16_384;
 
 /// A cache key whose string representation is guaranteed to start with `<tenant_id>:`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -45,6 +46,7 @@ struct CachedEntry {
 struct CacheInner {
     ttl: Duration,
     max_per_tenant: usize,
+    max_total: usize,
     entries: HashMap<String, CachedEntry>,
 }
 
@@ -61,10 +63,15 @@ impl Default for TenantScopedCache {
 
 impl TenantScopedCache {
     pub fn new(ttl: Duration, max_per_tenant: usize) -> Self {
+        Self::with_limits(ttl, max_per_tenant, MAX_TOTAL_ENTRIES)
+    }
+
+    pub fn with_limits(ttl: Duration, max_per_tenant: usize, max_total: usize) -> Self {
         Self {
             inner: Arc::new(RwLock::new(CacheInner {
                 ttl,
                 max_per_tenant: max_per_tenant.max(1),
+                max_total: max_total.max(1),
                 entries: HashMap::new(),
             })),
         }
@@ -74,18 +81,17 @@ impl TenantScopedCache {
         let key = TenantCacheKey::new(tenant_id, namespace, item);
         let now = Instant::now();
         {
-            let guard = self.inner.read().ok()?;
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
             let entry = guard.entries.get(key.formatted_key())?;
             if entry.tenant_id == tenant_id && entry.expires_at > now {
                 return Some(entry.payload.clone());
             }
         }
         // Expired entry: prune under write lock.
-        if let Ok(mut guard) = self.inner.write() {
-            if let Some(entry) = guard.entries.get(key.formatted_key()) {
-                if entry.expires_at <= now {
-                    guard.entries.remove(key.formatted_key());
-                }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.entries.get(key.formatted_key()) {
+            if entry.expires_at <= now {
+                guard.entries.remove(key.formatted_key());
             }
         }
         None
@@ -100,41 +106,50 @@ impl TenantScopedCache {
     ) {
         let key = TenantCacheKey::new(tenant_id, namespace, item);
         let now = Instant::now();
-        if let Ok(mut guard) = self.inner.write() {
-            guard.entries.retain(|_, v| v.expires_at > now);
-            let tenant_count = guard
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.entries.retain(|_, v| v.expires_at > now);
+        let tenant_count = guard
+            .entries
+            .values()
+            .filter(|v| v.tenant_id == tenant_id)
+            .count();
+        if tenant_count >= guard.max_per_tenant {
+            // Evict oldest-expiring entry for this tenant only.
+            if let Some(oldest_key) = guard
                 .entries
-                .values()
-                .filter(|v| v.tenant_id == tenant_id)
-                .count();
-            if tenant_count >= guard.max_per_tenant {
-                // Evict oldest-expiring entry for this tenant only.
-                if let Some(oldest_key) = guard
-                    .entries
-                    .iter()
-                    .filter(|(_, v)| v.tenant_id == tenant_id)
-                    .min_by_key(|(_, v)| v.expires_at)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.entries.remove(&oldest_key);
-                }
+                .iter()
+                .filter(|(_, v)| v.tenant_id == tenant_id)
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&oldest_key);
             }
-            let expires_at = now + guard.ttl;
-            guard.entries.insert(
-                key.formatted,
-                CachedEntry {
-                    tenant_id,
-                    payload,
-                    expires_at,
-                },
-            );
         }
+        if !guard.entries.contains_key(key.formatted_key()) && guard.entries.len() >= guard.max_total {
+            // Global bound prevents unbounded cache growth across arbitrary tenants.
+            if let Some(oldest_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&oldest_key);
+            }
+        }
+        let expires_at = now + guard.ttl;
+        guard.entries.insert(
+            key.formatted,
+            CachedEntry {
+                tenant_id,
+                payload,
+                expires_at,
+            },
+        );
     }
 
     pub fn invalidate_tenant(&self, tenant_id: TenantId) {
-        if let Ok(mut guard) = self.inner.write() {
-            guard.entries.retain(|_, v| v.tenant_id != tenant_id);
-        }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.entries.retain(|_, v| v.tenant_id != tenant_id);
     }
 }
 
@@ -170,5 +185,25 @@ mod tests {
         cache.invalidate_tenant(tenant_a);
         assert!(cache.get(tenant_a, "categories", "all").is_none());
         assert!(cache.get(tenant_b, "categories", "all").is_some());
+    }
+
+    #[test]
+    fn cache_bounds_total_entries_across_many_tenants() {
+        let cache = TenantScopedCache::with_limits(Duration::from_secs(60), 10, 3);
+        let t1 = TenantId(Uuid::new_v4());
+        let t2 = TenantId(Uuid::new_v4());
+        let t3 = TenantId(Uuid::new_v4());
+        let t4 = TenantId(Uuid::new_v4());
+
+        cache.put(t1, "part", "1", "v1".into());
+        std::thread::sleep(Duration::from_millis(2));
+        cache.put(t2, "part", "2", "v2".into());
+        cache.put(t3, "part", "3", "v3".into());
+        cache.put(t4, "part", "4", "v4".into());
+
+        let guard = cache.inner.read().unwrap();
+        assert_eq!(guard.entries.len(), 3);
+        assert!(!guard.entries.values().any(|e| e.tenant_id == t1));
+        assert!(guard.entries.values().any(|e| e.tenant_id == t4));
     }
 }

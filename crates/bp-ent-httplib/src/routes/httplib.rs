@@ -196,10 +196,26 @@ async fn get_artifact(
         header::CONTENT_TYPE,
         HeaderValue::from_static(kind.content_type()),
     );
-    if matches!(kind, ArtifactKind::SymbolSvg | ArtifactKind::FootprintSvg) {
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static("Authorization, Cookie"),
+    );
+    if !matches!(kind, ArtifactKind::SymbolSvg | ArtifactKind::FootprintSvg) {
         headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("default-src 'none'; sandbox"),
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
         );
     }
     Ok((StatusCode::OK, headers, artifact.content).into_response())
@@ -298,6 +314,14 @@ async fn download_config(
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
     );
     let disp = format!("attachment; filename=\"{}.kicad_httplib\"", info.slug);
     if let Ok(v) = HeaderValue::from_str(&disp) {

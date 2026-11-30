@@ -549,19 +549,27 @@ pub async fn sync_connection(svc: &Svc, tenant: TenantId, connection: Option<Uui
     Ok(report)
 }
 
+async fn active_connections_for_tenant(svc: &Svc, tenant: TenantId) -> Result<Vec<Uuid>> {
+    let mut tx = svc.ctx.db.tenant_tx(tenant).await?;
+    let ids = sqlx::query_scalar("SELECT id FROM mail_connections WHERE tenant_id = $1 AND status = 'active'")
+        .bind(tenant.0)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(ids)
+}
+
 /// Sync every active connection of every tenant. For the API's scheduler.
 /// One tenant's failure is logged (without content) and does not stop the rest.
 pub async fn sync_all(svc: &Svc) -> Result<SyncReport> {
     let mut total = SyncReport::default();
     for tenant in svc.ctx.db.all_tenants().await? {
-        let ids: Vec<Uuid> = {
-            let mut tx = svc.ctx.db.tenant_tx(tenant).await?;
-            let ids = sqlx::query_scalar("SELECT id FROM mail_connections WHERE tenant_id = $1 AND status = 'active'")
-                .bind(tenant.0)
-                .fetch_all(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            ids
+        let ids = match active_connections_for_tenant(svc, tenant).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!(%tenant, code = e.code(), "mail sync tenant scan failed");
+                continue;
+            }
         };
         for id in ids {
             match sync_connection(svc, tenant, Some(id)).await {
