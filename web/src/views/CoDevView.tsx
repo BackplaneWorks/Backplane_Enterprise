@@ -42,7 +42,7 @@ const MODES: Array<[ViewportMode, string]> = [
 const LAYERS = ['F.Cu', 'B.Cu', 'F.SilkS', 'Edge.Cuts'] as const;
 
 export const CoDevView: React.FC = () => {
-  const { principal, sandboxMode, boards, setBoards, notify, recordAudit, navigate } =
+  const { principal, sandboxMode, boards, setBoards, notify, recordAudit, navigate, boardFocus, clearBoardFocus } =
     useSession();
   const [selectedBoardId, setSelectedBoardId] = useState(boards[0]?.id ?? '');
   const [mode, setMode] = useState<ViewportMode>('pcb');
@@ -59,6 +59,16 @@ export const CoDevView: React.FC = () => {
   const [ecoRationale, setEcoRationale] = useState('');
   const [kicadTarget, setKicadTarget] = useState<'local' | 'boat_vm'>('boat_vm');
   const [creatingBoard, setCreatingBoard] = useState(false);
+
+  // Arriving from a link to one board (Overview): show that board, once.
+  useEffect(() => {
+    if (!boardFocus) return;
+    if (boards.some((b) => b.id === boardFocus)) {
+      setSelectedBoardId(boardFocus);
+      setSelectedRevisionId('');
+    }
+    clearBoardFocus();
+  }, [boardFocus, boards, clearBoardFocus]);
 
   const board = boards.find((b) => b.id === selectedBoardId) ?? boards[0];
   const [selectedRevisionId, setSelectedRevisionId] = useState(board?.revisions[0]?.id ?? '');

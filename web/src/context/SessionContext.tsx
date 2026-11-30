@@ -103,6 +103,10 @@ interface SessionContextValue {
   setActiveTab: (tab: NavTab) => void;
   adminSection: AdminSection;
   navigate: (tab: NavTab, section?: AdminSection) => void;
+  /** Open Boards on one board. The view takes `boardFocus` once and clears it. */
+  openBoard: (boardId: string) => void;
+  boardFocus: string | null;
+  clearBoardFocus: () => void;
   toast: ToastMessage | null;
   notify: (kind: ToastMessage['kind'], text: string) => void;
   clearToast: () => void;
@@ -195,6 +199,16 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const setActiveTab = useCallback((tab: NavTab) => navigate(tab), [navigate]);
+
+  const [boardFocus, setBoardFocus] = useState<string | null>(null);
+  const openBoard = useCallback(
+    (boardId: string) => {
+      setBoardFocus(boardId);
+      navigate('codev');
+    },
+    [navigate],
+  );
+  const clearBoardFocus = useCallback(() => setBoardFocus(null), []);
 
   // Keep the place across reloads and make back/forward work: `#/tab[/section]`.
   useEffect(() => {
@@ -444,6 +458,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setActiveTab,
         adminSection,
         navigate,
+        openBoard,
+        boardFocus,
+        clearBoardFocus,
         toast,
         notify,
         clearToast,

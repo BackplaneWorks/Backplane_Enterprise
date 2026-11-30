@@ -29,6 +29,7 @@ export const OverviewView: React.FC = () => {
   const {
     principal,
     navigate,
+    openBoard,
     boards,
     parts,
     orders,
@@ -362,7 +363,7 @@ export const OverviewView: React.FC = () => {
                     key={b.id}
                     type="button"
                     className="item-link"
-                    onClick={() => navigate('codev')}
+                    onClick={() => openBoard(b.id)}
                   >
                     <span className="grow">
                       <div className="cell-main">{b.name}</div>
