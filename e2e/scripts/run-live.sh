@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run E2E tests against the live local Docker Compose stack without printing secrets.
+# Usage: ./scripts/run-live.sh [live|api|browser|seed|verify]
+
+MODE="${1:-live}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+E2E_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+LOCAL_DIR="${BP_LOCAL_DIR:-/tmp/bp-ent-local}"
+TOKENS_FILE="${LOCAL_DIR}/tokens.json"
+
+if [[ ! -f "${TOKENS_FILE}" ]]; then
+  echo "error: ${TOKENS_FILE} not found. Run infra/docker/local/bootstrap-local.sh first." >&2
+  exit 1
+fi
+
+export BP_BASE_URL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["apiUrl"])' "${TOKENS_FILE}")"
+export BP_MOCK_APNS_URL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mockApnsUrl",""))' "${TOKENS_FILE}")"
+export BP_LOCAL_OIDC=1
+export BP_IGNORE_HTTPS_ERRORS=1
+
+if [[ -f "${LOCAL_DIR}/boat-vm-id.txt" ]]; then
+  export BP_BOAT_VM_ID="$(tr -d '[:space:]' < "${LOCAL_DIR}/boat-vm-id.txt")"
+fi
+
+export BP_ADMIN_TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["acme"]["org_admin"])' "${TOKENS_FILE}")"
+export BP_ENGINEER_TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["acme"]["engineer"])' "${TOKENS_FILE}")"
+export BP_LIBRARIAN_TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["acme"]["librarian"])' "${TOKENS_FILE}")"
+export BP_PURCHASING_TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["acme"]["purchasing"])' "${TOKENS_FILE}")"
+export BP_REVIEWER_TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["acme"]["external_reviewer"])' "${TOKENS_FILE}")"
+export BP_TENANT_B_TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["beta"]["org_admin"])' "${TOKENS_FILE}")"
+
+# Mint a fresh browser session cookie via local HTTPS OIDC + PKCE for interactive/CSRF tests
+COOKIE_JAR="$(mktemp)"
+trap 'rm -f "${COOKIE_JAR}"' EXIT
+
+CA_CERT="${LOCAL_DIR}/local-oidc-ca.crt"
+CURL_TLS_ARGS=(-k)
+if [[ -f "${CA_CERT}" ]]; then
+  CURL_TLS_ARGS=(--cacert "${CA_CERT}")
+fi
+
+AUTH_URL="$(curl -fsS -c "${COOKIE_JAR}" -X POST "${BP_BASE_URL}/v1/auth/oauth/start" \
+  -H 'Content-Type: application/json' \
+  -d '{"orgSlug":"acme","provider":"oidc"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["authorizeUrl"])')"
+
+# Follow local-oidc authorize -> callback into cookie jar
+CB_URL="$(curl -fsS "${CURL_TLS_ARGS[@]}" -D - -o /dev/null "${AUTH_URL}&persona=admin@acme.test" \
+  | awk 'tolower($1)=="location:" {sub(/\r$/,"",$2); print $2; exit}')"
+
+if [[ -n "${CB_URL}" ]]; then
+  curl -fsS -b "${COOKIE_JAR}" -c "${COOKIE_JAR}" -o /dev/null "${CB_URL}"
+fi
+
+SESSION_VAL="$(awk '$6=="bpe_session" || $6=="__Host-bpe_session" {print $7; exit}' "${COOKIE_JAR}")"
+if [[ -n "${SESSION_VAL}" ]]; then
+  export BP_SESSION_COOKIE="${SESSION_VAL}"
+fi
+
+cd "${E2E_DIR}"
+case "${MODE}" in
+  live)
+    DISPLAY= npm run test:live
+    ;;
+  api)
+    DISPLAY= npm run test:api
+    ;;
+  browser)
+    DISPLAY= npm run test:browser
+    ;;
+  seed)
+    DISPLAY= npm run test:persistence:seed
+    ;;
+  verify)
+    DISPLAY= npm run test:persistence:verify
+    ;;
+  *)
+    echo "Unknown mode: ${MODE} (expected live|api|browser|seed|verify)" >&2
+    exit 2
+    ;;
+esac

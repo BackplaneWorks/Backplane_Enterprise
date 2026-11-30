@@ -22,6 +22,7 @@ export default defineConfig({
   use: {
     baseURL,
     headless: true,
+    ignoreHTTPSErrors: process.env.BP_IGNORE_HTTPS_ERRORS === '1',
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',
     launchOptions: {

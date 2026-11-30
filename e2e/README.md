@@ -12,27 +12,20 @@ PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install
 ## Modes
 
 ### 1. Sandbox Browser E2E (no backend needed)
-Start Vite in sandbox mode from `web/` (or point `BP_BASE_URL` at a sandbox preview):
+Builds `web/` in sandbox mode to `/tmp/bp-e2e-sandbox-dist` and runs Playwright on `127.0.0.1:4179` (never hits `:8080` or overwrites `web/dist/`):
 ```bash
-BP_BASE_URL=http://127.0.0.1:4179 npm run test:sandbox
+./e2e/scripts/run-sandbox.sh
 ```
 
-### 2. Live Compose Stack E2E (API + Security + Browser)
-Set the base URL and credentials minted against your local Docker Compose stack:
+### 2. Live Zero-AWS Compose Stack E2E (API + Security + Workspace + Browser OIDC)
+After `infra/docker/local/bootstrap-local.sh` is running, execute the full live suite (loads `/tmp/bp-ent-local/{tokens.json,boat-vm-id.txt}` and mints a fresh OIDC session cookie without printing secrets):
 ```bash
-export BP_BASE_URL=http://127.0.0.1:8080
-export BP_ADMIN_TOKEN="bpe_u_..."          # from `bp-service token issue`
-export BP_SESSION_COOKIE="..."             # optional session cookie for interactive/CSRF/browser checks
-export BP_TENANT_B_TOKEN="bpe_u_..."       # optional second tenant for cross-tenant isolation checks
-# Optional non-admin role tokens for RBAC matrix:
-# BP_ENGINEER_TOKEN, BP_LIBRARIAN_TOKEN, BP_PURCHASING_TOKEN, BP_REVIEWER_TOKEN
-
-npm run test:live
+./e2e/scripts/run-live.sh live     # or: api | browser
 ```
 
 ### 3. Container Restart Persistence Check
 ```bash
-npm run test:persistence:seed
-docker compose -f ../infra/docker/docker-compose.yml restart app postgres
-npm run test:persistence:verify
+./e2e/scripts/run-live.sh seed
+docker compose -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.local.yml --env-file infra/docker/.env restart app postgres minio
+./e2e/scripts/run-live.sh verify
 ```

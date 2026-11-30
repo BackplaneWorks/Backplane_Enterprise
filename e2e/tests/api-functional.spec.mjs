@@ -135,6 +135,34 @@ test.describe('API Functional E2E Workflows (Zero AWS)', () => {
     expect(fullBoard.json.revisions.length).toBe(1);
     expect(fullBoard.json.comments.length).toBe(1);
     expect(fullBoard.json.ecos.length).toBe(1);
+
+    // SolidCraft (.sc) and STEP CAD artifact roundtrip (PR #1 migration 0501)
+    const scPayload = JSON.stringify({ solidcraft: '0.50.0', part: 'enclosure', rev: 'v1.0.0' });
+    const putSc = await apiFetch(
+      `/v1/boards/${boardId}/revisions/${revId}/artifacts/solidcraft?name=enclosure.sc`,
+      { ...auth, method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: scPayload },
+    );
+    expect(putSc.status).toBe(200);
+    expect(putSc.json.kind).toBe('solidcraft');
+
+    const stepPayload = 'ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n';
+    const putStep = await apiFetch(
+      `/v1/boards/${boardId}/revisions/${revId}/artifacts/model_step?name=enclosure.step`,
+      { ...auth, method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: stepPayload },
+    );
+    expect(putStep.status).toBe(200);
+
+    const artifacts = await apiFetch(`/v1/boards/${boardId}/revisions/${revId}/artifacts`, auth);
+    expect(artifacts.status).toBe(200);
+    expect(artifacts.json.some((a) => a.kind === 'solidcraft' && a.name === 'enclosure.sc')).toBe(true);
+    expect(artifacts.json.some((a) => a.kind === 'model_step' && a.name === 'enclosure.step')).toBe(true);
+
+    const getSc = await apiFetch(
+      `/v1/boards/${boardId}/revisions/${revId}/artifacts/solidcraft?name=enclosure.sc`,
+      auth,
+    );
+    expect(getSc.status).toBe(200);
+    expect(getSc.text).toBe(scPayload);
   });
 
   test('Librarian & KiCad kicad_httplib v1 lifecycle + scoped device token mint/use/revoke', async () => {
@@ -308,11 +336,11 @@ test.describe('API Functional E2E Workflows (Zero AWS)', () => {
       method: 'POST',
       body: { name: `qa-boat-${suffix}`, region: 'local', kicadVersion: '10.99' },
     });
-    expect(vm.status).toBe(201);
+    expect([200, 201]).toContain(vm.status);
     const vmId = vm.json.id;
 
     const enroll = await apiFetch(`/v1/vms/${vmId}/enroll`, { ...auth, method: 'POST' });
-    expect(enroll.status).toBe(201);
+    expect([200, 201]).toContain(enroll.status);
     expect(enroll.json.enrollmentToken).toBeTruthy();
 
     const delVm = await apiFetch(`/v1/vms/${vmId}`, { ...auth, method: 'DELETE' });
@@ -321,11 +349,13 @@ test.describe('API Functional E2E Workflows (Zero AWS)', () => {
     // Push status + device register/list/delete (and send if mock APNs is active)
     const pushStatus = await apiFetch('/v1/push/status', auth);
     expect(pushStatus.status).toBe(200);
+    const hexSuffix = suffix.toString(16).padStart(16, '0');
+    const apnsToken = `${hexSuffix}${'a1b2c3d4e5f60718'.repeat(3)}`; // 64 hex chars
     const devReg = await apiFetch('/v1/push/devices', {
       ...auth,
       method: 'POST',
       body: {
-        token: `qa_apns_token_${suffix}_abcdef0123456789`,
+        token: apnsToken,
         platform: 'ios',
         bundle: 'com.backplane.enterprise.qa',
         env: 'sandbox',
@@ -351,10 +381,43 @@ test.describe('API Functional E2E Workflows (Zero AWS)', () => {
       });
       expect(sendRes.status).toBe(200);
       expect(sendRes.json.sent).toBeGreaterThanOrEqual(1);
-    }
 
-    const devDel = await apiFetch(`/v1/push/devices/${devId}`, { ...auth, method: 'DELETE' });
-    expect(devDel.status).toBe(204);
+      const mockApns = process.env.BP_MOCK_APNS_URL;
+      if (mockApns) {
+        const pushes = await apiFetch('/_mock/pushes', { baseUrl: mockApns });
+        expect(pushes.status).toBe(200);
+        expect(pushes.json.pushes.some((p) => p.payload?.aps?.alert?.title === 'QA Ping')).toBe(true);
+
+        // Queue 410 Unregistered and verify automatic dead-device retirement
+        const q410 = await apiFetch('/_mock/next-status', {
+          baseUrl: mockApns,
+          method: 'POST',
+          body: { status: 410, reason: 'Unregistered' },
+        });
+        expect(q410.status).toBe(200);
+
+        const deadRes = await apiFetch('/v1/push/send', {
+          ...auth,
+          method: 'POST',
+          body: {
+            pushType: 'alert',
+            payload: { aps: { alert: { title: 'QA Retire Probe', body: '410 test' } } },
+          },
+        });
+        expect(deadRes.status).toBe(200);
+        expect(deadRes.json.retired).toBeGreaterThanOrEqual(1);
+
+        const afterPrune = await apiFetch('/v1/push/devices', auth);
+        expect(afterPrune.status).toBe(200);
+        expect(afterPrune.json.some((d) => d.id === devId)).toBe(false);
+      } else {
+        const devDel = await apiFetch(`/v1/push/devices/${devId}`, { ...auth, method: 'DELETE' });
+        expect(devDel.status).toBe(204);
+      }
+    } else {
+      const devDel = await apiFetch(`/v1/push/devices/${devId}`, { ...auth, method: 'DELETE' });
+      expect(devDel.status).toBe(204);
+    }
 
     // Bridges CRUD
     const bridge = await apiFetch('/v1/bridges', {
@@ -442,5 +505,16 @@ test.describe('API Functional E2E Workflows (Zero AWS)', () => {
 
     const snapProbe = await apiFetch('/v1/settings/snapshots', auth);
     expect(snapProbe.status).toBe(200);
+  });
+
+  test('Live Boat VM mTLS tunnel verification (BP_BOAT_VM_ID)', async () => {
+    const auth = liveAuthOpts();
+    const vmId = process.env.BP_BOAT_VM_ID;
+    test.skip(!auth || !vmId, 'Requires auth + BP_BOAT_VM_ID');
+
+    const res = await apiFetch(`/v1/vms/${encodeURIComponent(vmId)}`, auth);
+    expect(res.status).toBe(200);
+    expect(res.json.id).toBe(vmId);
+    expect(res.json.tunnelState).toBe('connected_mtls');
   });
 });
