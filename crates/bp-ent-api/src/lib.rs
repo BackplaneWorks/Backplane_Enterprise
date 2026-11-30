@@ -8,9 +8,11 @@
 #![forbid(unsafe_code)]
 
 pub mod jobs;
+pub mod mailer;
 pub mod oidc;
 pub mod routes;
 pub mod saml;
+pub mod social;
 pub mod state;
 
 use axum::extract::{DefaultBodyLimit, Request};
@@ -63,7 +65,9 @@ pub struct Mounts {
 /// The routes this crate owns (auth, me, admin), without the feature crates.
 pub fn core_router(st: ApiState) -> Router {
     let authed = with_auth(Router::new().merge(routes::me::router()).merge(routes::settings_backup::router()).merge(routes::admin::router()).with_state(st.clone()), &st.ctx);
-    Router::new().merge(routes::sso::router().with_state(st)).merge(authed)
+    let authed = authed.merge(with_auth(routes::invites::admin_router().with_state(st.clone()), &st.ctx));
+    let public = routes::sso::router().merge(routes::signup::router()).merge(routes::invites::public_router());
+    Router::new().merge(public.with_state(st)).merge(authed)
 }
 
 /// The complete application.

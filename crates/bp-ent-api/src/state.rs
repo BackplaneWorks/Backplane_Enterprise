@@ -44,12 +44,22 @@ pub struct ApiState {
     pub cfg: Arc<ApiConfig>,
     pub oidc: OidcClient,
     pub limiter: RateLimiter,
+    /// Platform Google / GitHub apps for self-serve signup (may be empty).
+    pub social: crate::social::SocialProviders,
+    /// Transactional mail (invitations).
+    pub mailer: Arc<dyn crate::mailer::Mailer>,
 }
 
 impl ApiState {
     pub fn new(ctx: AppCtx, cfg: ApiConfig) -> Self {
         let limiter = RateLimiter::new(cfg.auth_rate_per_minute, Duration::from_secs(60));
-        Self { ctx, cfg: Arc::new(cfg), oidc: OidcClient::default(), limiter }
+        let oidc = OidcClient::default();
+        let social = crate::social::SocialProviders::from_env(ctx.http.clone(), oidc.clone());
+        let mailer = crate::mailer::from_env(ctx.http.clone()).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "mail is misconfigured; invitation links are shown to admins but not e-mailed");
+            Arc::new(crate::mailer::LogMailer)
+        });
+        Self { ctx, cfg: Arc::new(cfg), oidc, limiter, social, mailer }
     }
 }
 
