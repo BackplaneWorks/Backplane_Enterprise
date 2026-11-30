@@ -15,6 +15,7 @@ const SIGNUP_ERRORS: Record<string, string> = {
   rate_limited: 'Too many attempts. Please wait a minute and try again.',
   slug_taken: 'That organization URL was taken in the meantime. Pick another one.',
   too_many_workspaces: 'This account already owns the maximum number of workspaces.',
+  sso_required: 'Your organization signs in with its own SSO. Use the organization sign-in page instead.',
   no_account: 'No workspace is linked to that account yet. Create one below.',
 };
 

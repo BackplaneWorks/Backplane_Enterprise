@@ -99,14 +99,19 @@ fn out(r: &sqlx::postgres::PgRow) -> InvitationOut {
 
 const COLS: &str = "id, email, role, expires_at, accepted_at, revoked_at, created_at";
 
-fn invite_mail(org: &str, inviter: &str, role: &str, url: &str, to: &str) -> Mail {
+fn invite_mail(org: &str, inviter: &str, role: &str, url: &str, to: &str, sso: bool) -> Mail {
+    let how = if sso {
+        format!("Sign in with {org}'s single sign-on using {to}.")
+    } else {
+        format!("Sign in with the Google or GitHub account for {to}.")
+    };
     Mail {
         to: to.to_string(),
         subject: format!("You're invited to {org} on Backplane"),
         text: format!(
             "{inviter} invited you to join {org} on Backplane as {role}.\n\n\
              Accept the invitation (valid for {INVITE_TTL_DAYS} days, single use):\n{url}\n\n\
-             Sign in with the Google or GitHub account for {to}. If you did not expect this, ignore this message.\n"
+             {how} If you did not expect this, ignore this message.\n"
         ),
     }
 }
@@ -162,6 +167,7 @@ async fn create(State(st): State<ApiState>, p: Principal, Json(req): Json<Create
     .await?
     .ok_or_else(|| Error::conflict("this address is already a member"))?;
     let org: String = sqlx::query_scalar("SELECT name FROM tenants WHERE id = $1").bind(tenant.0).fetch_one(&mut *tx).await?;
+    let sso = crate::routes::signup::has_org_sso(&mut tx, tenant).await?;
     let inviter: String = sqlx::query_scalar("SELECT CASE WHEN name = '' THEN email ELSE name END FROM users WHERE tenant_id = $1 AND id = $2")
         .bind(tenant.0)
         .bind(p.user_id.0)
@@ -173,7 +179,7 @@ async fn create(State(st): State<ApiState>, p: Principal, Json(req): Json<Create
 
     let mut url = url::Url::parse(&format!("{}/invite", st.ctx.config.public_origin)).map_err(Error::internal)?;
     url.query_pairs_mut().append_pair("token", &token);
-    let email_sent = match st.mailer.send(&invite_mail(&org, &inviter, req.role.as_str(), url.as_str(), &email)).await {
+    let email_sent = match st.mailer.send(&invite_mail(&org, &inviter, req.role.as_str(), url.as_str(), &email, sso)).await {
         Ok(()) => true,
         Err(e) => {
             tracing::warn!(error = %e, invitation = %id, "invitation e-mail not sent");
@@ -230,6 +236,11 @@ struct PreviewQuery {
 #[serde(rename_all = "camelCase")]
 struct PreviewOut {
     org_name: String,
+    /// The org signs in with its own SSO: accept there, not with Google / GitHub.
+    sso_required: bool,
+    /// Only when `sso_required` (for the SSO sign-in page).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    org_slug: Option<String>,
     role: String,
     /// `a***@example.com`: enough to pick the right account, not to harvest.
     email_hint: String,
@@ -251,7 +262,9 @@ async fn preview(State(st): State<ApiState>, ConnectInfo(peer): ConnectInfo<Sock
     let (tenant, _): (TenantId, _) = split_token(&q.token).ok_or(Error::NotFound)?;
     let mut tx = st.ctx.db.tenant_tx(tenant).await?;
     let row = sqlx::query(
-        "SELECT i.email, i.role, i.expires_at, t.name FROM invitations i JOIN tenants t ON t.id = i.tenant_id \
+        "SELECT i.email, i.role, i.expires_at, t.name, t.slug, \
+                EXISTS (SELECT 1 FROM identity_providers p WHERE p.tenant_id = i.tenant_id AND p.enabled) AS sso \
+         FROM invitations i JOIN tenants t ON t.id = i.tenant_id \
          WHERE i.tenant_id = $1 AND i.token_hash = $2 AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now()",
     )
     .bind(tenant.0)
@@ -260,8 +273,11 @@ async fn preview(State(st): State<ApiState>, ConnectInfo(peer): ConnectInfo<Sock
     .await?
     .ok_or(Error::NotFound)?;
     tx.commit().await?;
+    let sso: bool = row.get("sso");
     Ok(Json(PreviewOut {
         org_name: row.get("name"),
+        sso_required: sso,
+        org_slug: sso.then(|| row.get("slug")),
         role: row.get("role"),
         email_hint: email_hint(&row.get::<String, _>("email")),
         expires_at: rfc3339(row.get("expires_at")),
@@ -280,7 +296,7 @@ mod tests {
 
     #[test]
     fn mail_carries_link_and_no_html() {
-        let m = invite_mail("Acme", "Ada", "engineer", "https://x/invite?token=t", "bob@acme.io");
+        let m = invite_mail("Acme", "Ada", "engineer", "https://x/invite?token=t", "bob@acme.io", false);
         assert!(m.text.contains("https://x/invite?token=t"));
         assert_eq!(m.to, "bob@acme.io");
         assert!(!m.subject.contains('\n'));

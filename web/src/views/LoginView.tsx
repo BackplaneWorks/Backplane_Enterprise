@@ -11,6 +11,7 @@ const OAUTH_ERROR_LABELS: Record<string, string> = {
   failed: 'SSO authentication failed. Please try again or contact your org admin.',
   idp_unavailable: 'The configured Identity Provider is temporarily unreachable.',
   rate_limited: 'Too many sign-in attempts. Please wait a moment and try again.',
+  sso_required: 'Your organization signs in with its own SSO. Enter its slug above and continue with its provider.',
   no_account: 'No workspace is linked to that account. Create one from the sign-up page.',
 };
 

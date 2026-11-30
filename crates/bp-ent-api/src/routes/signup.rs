@@ -253,9 +253,13 @@ pub async fn intent_from(st: &ApiState, req: &StartReq) -> Result<Intent> {
         .bind(&token_hash)
         .fetch_one(&mut *tx)
         .await?;
+        let sso = has_org_sso(&mut tx, tenant).await?;
         tx.commit().await?;
         if !open {
             return Err(Error::conflict("this invitation has expired, was revoked or was already used"));
+        }
+        if sso {
+            return Err(Error::conflict(SSO_REQUIRED));
         }
         return Ok(Intent::Invite { tenant: tenant.0, token_hash, desktop });
     }
@@ -393,6 +397,7 @@ fn fail(ctx: &AppCtx, page: &str, e: &Error) -> Response {
         Error::TooManyRequests => "rate_limited",
         Error::Upstream(_) => "idp_unavailable",
         Error::NotFound => "no_account",
+        Error::Conflict(m) if m.contains("own SSO") => "sso_required",
         Error::Conflict(m) if m.contains("slug") => "slug_taken",
         Error::Conflict(m) if m.contains("workspaces") => "too_many_workspaces",
         Error::Conflict(m) if m.contains("invitation") => "invite_invalid",
@@ -506,6 +511,18 @@ pub async fn complete(st: &ApiState, intent: &Intent, who: &SocialIdentity) -> R
     Ok(resp)
 }
 
+/// Whether the workspace signs in through its own identity provider. Such
+/// an org controls who may enter (and de-provisions people there), so a
+/// Google / GitHub account must never become a second way in.
+pub async fn has_org_sso(tx: &mut Tx, tenant: TenantId) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identity_providers WHERE tenant_id = $1 AND enabled)")
+        .bind(tenant.0)
+        .fetch_one(&mut **tx)
+        .await?)
+}
+
+const SSO_REQUIRED: &str = "this organisation signs in with its own SSO";
+
 async fn link_identity(tx: &mut Tx, tenant: TenantId, user: UserId, who: &SocialIdentity) -> Result<()> {
     sqlx::query("INSERT INTO social_identities (provider, subject, tenant_id, user_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING")
         .bind(who.provider)
@@ -521,7 +538,7 @@ async fn link_identity(tx: &mut Tx, tenant: TenantId, user: UserId, who: &Social
 async fn memberships(ctx: &AppCtx, who: &SocialIdentity) -> Result<Vec<(TenantId, UserId)>> {
     // Global lookup by verified (provider, subject); RLS allows reads, like
     // the slug directory. Any tenant transaction will do.
-    let mut tx = ctx.db.tenant_tx(TenantId::new()).await?;
+    let mut tx = ctx.db.tenant_tx(SIGNUP_SCOPE).await?;
     let rows = sqlx::query("SELECT tenant_id, user_id FROM social_identities WHERE provider = $1 AND subject = $2 ORDER BY created_at LIMIT 100")
         .bind(who.provider)
         .bind(&who.subject)
@@ -557,11 +574,18 @@ async fn find_login(ctx: &AppCtx, who: &SocialIdentity, org_slug: Option<&str>) 
         None => None,
     };
     let mut best: Option<(Option<time::OffsetDateTime>, TenantId, UserId)> = None;
+    let mut sso_only = false;
     for (tenant, user) in memberships(ctx, who).await? {
         if wanted.is_some_and(|w| w != tenant) {
             continue;
         }
         let mut tx = ctx.db.tenant_tx(tenant).await?;
+        // An org that added SSO after this link was made: SSO only from now on.
+        if has_org_sso(&mut tx, tenant).await? {
+            tx.commit().await?;
+            sso_only = true;
+            continue;
+        }
         let row = sqlx::query("SELECT status, last_login_at FROM users WHERE tenant_id = $1 AND id = $2")
             .bind(tenant.0)
             .bind(user.0)
@@ -577,7 +601,11 @@ async fn find_login(ctx: &AppCtx, who: &SocialIdentity, org_slug: Option<&str>) 
             best = Some((last, tenant, user));
         }
     }
-    let (_, tenant, user) = best.ok_or(Error::NotFound)?;
+    let (_, tenant, user) = match best {
+        Some(b) => b,
+        None if sso_only => return Err(Error::conflict(SSO_REQUIRED)),
+        None => return Err(Error::NotFound),
+    };
     let mut tx = ctx.db.tenant_tx(tenant).await?;
     sqlx::query("UPDATE users SET last_login_at = now() WHERE tenant_id = $1 AND id = $2").bind(tenant.0).bind(user.0).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -598,6 +626,9 @@ pub async fn accept_invitation(tx: &mut Tx, tenant: TenantId, token_hash: &[u8],
     .await?
     .ok_or_else(|| Error::conflict("this invitation has expired, was revoked or was already used"))?;
     let inv_id: Uuid = inv.get("id");
+    if has_org_sso(tx, tenant).await? {
+        return Err(Error::conflict(SSO_REQUIRED));
+    }
     let email: String = inv.get("email");
     if !ct_eq(email.as_bytes(), who.email.as_bytes()) {
         // The link was forwarded, or the person signed in with another account.

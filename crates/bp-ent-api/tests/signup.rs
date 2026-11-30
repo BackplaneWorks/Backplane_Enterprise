@@ -237,6 +237,32 @@ async fn signup_login_desktop_and_invitations() {
     let (s, _, _) = h.call(Method::GET, &format!("/v1/invites/preview?token={}", urlencode(&t2)), &[], None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
+    // 5b. Once the org turns on its own SSO, Google / GitHub is no longer a
+    //     way in: neither for linked members nor through new invitations.
+    let (_, inv3, _) = h.call(Method::POST, "/v1/admin/invitations", &[(SESSION, &acme_session)], Some(json!({ "email": "dave@acme.io", "role": "engineer" }))).await;
+    let t3 = url::Url::parse(inv3["acceptUrl"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "token").unwrap().1.to_string();
+    // Started before SSO was enabled...
+    let (st3, flow3) = h.start(json!({ "provider": "github", "invite": t3 })).await;
+    sqlx::query(
+        "INSERT INTO identity_providers (id, tenant_id, kind, display_name, issuer, client_id, enabled) \
+         SELECT gen_random_uuid(), id, 'google', 'Google Workspace', 'https://accounts.google.com', 'cid', true FROM tenants WHERE slug = 'acme-hw'",
+    )
+    .execute(h.db.admin_pool())
+    .await
+    .unwrap();
+    // ...and finished after: refused under the lock.
+    let (to, sess) = h.finish(&st3, &flow3, "401|dave@acme.io|Dave").await;
+    assert!(to.ends_with("/invite?error=sso_required") && sess.is_none(), "{to}");
+    let (to, sess) = h.signup(json!({ "provider": "github", "intent": "login" }), "201|alice@acme.io|Alice").await;
+    assert!(to.ends_with("/login?error=sso_required") && sess.is_none(), "{to}");
+    let (s, _, _) = h.call(Method::POST, "/v1/signup/start", &[], Some(json!({ "provider": "github", "invite": t3 }))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (_, pv3, _) = h.call(Method::GET, &format!("/v1/invites/preview?token={}", urlencode(&t3)), &[], None).await;
+    assert_eq!(pv3["ssoRequired"], true);
+    assert_eq!(pv3["orgSlug"], "acme-hw");
+    let dave: String = h.scalar("SELECT status FROM users WHERE email = $1", "dave@acme.io").await;
+    assert_eq!(dave, "invited", "dave can still join through the org SSO");
+
     // 6. One account owns at most MAX_OWNED_WORKSPACES workspaces.
     for _ in 1..bp_ent_api::routes::signup::MAX_OWNED_WORKSPACES {
         let (to, _) = h.signup(json!({ "provider": "github" }), "101|ada@example.com|Ada").await;

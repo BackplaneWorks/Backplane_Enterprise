@@ -9,6 +9,8 @@ const PROVIDER_LABEL: Record<Provider, string> = { google: 'Google', github: 'Gi
 
 interface Preview {
   orgName: string;
+  ssoRequired: boolean;
+  orgSlug?: string;
   role: string;
   emailHint: string;
   expiresAt: string;
@@ -23,6 +25,7 @@ const ROLE_LABEL: Record<string, string> = {
 };
 
 const INVITE_ERRORS: Record<string, string> = {
+  sso_required: 'This organization signs in with its own single sign-on. Use “Sign in with SSO” with the invited address.',
   not_allowed: 'That account’s verified e-mail is not the invited address. Sign in with the invited account.',
   invite_invalid: 'This invitation has expired, was revoked or was already used. Ask your admin for a new one.',
   failed: 'Accepting the invitation did not complete. Please try again.',
@@ -107,7 +110,15 @@ export const InviteAcceptView: React.FC = () => {
               <span>{error}</span>
             </div>
           )}
-          {preview && (
+          {preview?.ssoRequired && (
+            <div className="stack sm-gap">
+              <a className="btn btn-block btn-bone" href="/login">
+                <span>Sign in with {preview.orgName} SSO (org/{preview.orgSlug})</span>
+                <span className="arrow">→</span>
+              </a>
+            </div>
+          )}
+          {preview && !preview.ssoRequired && (
             <div className="stack sm-gap">
               {providers.map((p, i) => (
                 <button key={p} type="button" className={`btn btn-block${i === 0 ? ' btn-bone' : ''}`} disabled={busy !== null} onClick={() => void accept(p)}>
