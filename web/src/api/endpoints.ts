@@ -5,6 +5,7 @@ import type {
   AuditEntry,
   AuthProviderOption,
   BillingSummary,
+  BoardDiffEntry,
   BoardProject,
   BoatVm,
   BomLine,
@@ -100,6 +101,16 @@ export const api = {
     heightMm: number;
     layerCount: number;
   }) => apiRequest<BoardProject>('/v1/boards', { method: 'POST', body: payload }),
+  /** Share a board with (or hide it from) external reviewers. Audited server-side. */
+  setBoardExternalAccess: (boardId: string, externalAccess: boolean) =>
+    apiRequest<BoardProject>(`/v1/boards/${encodeURIComponent(boardId)}`, {
+      method: 'PATCH',
+      body: { externalAccess },
+    }),
+  diffRevisions: (boardId: string, from: string, to: string) =>
+    apiRequest<BoardDiffEntry[]>(
+      `/v1/boards/${encodeURIComponent(boardId)}/diff?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+    ),
   addPinComment: (
     boardId: string,
     payload: Omit<PinComment, 'id' | 'boardId' | 'authorEmail' | 'resolved' | 'createdAt'>,

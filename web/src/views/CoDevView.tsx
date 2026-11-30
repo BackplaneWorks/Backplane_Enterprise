@@ -6,7 +6,7 @@ import { Empty, PageHead, Panel, Status, Tag, type Tone } from '../components/ui
 import { fmtTime, humanize } from '../lib/format';
 import { canAccessTab, hasPermission } from '../lib/rbac';
 import { buildKiCadDeepLink } from '../lib/safeUrl';
-import type { EcoStatus } from '../types/domain';
+import type { BoardDiffEntry, EcoStatus } from '../types/domain';
 import { NewBoardPanel } from './codev/NewBoardPanel';
 import { RevisionFiles } from './codev/RevisionFiles';
 import { artifactUrl, listArtifacts, releaseRevision, type RevisionArtifact } from './codev/artifacts';
@@ -101,6 +101,29 @@ export const CoDevView: React.FC = () => {
       live = false;
     };
   }, [sandboxMode, filesBoardId, filesRevisionId, artifactsTick]);
+
+  // Changes of the selected revision against the one before it. The board carries the newest
+  // revision's diff; an older selection is fetched.
+  const revIndex = board ? board.revisions.findIndex((r) => r.id === filesRevisionId) : -1;
+  const prevRevisionId = board && revIndex >= 0 ? (board.revisions[revIndex + 1]?.id ?? '') : '';
+  const diffKey = revIndex > 0 && prevRevisionId ? `${filesBoardId}:${prevRevisionId}:${filesRevisionId}` : '';
+  const [olderDiff, setOlderDiff] = useState<{ key: string; rows: BoardDiffEntry[]; error: string | null }>({
+    key: '',
+    rows: [],
+    error: null,
+  });
+  useEffect(() => {
+    if (sandboxMode || !diffKey) return;
+    let live = true;
+    api.diffRevisions(filesBoardId, prevRevisionId, filesRevisionId).then(
+      (rows) => live && setOlderDiff({ key: diffKey, rows, error: null }),
+      (err: unknown) =>
+        live && setOlderDiff({ key: diffKey, rows: [], error: err instanceof Error ? err.message : 'request failed' }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [sandboxMode, diffKey, filesBoardId, prevRevisionId, filesRevisionId]);
 
   if (!principal) return null;
 
@@ -289,6 +312,8 @@ export const CoDevView: React.FC = () => {
   });
 
   const openCount = board.comments.filter((c) => !c.resolved).length;
+  const diffRows: BoardDiffEntry[] =
+    sandboxMode || revIndex <= 0 ? board.diffs : diffKey && olderDiff.key === diffKey ? olderDiff.rows : [];
 
   // The render for the view on screen: the active layer's own SVG when one was pushed, else the board's.
   const pcbRenders = artifacts.filter((a) => a.kind === 'pcb_svg');
@@ -298,6 +323,26 @@ export const CoDevView: React.FC = () => {
   const renderUrl = shown && currentRevision ? artifactUrl(board.id, currentRevision.id, shown.kind, shown.name) : null;
   const isNewestRevision = !currentRevision || currentRevision.id === board.revisions[0]?.id;
   const revisionStatus = (currentRevision as { status?: string } | undefined)?.status;
+
+  const sharedExternally = Boolean((board as { externalAccess?: boolean }).externalAccess);
+  const handleToggleShare = async () => {
+    const next = !sharedExternally;
+    try {
+      const updated = sandboxMode ? null : await api.setBoardExternalAccess(board.id, next);
+      setBoards((prev) =>
+        prev.map((b) => (b.id === board.id ? { ...b, ...(updated ?? {}), externalAccess: next } : b)),
+      );
+      recordAudit(next ? 'board.shared_externally' : 'board.unshared', board.slug);
+      notify(
+        'success',
+        next
+          ? `${board.name} is now visible to external reviewers: they can read it and pin comments.`
+          : `${board.name} is hidden from external reviewers again.`,
+      );
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not change sharing');
+    }
+  };
 
   const handleReleaseRevision = async () => {
     if (!currentRevision) return;
@@ -342,6 +387,19 @@ export const CoDevView: React.FC = () => {
             </option>
           ))}
         </select>
+
+        {canWriteBoard && (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={sharedExternally}
+            className="switch"
+            title="External reviewers (a contract manufacturer, a customer) see only boards shared with them."
+            onClick={() => void handleToggleShare()}
+          >
+            {sharedExternally ? 'Shared with reviewers' : 'Internal only'}
+          </button>
+        )}
 
         {canWriteBoard && (
           <button type="button" className="btn" onClick={() => setCreatingBoard((v) => !v)}>
@@ -500,9 +558,22 @@ export const CoDevView: React.FC = () => {
                 Push the first revision from Backplane or from KiCad on a Boat VM.
               </Empty>
             )}
-            {board.revisions.length === 0 ? null : board.diffs.length === 0 ? (
+            {diffKey && !sandboxMode && olderDiff.key === diffKey && olderDiff.error && (
+              <div className="panel-body">
+                <div className="note error" role="alert">
+                  <span>Could not compare these revisions: {olderDiff.error}</span>
+                </div>
+              </div>
+            )}
+            {board.revisions.length === 0 ? null : diffRows.length === 0 ? (
               <Empty
-                title={board.revisions.length === 1 ? 'First revision: nothing to compare yet' : 'No changes against the previous revision'}
+                title={
+                  !prevRevisionId
+                    ? 'First revision: nothing to compare yet'
+                    : diffKey && !sandboxMode && olderDiff.key !== diffKey
+                      ? 'Comparing…'
+                      : 'No changes against the previous revision'
+                }
                 variant="compact"
               />
             ) : (
@@ -517,7 +588,7 @@ export const CoDevView: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody>
-                    {board.diffs.map((diff, idx) => (
+                    {diffRows.map((diff, idx) => (
                       <tr key={idx}>
                         <td className="shrink">
                           <Status

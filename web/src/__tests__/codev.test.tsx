@@ -24,10 +24,10 @@ const board = {
   widthMm: 19,
   heightMm: 52,
   layerCount: 2,
-  revisions: [rev, { ...rev, id: 'r-1', tag: 'v0.1', seq: 1 }],
+  revisions: [rev, { ...rev, id: 'r-1', tag: 'v0.1', seq: 1 }, { ...rev, id: 'r-0', tag: 'v0.0', seq: 0 }],
+  diffs: [{ kind: 'changed', scope: 'PCB', target: 'U1', detail: 'moved 2 mm' }],
   components: [{ refdes: 'U1', mpn: 'USB2514', xMm: 9, yMm: 20, widthMm: 5, heightMm: 5, layer: 'F.Cu', packageName: 'QFN-36' }],
   comments: [],
-  diffs: [],
   ecos: [],
 };
 
@@ -48,6 +48,7 @@ function serve(artifacts: unknown[], writes: Array<{ method: string; url: string
       if (url === '/v1/boards') return ok([board]);
       if (url === '/v1/librarian/parts') return ok([]);
       if (url === FILES) return ok(artifacts);
+      if (url === '/v1/boards/b-1/diff?from=r-0&to=r-1') return ok([{ kind: 'added', scope: 'PCB', target: 'C7', detail: 'bulk capacitor' }]);
       if (url.endsWith('/artifacts')) return ok([]);
       return { ok: false, status: 403, statusText: 'Forbidden', json: async () => ({ error: { code: 'forbidden', message: 'Forbidden' } }) };
     }),
@@ -125,7 +126,8 @@ describe('board viewer', () => {
     await screen.findByRole('img', { name: /StickHub pcb viewport/i });
     fireEvent.click(screen.getByText('CAD & files'));
 
-    const table = await screen.findByRole('table');
+    await screen.findByText('1.5 kB');
+    const table = screen.getAllByRole('table')[0];
     expect(within(table).getByText('STEP model')).toBeInTheDocument();
     expect(within(table).getByText('SolidCraft design (.sc)')).toBeInTheDocument();
     expect(screen.getByText('1.5 kB')).toBeInTheDocument();
@@ -143,5 +145,29 @@ describe('board viewer', () => {
     fireEvent.click(screen.getByText('Release revision'));
     await waitFor(() => expect(screen.getByText('released')).toBeInTheDocument());
     expect(writes[1]).toMatchObject({ method: 'POST', url: '/v1/boards/b-1/revisions/r-2/release' });
+  });
+
+  it('compares the selected revision with the one before it, and shares a board with reviewers', async () => {
+    const writes: Array<{ method: string; url: string; body: unknown }> = [];
+    serve([], writes);
+    window.history.replaceState(null, '', '/#/codev');
+    render(<App />);
+    await screen.findByRole('img', { name: /StickHub pcb viewport/i });
+    // Newest revision: the diff the board came with.
+    expect(screen.getByText('moved 2 mm')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Git Revision'), { target: { value: 'r-1' } });
+    expect(await screen.findByText('bulk capacitor')).toBeInTheDocument();
+    expect(screen.queryByText('moved 2 mm')).toBeNull();
+
+    // The oldest revision has nothing before it.
+    fireEvent.change(screen.getByLabelText('Git Revision'), { target: { value: 'r-0' } });
+    expect(await screen.findByText('First revision: nothing to compare yet')).toBeInTheDocument();
+
+    const share = screen.getByRole('switch', { name: 'Internal only' });
+    fireEvent.click(share);
+    await waitFor(() => expect(writes.length).toBe(1));
+    expect(writes[0]).toMatchObject({ method: 'PATCH', url: '/v1/boards/b-1', body: JSON.stringify({ externalAccess: true }) });
+    expect(await screen.findByRole('switch', { name: 'Shared with reviewers' })).toHaveAttribute('aria-checked', 'true');
   });
 });
