@@ -3,6 +3,7 @@ import { api } from '../../api/endpoints';
 import { Empty, Panel, Status } from '../../components/ui';
 import { useSession } from '../../context/SessionContext';
 import { fmtTime, personName } from '../../lib/format';
+import { CredentialsPanel } from './CredentialsPanel';
 import type { IdpConfig, IdpProviderKind, NewIdpRequest, OrgUser, Role } from '../../types/domain';
 
 const IDP_LABEL: Record<IdpProviderKind, string> = {
@@ -611,6 +612,8 @@ export const IdentitySection: React.FC = () => {
           </div>
         )}
       </Panel>
+
+      <CredentialsPanel />
     </>
   );
 };

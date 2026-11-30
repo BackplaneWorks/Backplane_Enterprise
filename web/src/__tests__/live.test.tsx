@@ -366,4 +366,37 @@ describe('live session', () => {
     await waitFor(() => expect(calls.length).toBe(3));
     expect(calls[2]).toMatchObject({ method: 'DELETE', path: '/v1/librarian/parts/p-2' });
   });
+
+  it('lists the organization\u2019s live credentials and revokes one after a second confirmation', async () => {
+    const creds = [
+      { id: 't-1', userId: 'u-1', kind: 'session', name: 'browser session', scopes: ['*'], createdAt: '2026-11-30T06:00:00Z', expiresAt: '2026-11-30T18:00:00Z', lastUsedAt: '2026-11-30T07:00:00Z', current: true },
+      { id: 't-2', userId: 'u-2', kind: 'user_token', name: 'ci-export', scopes: ['boards:read'], createdAt: '2026-11-29T06:00:00Z', expiresAt: '2026-12-29T06:00:00Z', lastUsedAt: null, current: false },
+    ];
+    const writes: Write[] = [];
+    serve(
+      ADMIN,
+      {
+        '/v1/admin/users': [
+          { id: 'u-1', email: 'pat@aeroworks.example', displayName: 'Pat', role: 'org_admin', status: 'active', lastLoginAt: null },
+          { id: 'u-2', email: 'sam@aeroworks.example', displayName: 'Sam', role: 'engineer', status: 'active', lastLoginAt: null },
+        ],
+        '/v1/admin/idp': [],
+        '/v1/admin/tokens': creds,
+      },
+      writes,
+    );
+    window.history.replaceState(null, '', '/#/admin/sso');
+    render(<App />);
+    expect(await screen.findByText('ci-export')).toBeInTheDocument();
+    // The credential this page is using cannot be revoked from under itself.
+    expect(screen.getByText('in use')).toBeInTheDocument();
+    expect(screen.getAllByText('Revoke').length).toBe(1);
+
+    fireEvent.click(screen.getByText('Revoke'));
+    expect(writes.length).toBe(0);
+    fireEvent.click(screen.getByText('End it'));
+    await waitFor(() => expect(writes.length).toBe(1));
+    expect(writes[0]).toMatchObject({ method: 'DELETE', path: '/v1/admin/tokens/t-2' });
+    await waitFor(() => expect(screen.queryByText('ci-export')).toBeNull());
+  });
 });
