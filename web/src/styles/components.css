@@ -1305,3 +1305,14 @@ button.item-link:hover {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* A full-width choice keeps its arrow clear of a long label. */
+.btn-block {
+  gap: 10px;
+}
+
+.btn-block > :first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

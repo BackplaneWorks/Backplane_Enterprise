@@ -101,11 +101,12 @@ export const LoginView: React.FC = () => {
 
         <div className="login-hero">
           <h1 className="login-headline">
-            One control plane for boards, parts and <em>orders</em>.
+            One workspace for agents, boards, parts and <em>orders</em>.
           </h1>
           <p className="login-lede">
-            Review layouts in the browser, serve a private KiCad library to every seat, and take a
-            board from ECO to purchase order with approvals and a hash-chained audit trail.
+            Your team&apos;s Backplane in one place: shared agents and Boat machines, KiCad and
+            SolidCraft review in the browser, a private part library for every seat, and orders with
+            approvals on a hash-chained audit trail.
           </p>
         </div>
 
@@ -120,6 +121,8 @@ export const LoginView: React.FC = () => {
           <dd>Outbound mTLS to Boat VMs, certs ≤ 24 h</dd>
           <dt>Library</dt>
           <dd>kicad_httplib v1, scoped bearer tokens</dd>
+          <dt>Vault</dt>
+          <dd>Write-only secrets, every reveal audited</dd>
         </dl>
       </section>
 
