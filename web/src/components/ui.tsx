@@ -31,7 +31,8 @@ export type IconName =
   | 'bridge'
   | 'mail'
   | 'gate'
-  | 'people';
+  | 'people'
+  | 'workspace';
 
 const ICON_PATHS: Record<IconName, React.ReactNode> = {
   overview: (
@@ -99,6 +100,12 @@ const ICON_PATHS: Record<IconName, React.ReactNode> = {
     <>
       <path d="M3 13.5v-8L8 2.5l5 3v8" />
       <path d="m6 9 1.5 1.5L10.5 7.5" />
+    </>
+  ),
+  workspace: (
+    <>
+      <rect x="2.5" y="3" width="11" height="8" />
+      <path d="m5 6 1.8 1.5L5 9M8.5 9H11M5.5 13.5h5" />
     </>
   ),
   people: (

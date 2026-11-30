@@ -9,6 +9,7 @@ import { LibrarianView } from './views/LibrarianView';
 import { LoginView } from './views/LoginView';
 import { OverviewView } from './views/OverviewView';
 import { PurchasingView } from './views/PurchasingView';
+import { WorkspaceView } from './views/WorkspaceView';
 
 const PortalRouter: React.FC = () => {
   const { principal, loading, activeTab } = useSession();
@@ -36,6 +37,7 @@ const PortalRouter: React.FC = () => {
       {effectiveTab === 'codev' && <CoDevView />}
       {effectiveTab === 'librarian' && <LibrarianView />}
       {effectiveTab === 'purchasing' && <PurchasingView />}
+      {effectiveTab === 'workspace' && <WorkspaceView />}
       {effectiveTab === 'admin' && <AdminView />}
     </AppShell>
   );

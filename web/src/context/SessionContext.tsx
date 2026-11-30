@@ -45,7 +45,7 @@ import type {
   Role,
 } from '../types/domain';
 
-const NAV_TABS: readonly NavTab[] = ['overview', 'codev', 'librarian', 'purchasing', 'admin'];
+const NAV_TABS: readonly NavTab[] = ['overview', 'codev', 'librarian', 'purchasing', 'workspace', 'admin'];
 const ADMIN_SECTIONS: readonly AdminSection[] = [
   'llm',
   'sso',

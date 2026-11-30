@@ -10,6 +10,7 @@ const TABS: Array<{ id: NavTab; label: string; crumb: string; icon: IconName }> 
   { id: 'codev', label: 'Boards & Review', crumb: 'boards', icon: 'board' },
   { id: 'librarian', label: 'Library', crumb: 'library', icon: 'library' },
   { id: 'purchasing', label: 'Orders', crumb: 'orders', icon: 'orders' },
+  { id: 'workspace', label: 'Workspace', crumb: 'workspace', icon: 'workspace' },
   { id: 'admin', label: 'Admin', crumb: 'admin', icon: 'admin' },
 ];
 

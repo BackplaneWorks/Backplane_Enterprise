@@ -41,12 +41,13 @@ const VIEWPORTS = quick
     ];
 const THEMES = ['dark', 'light'];
 const ADMIN = ['llm', 'sso', 'vms', 'gates', 'bridges', 'billing', 'audit'].map((s) => `admin/${s}`);
+const WORKSPACE = ['machines', 'bots', 'vault', 'settings', 'access'].map((s) => `workspace/${s}`);
 // The sandbox button label on the sign-in page, and the routes worth a picture for that role.
 const ROLES = [
-  { role: 'org_admin', button: 'Enter as Org Admin', routes: ['overview', 'codev', 'librarian', 'purchasing', ...ADMIN] },
-  { role: 'engineer', button: 'Enter as Engineer', routes: ['overview', 'codev'] },
+  { role: 'org_admin', button: 'Enter as Org Admin', routes: ['overview', 'codev', 'librarian', 'purchasing', ...WORKSPACE, ...ADMIN] },
+  { role: 'engineer', button: 'Enter as Engineer', routes: ['overview', 'codev', 'workspace/bots', 'workspace/vault'] },
   { role: 'librarian', button: 'Enter as Librarian', routes: ['overview', 'librarian'] },
-  { role: 'purchasing', button: 'Enter as Purchasing', routes: ['overview', 'purchasing'] },
+  { role: 'purchasing', button: 'Enter as Purchasing', routes: ['overview', 'purchasing', 'workspace/vault'] },
   { role: 'external_reviewer', button: 'Enter as CM / Reviewer', routes: ['overview', 'codev'] },
 ].slice(0, quick ? 1 : undefined);
 // Open states worth a picture: the route, a name, and the buttons to press first.
@@ -54,6 +55,11 @@ const OPEN_STATES = {
   org_admin: [
     { route: 'admin/sso', name: 'admin-sso-forms', press: ['Add provider', 'Invite member'] },
     { route: 'codev', name: 'codev-new-board', press: ['New board'] },
+    { route: 'workspace/bots', name: 'workspace-bot-form', press: ['Publish bot'] },
+    { route: 'workspace/vault', name: 'workspace-vault-open', press: ['Add org secret', 'Reveal'] },
+    { route: 'workspace/settings', name: 'workspace-settings-open', press: ['View', 'Edit baseline'] },
+    { route: 'workspace/machines', name: 'workspace-machines-open', press: ['Connect', 'Enroll'] },
+    { route: 'workspace/access', name: 'workspace-token-form', press: ['New access token', 'Only selected scopes'] },
   ],
 };
 const EXTRA_ROUTES = (process.env.VISUAL_ROUTES || '').split(',').filter(Boolean);

@@ -20,6 +20,9 @@ const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
     'LlmUse',
     'AdminManage',
     'AuditRead',
+    'SecretsRead',
+    'SecretsManage',
+    'BotsManage',
   ],
   engineer: [
     'PartsRead',
@@ -31,6 +34,7 @@ const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
     'OrdersWrite',
     'VmUse',
     'LlmUse',
+    'SecretsRead',
   ],
   librarian: [
     'PartsRead',
@@ -40,6 +44,7 @@ const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
     'BoardsComment',
     'VmUse',
     'LlmUse',
+    'SecretsRead',
   ],
   purchasing: [
     'PartsRead',
@@ -49,6 +54,7 @@ const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
     'OrdersWrite',
     'OrdersApprove',
     'MailManage',
+    'SecretsRead',
   ],
   external_reviewer: ['BoardsRead', 'BoardsComment'],
 };
@@ -102,6 +108,15 @@ const PERMISSION_MAP: Record<string, Permission> = {
   AuditRead: 'AuditRead',
   audit_read: 'AuditRead',
   'audit:read': 'AuditRead',
+  SecretsRead: 'SecretsRead',
+  secrets_read: 'SecretsRead',
+  'secrets:read': 'SecretsRead',
+  SecretsManage: 'SecretsManage',
+  secrets_manage: 'SecretsManage',
+  'secrets:manage': 'SecretsManage',
+  BotsManage: 'BotsManage',
+  bots_manage: 'BotsManage',
+  'bots:manage': 'BotsManage',
 };
 
 const ROLE_LABELS: Record<Role, string> = {
@@ -170,6 +185,9 @@ export function canAccessTab(
         hasPermission(principal, 'OrdersRead') ||
         hasPermission(principal, 'OrdersWrite')
       );
+    case 'workspace':
+      // Everyone but guests: a member has at least settings sync and access tokens here.
+      return principal.role !== 'external_reviewer';
     case 'admin':
       return (
         hasPermission(principal, 'AdminManage') ||
@@ -177,6 +195,20 @@ export function canAccessTab(
         hasPermission(principal, 'VmManage')
       );
   }
+}
+
+/** `PartsRead` -> `parts:read`: the scope string tokens carry. */
+export function permissionScope(permission: Permission): string {
+  return permission.replace(/([a-z])([A-Z])/, '$1:$2').toLowerCase();
+}
+
+/** The scopes this principal can grant to a token of their own, in a stable order. */
+export function grantableScopes(principal: Principal | null | undefined): string[] {
+  if (!principal) return [];
+  const held: Permission[] = Array.isArray(principal.permissions)
+    ? principal.permissions.map(normalizePermission).filter((p): p is Permission => p !== null)
+    : [...ROLE_PERMISSIONS[principal.role]];
+  return [...new Set(held.map(permissionScope))].sort();
 }
 
 export function getDefaultTabForRole(role: Role): NavTab {

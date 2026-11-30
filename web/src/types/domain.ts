@@ -21,9 +21,12 @@ export type Permission =
   | 'VmManage'
   | 'LlmUse'
   | 'AdminManage'
-  | 'AuditRead';
+  | 'AuditRead'
+  | 'SecretsRead'
+  | 'SecretsManage'
+  | 'BotsManage';
 
-export type NavTab = 'overview' | 'codev' | 'librarian' | 'purchasing' | 'admin';
+export type NavTab = 'overview' | 'codev' | 'librarian' | 'purchasing' | 'workspace' | 'admin';
 
 export type AdminSection = 'llm' | 'sso' | 'vms' | 'gates' | 'bridges' | 'billing' | 'audit';
 

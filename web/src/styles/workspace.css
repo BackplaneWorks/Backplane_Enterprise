@@ -1,0 +1,92 @@
+/* Workspace tab: only what the shared components do not already cover. Tokens only. */
+
+/* A fieldset that lays out like a .field. */
+.ws-fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.ws-fieldset > legend {
+  padding: 0;
+  margin-bottom: 5px;
+}
+
+/* A detail row opened under a table row: a form, a revealed value, a command. */
+.tbl tr.ws-detail td {
+  padding: 10px 12px 12px;
+  background: var(--bg);
+  box-shadow: inset 2px 0 0 var(--rule);
+}
+
+.tbl tbody tr.ws-detail:hover td {
+  background: var(--bg);
+}
+
+/* A secret on screen: mono, wraps anywhere, selectable in one click. */
+.ws-secret-value {
+  display: block;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  background: var(--code);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: all;
+}
+
+.ws-secret-input {
+  resize: vertical;
+  overflow-wrap: anywhere;
+}
+
+/* A settings document: flush inside its panel, as tall as the page allows. */
+.code.ws-doc {
+  border: 0;
+  max-height: 460px;
+}
+
+.code.ws-doc-side {
+  border-left: 1px solid var(--line);
+  max-height: 260px;
+}
+
+/* Two columns that sit flush in a panel (readout + document). */
+.cols-2.ws-flush {
+  gap: 0;
+  align-items: stretch;
+}
+
+@media (max-width: 1180px) {
+  .code.ws-doc-side {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}
+
+.ws-nowrap {
+  white-space: nowrap;
+}
+
+/* Prose inside a detail row reads as prose, not as table data. */
+.tbl tr.ws-detail .note,
+.tbl tr.ws-detail .field-hint {
+  font-family: var(--sans);
+}
+
+/* A detail row stays within the visible width of a sideways-scrolling table:
+   its content is as wide as the scroll box, pinned to its left edge. */
+.tbl-wrap:has(tr.ws-detail) {
+  container-type: inline-size;
+}
+
+.tbl tr.ws-detail td > * {
+  position: sticky;
+  left: 12px;
+  width: calc(100cqw - 24px);
+  max-width: calc(100cqw - 24px);
+}
