@@ -220,3 +220,7 @@ echo "  Mock APNs:    http://127.0.0.1:8099"
 echo "  Mock Stripe:  https://localhost:8445 (CA: ${CA_CERT})"
 echo "  Tokens file:  ${TOKENS_FILE} (mode 0600)"
 echo "  E2E env file: ${ENV_OUT_FILE} (mode 0600)"
+
+if [[ "${1:-}" == "--seed-demo" ]]; then
+  python3 "${DOCKER_DIR}/local/seed-demo.py"
+fi

@@ -20,6 +20,7 @@ PORTAL_ORIGIN = os.environ.get("BP_PUBLIC_ORIGIN", "http://localhost:8080").rstr
 
 LOCK = threading.Lock()
 REQUESTS = deque(maxlen=500)
+WEBHOOKS = deque(maxlen=500)
 
 
 def run_openssl(args: list[str]):
@@ -119,6 +120,11 @@ class MockStripeHandler(BaseHTTPRequestHandler):
                 items = list(REQUESTS)
             self._send_json(200, {"count": len(items), "requests": items})
             return
+        if parsed.path == "/_mock/webhooks":
+            with LOCK:
+                items = list(WEBHOOKS)
+            self._send_json(200, {"count": len(items), "webhooks": items})
+            return
         self._send_json(404, {"error": {"type": "invalid_request_error", "code": "not_found"}})
 
     def do_DELETE(self):
@@ -128,10 +134,32 @@ class MockStripeHandler(BaseHTTPRequestHandler):
                 REQUESTS.clear()
             self._send_json(200, {"cleared": True})
             return
+        if parsed.path == "/_mock/webhooks":
+            with LOCK:
+                WEBHOOKS.clear()
+            self._send_json(200, {"cleared": True})
+            return
         self._send_json(404, {"error": {"type": "invalid_request_error", "code": "not_found"}})
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/_mock/webhook" or parsed.path.startswith("/_mock/webhook/"):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(min(max(length, 0), 256 * 1024)) if length > 0 else b""
+            channel = parsed.path[len("/_mock/webhook/") :] if parsed.path.startswith("/_mock/webhook/") else "default"
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            with LOCK:
+                WEBHOOKS.append(
+                    {
+                        "receivedAt": int(time.time()),
+                        "channel": channel,
+                        "headers": hdrs,
+                        "body": raw.decode("utf-8", errors="replace"),
+                    }
+                )
+            self._send_json(200, {"received": True})
+            return
+
         if not parsed.path.startswith("/v1/"):
             self._send_json(404, {"error": {"type": "invalid_request_error", "code": "not_found"}})
             return

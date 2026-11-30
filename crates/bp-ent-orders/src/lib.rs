@@ -59,7 +59,8 @@ impl Svc {
         let overridden = [&cfg.gmail_api_base, &cfg.graph_api_base, &cfg.google_token_base, &cfg.microsoft_token_base]
             .iter()
             .any(|b| b.is_some());
-        Self { ctx, cfg: Arc::new(cfg), http: net::client(!overridden), stripe }
+        let http = net::client_with_ca(!overridden, ctx.config.http_extra_ca_cert_file.as_deref());
+        Self { ctx, cfg: Arc::new(cfg), http, stripe }
     }
 }
 

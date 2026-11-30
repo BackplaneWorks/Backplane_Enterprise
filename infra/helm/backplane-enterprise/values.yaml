@@ -3,6 +3,8 @@ global:
   apiBaseUrl: "https://enterprise.example.com"
   insecureCookies: "0"
   trustedProxyHops: "1"
+  httpAllowPrivate: "0"
+  extraCaCertFile: ""
   rustLog: "info"
 
 image:
@@ -85,9 +87,15 @@ kms:
   keyId: ""
 
 billing:
+  stripeApiBase: ""
   stripeSeatPriceId: ""
   stripeVmPriceId: ""
   stripeVmMeterEvent: "boat_vm_minutes"
+
+push:
+  apnsKeyId: ""
+  apnsTeamId: ""
+  ratePerMinute: "60"
 
 mail:
   googleClientId: ""

@@ -9,6 +9,8 @@ data:
   BP_API_BASE_URL: {{ .Values.global.apiBaseUrl | quote }}
   BP_INSECURE_COOKIES: {{ .Values.global.insecureCookies | quote }}
   BP_TRUSTED_PROXY_HOPS: {{ .Values.global.trustedProxyHops | quote }}
+  BP_HTTP_ALLOW_PRIVATE: {{ .Values.global.httpAllowPrivate | quote }}
+  BP_EXTRA_CA_CERT_FILE: {{ .Values.global.extraCaCertFile | quote }}
   BP_WEB_DIR: "/app/web"
   RUST_LOG: {{ .Values.global.rustLog | quote }}
   S3_ENDPOINT: {{ .Values.s3.endpoint | quote }}
@@ -20,9 +22,13 @@ data:
   BP_RELAY_MTLS_ADDR: "0.0.0.0:{{ .Values.api.mtlsPort }}"
   BP_RELAY_MTLS_HOST: {{ .Values.relay.mtlsHost | quote }}
   BP_RELAY_IDLE_TIMEOUT_SECS: {{ .Values.relay.idleTimeoutSecs | quote }}
+  STRIPE_API_BASE: {{ .Values.billing.stripeApiBase | quote }}
   STRIPE_SEAT_PRICE_ID: {{ .Values.billing.stripeSeatPriceId | quote }}
   STRIPE_VM_PRICE_ID: {{ .Values.billing.stripeVmPriceId | quote }}
   STRIPE_VM_METER_EVENT: {{ .Values.billing.stripeVmMeterEvent | quote }}
+  BP_APNS_KEY_ID: {{ .Values.push.apnsKeyId | quote }}
+  BP_APNS_TEAM_ID: {{ .Values.push.apnsTeamId | quote }}
+  BP_PUSH_RATE_PER_MINUTE: {{ .Values.push.ratePerMinute | quote }}
   GOOGLE_MAIL_CLIENT_ID: {{ .Values.mail.googleClientId | quote }}
   MICROSOFT_MAIL_CLIENT_ID: {{ .Values.mail.microsoftClientId | quote }}
   MICROSOFT_MAIL_TENANT: {{ .Values.mail.microsoftTenant | quote }}

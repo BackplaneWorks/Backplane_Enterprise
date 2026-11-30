@@ -52,14 +52,33 @@ impl Base {
 /// The client for vendor APIs. `https_only` is on in production; it is off
 /// only when a loopback base has been configured (tests).
 pub fn client(https_only: bool) -> reqwest::Client {
-    reqwest::Client::builder()
+    client_with_ca(https_only, None)
+}
+
+/// Same as [`client`], optionally trusting additional root CA(s) from a PEM
+/// bundle (e.g. a local HTTPS test server or corporate proxy CA).
+pub fn client_with_ca(https_only: bool, extra_ca_pem_path: Option<&str>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(5))
         .https_only(https_only)
-        .user_agent("backplane-enterprise")
-        .build()
-        .expect("reqwest client")
+        .user_agent("backplane-enterprise");
+    if let Some(path) = extra_ca_pem_path {
+        match std::fs::read(path).and_then(|pem| {
+            reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        }) {
+            Ok(certs) if !certs.is_empty() => {
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            }
+            Ok(_) => tracing::warn!(path, "BP_EXTRA_CA_CERT_FILE contained no certificates"),
+            Err(e) => tracing::warn!(path, error = %e, "could not load BP_EXTRA_CA_CERT_FILE for vendor client"),
+        }
+    }
+    builder.build().expect("reqwest client")
 }
 
 /// Read a response body, refusing anything over `max` bytes.
@@ -128,5 +147,16 @@ mod tests {
     fn path_segments_cannot_escape() {
         assert_eq!(seg("../../x?y=1#z"), "..%2F..%2Fx%3Fy%3D1%23z");
         assert_eq!(seg("a b"), "a%20b");
+    }
+
+    #[tokio::test]
+    async fn client_with_ca_handles_none_and_keeps_https_only() {
+        let err = client_with_ca(true, None)
+            .get("http://127.0.0.1:9/x")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_builder() || err.is_request(), "{err:?}");
+        assert!(!err.is_connect());
     }
 }
