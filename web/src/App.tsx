@@ -6,13 +6,29 @@ import { canAccessTab } from './lib/rbac';
 import { AdminView } from './views/AdminView';
 import { CoDevView } from './views/CoDevView';
 import { LibrarianView } from './views/LibrarianView';
+import { InviteAcceptView } from './views/InviteAcceptView';
 import { LoginView } from './views/LoginView';
 import { OverviewView } from './views/OverviewView';
 import { PurchasingView } from './views/PurchasingView';
+import { SignupView } from './views/SignupView';
 import { WorkspaceView } from './views/WorkspaceView';
+
+/** Public pages addressed by path (everything else is the tabbed portal). */
+export function publicPage(pathname: string): 'signup' | 'invite' | null {
+  const p = pathname.replace(/\/+$/, '');
+  if (p === '/signup') return 'signup';
+  if (p === '/invite') return 'invite';
+  return null;
+}
 
 const PortalRouter: React.FC = () => {
   const { principal, loading, activeTab, unreachable, retryBoot } = useSession();
+  const page = typeof window === 'undefined' ? null : publicPage(window.location.pathname);
+
+  // An invitation is accepted the same way whether or not a session exists.
+  if (page === 'invite') {
+    return <InviteAcceptView />;
+  }
 
   if (loading) {
     return (
@@ -41,7 +57,7 @@ const PortalRouter: React.FC = () => {
   }
 
   if (!principal) {
-    return <LoginView />;
+    return page === 'signup' ? <SignupView /> : <LoginView />;
   }
 
   const effectiveTab = canAccessTab(principal, activeTab) ? activeTab : 'overview';
