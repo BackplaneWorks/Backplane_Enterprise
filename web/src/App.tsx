@@ -12,7 +12,7 @@ import { PurchasingView } from './views/PurchasingView';
 import { WorkspaceView } from './views/WorkspaceView';
 
 const PortalRouter: React.FC = () => {
-  const { principal, loading, activeTab } = useSession();
+  const { principal, loading, activeTab, unreachable, retryBoot } = useSession();
 
   if (loading) {
     return (
@@ -20,6 +20,21 @@ const PortalRouter: React.FC = () => {
         <div className="boot-inner">
           <Mark size={22} />
           <span>Checking session…</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!principal && unreachable) {
+    return (
+      <div className="boot" role="alert">
+        <div className="boot-inner stack">
+          <Mark size={22} />
+          <strong className="boot-title">The server is not answering</strong>
+          <span>Your session is untouched. This page will work again when the control plane is back.</span>
+          <button type="button" className="btn" onClick={retryBoot}>
+            Try again
+          </button>
         </div>
       </div>
     );

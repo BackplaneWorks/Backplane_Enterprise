@@ -686,3 +686,14 @@
   background: color-mix(in srgb, var(--bad) 7%, transparent);
   color: var(--bad);
 }
+
+.boot-inner.stack {
+  flex-direction: column;
+  max-width: 360px;
+  text-align: center;
+}
+
+.boot-title {
+  color: var(--text);
+  font-size: 13px;
+}

@@ -117,6 +117,9 @@ interface SessionContextValue {
   loadErrors: string[];
   /** The session ended under the page; the sign-in view says so. */
   sessionEnded: boolean;
+  /** The session probe got no answer (network, 5xx): the server is down, not the session. */
+  unreachable: boolean;
+  retryBoot: () => void;
 
   // Shared domain stores (synced with API when live, mutated in-memory in sandbox)
   boards: BoardProject[];
@@ -165,6 +168,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [loadErrors, setLoadErrors] = useState<string[]>([]);
   const [sessionEnded, setSessionEnded] = useState(false);
+  const [unreachable, setUnreachable] = useState(false);
+  const [bootTick, setBootTick] = useState(0);
 
   const [boards, setBoards] = useState<BoardProject[]>([]);
   const [parts, setParts] = useState<LibraryPart[]>([]);
@@ -404,9 +409,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
         if (fromPath.notice) setToast(fromPath.notice);
         await loadLiveResources(normalized);
-      } catch {
+        setUnreachable(false);
+      } catch (err) {
         if (!active) return;
         setPrincipal(null);
+        // "Not signed in" (401) is the sign-in page. A server that does not answer, or answers
+        // 5xx, is not: say so and offer to try again, rather than a sign-in form that cannot work.
+        const down = !(err instanceof ApiError) || err.status >= 500;
+        setUnreachable(down && !isSandboxEnabled());
       } finally {
         if (active) setLoading(false);
       }
@@ -414,7 +424,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return () => {
       active = false;
     };
-  }, [loadLiveResources]);
+  }, [loadLiveResources, bootTick]);
+
+  const retryBoot = useCallback(() => {
+    setLoading(true);
+    setBootTick((n) => n + 1);
+  }, []);
 
   const enterSandboxAsRole = useCallback((role: Role) => {
     if (!isSandboxEnabled()) return;
@@ -469,6 +484,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         refreshAll,
         loadErrors,
         sessionEnded,
+        unreachable,
+        retryBoot,
         boards,
         setBoards,
         parts,

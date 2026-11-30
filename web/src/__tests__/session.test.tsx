@@ -79,4 +79,20 @@ describe('session reliability', () => {
     expect(await screen.findByText(/Your session ended/)).toBeInTheDocument();
     expect(screen.getByText('Sign in')).toBeInTheDocument();
   });
+
+  it('says the server is down instead of offering a sign-in that cannot work, and recovers', async () => {
+    let up = false;
+    serve((path) => {
+      if (!up) return { status: 503, body: { error: { code: 'unavailable', message: 'database unavailable' } } };
+      if (path === '/v1/me') return { status: 200, body: me };
+      return { status: 200, body: [] };
+    });
+    render(<App />);
+    expect(await screen.findByText('The server is not answering')).toBeInTheDocument();
+    expect(screen.queryByText('Sign in')).toBeNull();
+
+    up = true;
+    fireEvent.click(screen.getByText('Try again'));
+    await waitFor(() => expect(screen.getByText('live session')).toBeInTheDocument());
+  });
 });
