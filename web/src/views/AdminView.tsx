@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { api } from '../api/endpoints';
 import { BridgesPanel } from '../components/BridgesPanel';
-import { Empty, PageHead, Panel, Stat, Status, Tag } from '../components/ui';
+import { Empty, PageHead, Panel, Stat, Status } from '../components/ui';
 import { useSession } from '../context/SessionContext';
 import { fmtTime, humanize, usd } from '../lib/format';
 import { sanitizeExternalUrl } from '../lib/safeUrl';
@@ -29,6 +29,7 @@ const LLM_PROVIDER_LABEL: Record<string, string> = {
 
 type ChainState = 'unchecked' | 'valid' | 'broken';
 
+import { ApprovalQueue, GatesPanel } from './admin/Approvals';
 import { AuditLogPanel } from './admin/AuditSection';
 import { IdentitySection } from './admin/IdentitySection';
 
@@ -41,10 +42,6 @@ export const AdminView: React.FC = () => {
     setBoatVms,
     llmPolicy,
     setLlmPolicy,
-    approvalGates,
-    setApprovalGates,
-    pendingApprovals,
-    setPendingApprovals,
     mailConnectors,
     billing,
     auditLogs,
@@ -175,38 +172,6 @@ export const AdminView: React.FC = () => {
       );
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Audit verification failed');
-    }
-  };
-
-  const handleToggleGate = async (gateId: string) => {
-    const target = approvalGates.find((g) => g.id === gateId);
-    if (!target) return;
-    const nextEnabled = !target.enabled;
-    try {
-      if (!sandboxMode) {
-        await api.toggleApprovalGate(gateId, nextEnabled);
-      }
-      setApprovalGates((prev) =>
-        prev.map((g) => (g.id === gateId ? { ...g, enabled: nextEnabled } : g)),
-      );
-      recordAudit('admin.approval_gate.toggled', `${gateId}=${String(nextEnabled)}`);
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to toggle gate');
-    }
-  };
-
-  const handleDecideApproval = async (approvalId: string, decision: 'approved' | 'rejected') => {
-    try {
-      if (!sandboxMode) {
-        await api.decideApproval(approvalId, decision);
-      }
-      setPendingApprovals((prev) =>
-        prev.map((a) => (a.id === approvalId ? { ...a, status: decision } : a)),
-      );
-      recordAudit(`admin.approval.${decision}`, approvalId);
-      notify('success', `Approval request ${approvalId} marked ${decision}.`);
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to decide approval');
     }
   };
 
@@ -494,99 +459,8 @@ export const AdminView: React.FC = () => {
 
       {subTab === 'gates' && (
         <div className="cols-2">
-          <Panel title="Human approval gates" meta={approvalGates.length || undefined}>
-            {approvalGates.length === 0 ? (
-              <Empty title="No gates defined" icon="gate" variant="compact">
-                Gates force a human sign-off before an agent or member can take a risky action.
-              </Empty>
-            ) : (
-              approvalGates.map((gate) => (
-                <div key={gate.id} className="item">
-                  <div className="item-head">
-                    <strong className="cell-main">{gate.kind}</strong>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={gate.enabled}
-                      aria-label={`Gate ${gate.kind}`}
-                      className="switch sm"
-                      onClick={() => void handleToggleGate(gate.id)}
-                    >
-                      {gate.enabled ? 'Enabled' : 'Disabled'}
-                    </button>
-                  </div>
-                  <div className="dim prose">{gate.description}</div>
-                  {(gate.approvers?.length || gate.thresholdCents) && (
-                    <div className="item-meta">
-                      {gate.approvers?.length ? `approvers: ${gate.approvers.join(', ')}` : ''}
-                      {gate.approvers?.length && gate.thresholdCents ? ' · ' : ''}
-                      {gate.thresholdCents ? `over ${usd(gate.thresholdCents / 100)}` : ''}
-                    </div>
-                  )}
-                </div>
-              ))
-            )}
-          </Panel>
-
-          <Panel title="Approval queue" meta={`${pendingCount} pending`}>
-            {pendingApprovals.length === 0 ? (
-              <Empty title="Queue is clear" icon="gate" variant="compact">
-                Requests that trip a gate wait here for a second person. Nobody can approve their
-                own request.
-              </Empty>
-            ) : (
-              pendingApprovals.map((item) => {
-                const summaryText =
-                  typeof item.summary === 'string' ? item.summary : JSON.stringify(item.summary);
-                return (
-                  <div key={item.id} className="item">
-                    <div className="item-head">
-                      <strong className="cell-main">{item.gateKind}</strong>
-                      <Tag
-                        tone={
-                          item.status === 'approved'
-                            ? 'ok'
-                            : item.status === 'rejected'
-                              ? 'bad'
-                              : 'warn'
-                        }
-                      >
-                        {item.status}
-                      </Tag>
-                    </div>
-                    <div className="prose">{summaryText}</div>
-                    <div className="item-meta">
-                      {item.requestedByEmail}
-                      {item.subject ? ` · ${item.subject}` : ''} · {fmtTime(item.createdAt)}
-                    </div>
-                    {item.status === 'pending' && (
-                      <div className="row tight">
-                        <button
-                          type="button"
-                          className="btn btn-success btn-sm"
-                          disabled={item.canDecide === false}
-                          onClick={() => void handleDecideApproval(item.id, 'approved')}
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          disabled={item.canDecide === false}
-                          onClick={() => void handleDecideApproval(item.id, 'rejected')}
-                        >
-                          Reject
-                        </button>
-                        {item.canDecide === false && (
-                          <span className="faint">Four-eyes: requires a second approver</span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </Panel>
+          <GatesPanel />
+          <ApprovalQueue />
         </div>
       )}
 

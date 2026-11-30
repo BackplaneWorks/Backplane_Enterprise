@@ -1316,3 +1316,34 @@ button.item-link:hover {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Labelled facts under a list item (an approval request's summary). */
+.facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 4px 0;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.facts dt {
+  color: var(--dim);
+}
+
+.facts dd.span {
+  grid-column: 1 / -1;
+  font-family: var(--sans);
+  font-size: 13px;
+}
+
+.gate-edit {
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.w-amount {
+  width: 140px;
+}

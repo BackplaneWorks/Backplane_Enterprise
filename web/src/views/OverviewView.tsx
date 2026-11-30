@@ -1,7 +1,7 @@
 import React from 'react';
 import { Empty, PageHead, Panel, Stat, Status, type Tone } from '../components/ui';
 import { useSession } from '../context/SessionContext';
-import { fmtTime, humanize, personName, usd } from '../lib/format';
+import { fmtTime, personName, usd } from '../lib/format';
 import { canAccessTab, hasPermission, roleLabel } from '../lib/rbac';
 import type { AdminSection, NavTab } from '../types/domain';
 
@@ -22,6 +22,8 @@ interface SetupStep {
   tab: NavTab;
   section?: AdminSection;
 }
+
+import { ApprovalQueue, gateTitle } from './admin/Approvals';
 
 export const OverviewView: React.FC = () => {
   const {
@@ -64,12 +66,14 @@ export const OverviewView: React.FC = () => {
   );
 
   const attention: AttentionItem[] = [];
+  // Approvers who are not admins decide right here: the queue is the panel below.
+  const decidable = pending.filter((a) => a.canDecide !== false);
   if (isAdmin && pending.length > 0) {
     attention.push({
       key: 'approvals',
       tone: 'warn',
       label: `${pending.length} approval request${pending.length === 1 ? '' : 's'} waiting`,
-      detail: pending.map((a) => a.subject ?? humanize(a.gateKind)).join(', '),
+      detail: Array.from(new Set(pending.map((a) => gateTitle(a.gateKind)))).join(', '),
       tab: 'admin',
       section: 'gates',
     });
@@ -219,6 +223,10 @@ export const OverviewView: React.FC = () => {
 
       <div className="cols-2">
         <div className="stack lg-gap">
+          {!isAdmin && pending.length > 0 && (
+            <ApprovalQueue title={decidable.length > 0 ? 'Waiting for your sign-off' : 'Approval requests'} />
+          )}
+
           <Panel title="Needs attention" meta={attention.length > 0 ? attention.length : undefined}>
             {attention.length === 0 ? (
               <Empty title="Nothing is waiting on you" variant="compact">

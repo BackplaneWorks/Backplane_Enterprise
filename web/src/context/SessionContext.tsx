@@ -306,9 +306,13 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     load(admin, api.listApprovalGates, (res) => setApprovalGates(res.gates));
     load(admin, api.getKeyInfo, setKeyInfo);
     load(admin, api.listBridges, setBridges);
-    // The queue is also open to gate approvers (by default purchasing and librarians);
-    // the server lists only the gates the caller holds.
-    load(admin || can('OrdersApprove') || can('PartsRelease'), api.listPendingApprovals, setPendingApprovals);
+    // The queue is also open to gate approvers; `/v1/me` says whether this caller is one
+    // (older servers do not: fall back to the default approver roles).
+    const seesQueue =
+      typeof me.canViewApprovals === 'boolean'
+        ? me.canViewApprovals
+        : admin || can('OrdersApprove') || can('PartsRelease');
+    load(seesQueue, api.listPendingApprovals, setPendingApprovals);
     load(can('AuditRead'), api.listAuditLogs, setAuditLogs);
     load(can('BillingManage'), api.getBillingSummary, setBilling);
     load(can('MailManage'), api.listMailConnectors, setMailConnectors);

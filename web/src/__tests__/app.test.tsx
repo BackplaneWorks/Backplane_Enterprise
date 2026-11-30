@@ -136,7 +136,7 @@ describe('Backplane Enterprise Web Portal E2E Workflows', () => {
     // Approval Gates
     fireEvent.click(screen.getByText('Approval Gates'));
     fireEvent.click(screen.getByText('Approve'));
-    expect(screen.getByText('Approval request apr-51 marked approved.')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText('Place an order: request approved.')).toBeInTheDocument());
 
     // KMS & Audit Log
     fireEvent.click(screen.getByText('KMS & Audit Log'));

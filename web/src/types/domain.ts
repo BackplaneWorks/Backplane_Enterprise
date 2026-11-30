@@ -36,6 +36,8 @@ export interface Principal {
   displayName: string;
   role: Role;
   authKind: 'session' | 'user_token' | 'device_token';
+  /** Whether this caller may read the approval queue (an admin, or an approver of some gate). */
+  canViewApprovals?: boolean;
   scopes: string[];
   permissions?: string[];
   assignedVmId?: string;
