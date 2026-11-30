@@ -80,7 +80,7 @@ export const NewBoardPanel: React.FC<{
             <input
               className="input mono"
               required
-              pattern="[a-z0-9][a-z0-9-]*"
+              pattern="[a-z0-9][a-z0-9\-]*"
               maxLength={60}
               placeholder="motor-controller-rev-c"
               value={effectiveSlug}
