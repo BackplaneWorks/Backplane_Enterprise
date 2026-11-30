@@ -228,10 +228,17 @@ resource "aws_ecs_task_definition" "migrate" {
   }
 
   container_definitions = jsonencode([{
-    name      = "migrate"
-    image     = var.app_image
-    command   = ["migrate"]
-    essential = true
+    name                   = "migrate"
+    image                  = var.app_image
+    command                = ["migrate"]
+    essential              = true
+    readonlyRootFilesystem = true
+    linuxParameters = {
+      initProcessEnabled = true
+      capabilities = {
+        drop = ["ALL"]
+      }
+    }
     secrets = [
       { name = "DATABASE_ADMIN_URL", valueFrom = var.db_admin_secret_arn },
       { name = "BP_APP_DB_PASSWORD", valueFrom = var.db_app_password_secret_arn }
@@ -264,11 +271,34 @@ resource "aws_ecs_task_definition" "control_plane" {
     cpu_architecture        = "ARM64"
   }
 
+  volume {
+    name = "tmp"
+  }
+
   container_definitions = jsonencode([{
-    name      = "app"
-    image     = var.app_image
-    command   = ["serve"]
-    essential = true
+    name                   = "app"
+    image                  = var.app_image
+    command                = ["serve"]
+    essential              = true
+    readonlyRootFilesystem = true
+    linuxParameters = {
+      initProcessEnabled = true
+      capabilities = {
+        drop = ["ALL"]
+      }
+    }
+    mountPoints = [{
+      sourceVolume  = "tmp"
+      containerPath = "/tmp"
+      readOnly      = false
+    }]
+    healthCheck = {
+      command     = ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+      interval    = 15
+      timeout     = 5
+      retries     = 3
+      startPeriod = 15
+    }
     portMappings = [
       { containerPort = 8080, protocol = "tcp" },
       { containerPort = 8443, protocol = "tcp" }
@@ -311,6 +341,11 @@ resource "aws_ecs_service" "control_plane" {
   task_definition = aws_ecs_task_definition.control_plane.arn
   desired_count   = var.desired_count
   launch_type     = "FARGATE"
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
 
   network_configuration {
     subnets          = var.public_subnet_ids

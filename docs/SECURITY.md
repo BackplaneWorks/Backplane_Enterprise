@@ -340,7 +340,7 @@ No finding in this review breaks tenant isolation. No cross-tenant read or write
 - The idle reaper ignores traffic on long sessions; the VM provisioner is a mock and nothing in this repository starts a real VM yet (F-19).
 - Organisation slugs that imitate another customer's name are not detected (reserved words are refused) (F-21).
 - The SAML verifier is hand-written and has had no independent review or fuzzing (§4).
-- Not exercised end to end against live or mocked third parties: mailbox OAuth connect, Microsoft Graph, SES send, the Stripe billing portal. `terraform validate` and `helm template` were not run (the tools were not installed where this review ran); `cargo deny`, `cargo audit` and the CI workflow have not run yet.
+- Not exercised end to end against live AWS services: AWS SES send, live AWS KMS / RDS / `terraform apply` (local zero-AWS TLS mocks in `infra/docker/local/` exercise OIDC/PKCE, APNs + dead-token pruning, Stripe Checkout/Portal/webhooks, Gmail & Microsoft Graph OAuth/PKCE + DMARC sync, and Bridges HMAC); `terraform validate` and `helm template` were not run locally; CI workflow runners for `cargo deny`, `cargo audit`, and `trivy` run in GitHub Actions.
 - Operator work the software cannot do: exporting the audit chain head to storage the database administrator cannot write, an encrypted remote Terraform state backend, TLS in front of the Docker Compose stack, and the organisational SOC 2 controls in §10.
 
 | ID | Sev | Component | Finding | Status |
@@ -357,6 +357,7 @@ No finding in this review breaks tenant isolation. No cross-tenant read or write
 | F-10 | Med | api | SAML 2.0 was a placeholder returning 404 | Fixed, verified by review. SP-initiated SSO with a pinned RSA certificate; see the limits in §4 |
 | F-23 | Low | api | Generic OIDC accepted a token with no `email_verified` claim; desktop sign-in has no confirmation page; login rate limiter is per process | `email_verified` now required unless the admin sets `trustEmail`: fixed. Confirmation page and shared limiter: Open |
 | F-24 | — | codev | `bp-ent-codev` (board co-development backend) landed late | Reviewed, no findings: external reviewers only reach boards explicitly shared with them; snapshots are sealed; uploaded SVG is served under a sandbox CSP |
+| F-25 | — | workspace | `bp-ent-workspace` (Org Vault, Settings Sync, Shared Bots) (`0700_workspace.sql`) | Verified by `bp-ent-sectest`: forced RLS on `settings_snapshots`, `vault_secrets`, `org_bots`; AES-256-GCM AAD `tenant\|vault_secrets\|<id>`; `baseSha` optimistic concurrency CAS; capability-scoped bots |
 | F-11 | Med | bridges | Rate limit and an audit entry were spent on requests *before* the signature was checked, so anyone who knew a bridge's public id could exhaust its quota and grow the tenant's audit chain without a secret | Fixed, verified by review: signature first; failures use a separate bucket and at most one audit entry per bridge per minute (crate DB test) |
 | F-22 | Low | bridges | Replayed deliveries answered 409 (senders retry on non-2xx); rate limiter was per process | Fixed, verified by review: replays answer 200 `duplicate`; limit also counted in PostgreSQL |
 | F-12 | Low | core | AWS KMS unwrap took the key id from the database row instead of configuration | Fixed, verified by review: only configured key ids are used |
@@ -398,7 +399,7 @@ What the software provides, where the evidence is, and what the operator still h
 | A1.1–A1.3 | Availability, backup, recovery | RDS backups (7 d) + deletion protection; S3 versioning; stateless services; idle VM stop | Terraform | Restore test at least yearly; RTO/RPO; multi-AZ if required |
 | C1.1 | Identify and protect confidential information | Tenant isolation (§2); sealing of order and mail data; private caching rules | §2, §6, tests | Data classification policy |
 | C1.2 | Disposal of confidential information | Tenant delete cascades; crypto-shred by deleting DEKs; token purge | Schema `ON DELETE CASCADE`, §6 | Retention schedule; backup expiry |
-| PI1 | Processing integrity | Order state machine; approvals bound to what was shown; payment bound to order and amount; idempotent metering; webhook dedupe | `orders/status.rs`, `billing.rs`, `policy.rs` | Reconciliation of Stripe to the order ledger (and fix F-1 first) |
+| PI1 | Processing integrity | Order state machine; approvals bound to what was shown; payment bound to order and amount; idempotent metering; webhook dedupe | `orders/status.rs`, `billing.rs`, `policy.rs` | Reconciliation of Stripe to the order ledger |
 | P1–P8 | Privacy | Minimal personal data (name, e-mail); e-mail kept out of logs; mail content sealed; ZDR switch for LLM routing | `rbac.rs` Debug, §5 | Privacy notice, DSAR process, DPA, sub-processor list |
 
 Evidence an auditor can pull directly from a running system: the audit log and its chain verification; `tenant_keys` (key versions and KEK ids, no key material); CI runs of the isolation suite; SBOM artifacts; Terraform plan/state for the infrastructure controls.

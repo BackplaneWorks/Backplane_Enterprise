@@ -23,6 +23,8 @@ spec:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: relay
           image: "{{ .Values.image.registry }}/{{ .Values.relay.standalone.image }}:{{ .Values.image.tag }}"
@@ -58,10 +60,14 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             - name: boat-ca
               mountPath: /etc/backplane-boat-ca
               readOnly: true
       volumes:
+        - name: tmp
+          emptyDir: {}
         - name: boat-ca
           secret:
             secretName: {{ include "bp-ent.secretName" . }}

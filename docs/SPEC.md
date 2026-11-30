@@ -19,17 +19,23 @@
 - **Backend & Control Plane:** Rust workspace (`crates/`):
   - `bp-ent-core`: domain models, RBAC/policy engine, KMS envelope crypto (`aes-256-gcm` + AWS KMS / local KEK provider), audit log hash-chain.
   - `bp-ent-api`: Axum HTTP/WebSocket API server, SQLx PostgreSQL migrations & RLS middleware, OAuth/OIDC/SAML auth, Stripe webhooks.
-  - `bp-ent-relay`: Zero-Tailscale mTLS/WSS relay connecting local Backplane clients to upstream managed Boat VMs (preloaded with Backplane + `Backplane_KiCad`).
+  - `bp-ent-relay`: Zero-Tailscale mTLS/WSS relay connecting local Backplane clients to upstream managed Boat VMs (preloaded with Backplane, `Backplane_KiCad`, and SolidCraft 0.50 CLI + `SolidcraftIpc` channel).
   - `bp-ent-httplib`: Private per-tenant KiCad HTTP Library (`kicad_httplib` v1 API) + Librarian service (symbol/footprint generation via KiCad headless/IPC + parametric lifecycle + where-used).
   - `bp-ent-orders`: Encrypted ordering & status ledger, Google (Gmail API) & Microsoft 365 (Graph API) email ingestion/dispatch, status parser, and Stripe billing integration.
+  - `bp-ent-codev`: Board co-development revisions, KiCad SVG/STEP/SolidCraft `.sc` artifact sealing, diffs, pin-drop review comments, and ECOs.
+  - `bp-ent-bridges`: Inbound/outbound chat & agent adapters (Webhook HMAC, Slack, Teams, Discord, A2A) with quarantined inbound ingestion.
+  - `bp-ent-push`: APNs device registration, encrypted token storage, and rate-limited push notifications.
+  - `bp-ent-workspace`: Encrypted Org Secrets Vault, Settings Sync snapshots (optimistic CAS), and Shared Bot configurations.
+  - `bp-ent-sectest`: Automated PostgreSQL RLS catalog/behavior & tenant-boundary attack suite covering all migrations.
 - **Web Portal (`web/`):** TypeScript + Vite + clean modular SPA:
   - Co-Development & Board/Schematic/3D Review portal (pin-drop comments, git revisions, ECOs)
+  - Workspace hub (Machines wake/stop, Org Vault, Settings Sync history, Shared Bots)
   - Purchasing & BOM workspace (live stock/pricing, alternates, RFQ export, order approvals & tracking)
   - Web Librarian (part table, parametric editor, lifecycle transitions, symbol/footprint preview, 1-click "Open in KiCad")
   - Admin Console (SSO/RBAC, Boat VM fleet, LLM provider/model allowlists & optional ZDR toggle, approval gates, audit logs, Stripe billing)
 - **Infrastructure (`infra/`):**
-  - `infra/terraform/aws/`: Modular AWS deployment (VPC, ECS Fargate, RDS Postgres + KMS, S3 + KMS, Secrets Manager, SES, ALB + WAF, CloudWatch).
-  - `infra/docker/`: Turnkey `docker-compose.yml` + local KMS dev key + Postgres + MinIO for 1-command self-hosting.
+  - `infra/terraform/aws/`: Modular AWS deployment (VPC, ECS Fargate with `readonlyRootFilesystem` & `drop: ALL`, RDS Postgres + KMS, S3 + KMS, Secrets Manager, SES, ALB + WAF, CloudWatch).
+  - `infra/docker/`: Turnkey `docker-compose.yml` + `docker-compose.local.yml` (`local-oidc`, `mock-apns`, `mock-stripe`, `mock-mail`, `bp-ent-boat`) + Postgres + MinIO for 1-command zero-AWS self-hosting & E2E verification.
   - `infra/helm/`: Kubernetes Helm chart for enterprise VPC / on-prem deployments.
   - `infra/boat/`: Boat VM image/provisioning spec preloaded with latest `backplane-hub`, `Backplane_KiCad`, and outbound relay agent.
 
