@@ -1,0 +1,83 @@
+# Production ops: backups, restore checks, watchdog
+
+Scripts for the single-host Docker Compose deployment (`infra/docker`). They
+run on the host as root (or a user in the `docker` group), need `docker`,
+`jq`, `flock`, `curl`, `openssl`, and `age` (preferred) and the AWS CLI for
+off-host upload. None of them prints a secret, and none of them writes an
+unencrypted backup.
+
+| Script | What it does |
+|---|---|
+| `backup.sh` | `pg_dump` + Boat CA + MinIO objects + environment metadata → one encrypted archive → S3 / B2 |
+| `restore-verify.sh` | Fetches an archive, decrypts it, checks every file, restores the database into a throwaway Postgres with no network, checks the schema (migrations, forced RLS, row counts) and the Boat CA |
+| `watchdog.sh` | `/readyz`, disk and inode use, unhealthy containers, backup freshness → syslog + webhook |
+
+## One-time setup
+
+```bash
+sudo install -d -m 700 /etc/backplane /var/backups/backplane
+
+# Encryption key. Keep the identity (private key) OFF this host: password
+# manager + a printed copy in the safe. Only the public recipient lives here.
+age-keygen -o backplane-backup.key          # on your workstation
+age-keygen -y backplane-backup.key | sudo tee /etc/backplane/backup.recipients
+# (no age? use a passphrase file instead: openssl rand -base64 48 > /etc/backplane/backup.pass)
+
+sudo tee /etc/backplane/backup.env >/dev/null <<'EOF'
+COMPOSE_FILE=/opt/backplane/infra/docker/docker-compose.yml
+BACKUP_DIR=/var/backups/backplane
+BACKUP_KEEP_DAYS=7
+AGE_RECIPIENTS_FILE=/etc/backplane/backup.recipients
+# Backblaze B2 (S3 API) or AWS S3. Credentials: a write-only application key,
+# in /root/.aws/credentials or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY here.
+BACKUP_S3_URI=s3://backplane-backups/prod
+BACKUP_S3_ENDPOINT=https://s3.us-west-004.backblazeb2.com
+EOF
+sudo chmod 600 /etc/backplane/backup.env
+```
+
+Give the uploader a key that can **write but not delete or list** (B2:
+`writeFiles` only; S3: `s3:PutObject` only), and turn on bucket object lock /
+versioning with a lifecycle rule (e.g. keep 35 daily, 12 monthly). Then a
+compromised host cannot erase its own backups.
+
+### The KEK is not in the backup by default
+
+Sealed columns (order payloads, mailbox tokens, IdP secrets) are encrypted
+under per-tenant keys wrapped by `BP_KEK`. A restored database is useless
+without that KEK, and a backup holding it would make the envelope encryption
+moot. `env-meta.json` records every variable **name** and a SHA-256
+fingerprint of its value, so a restore can confirm it has the right key. Escrow
+`BP_KEK`, `POSTGRES_ADMIN_PASSWORD`, `BP_APP_DB_PASSWORD` and the Stripe /
+OAuth secrets separately (password manager). `BACKUP_INCLUDE_ENV=1` puts the
+whole `.env` in the encrypted archive for operators who accept that trade.
+
+## Schedule
+
+```cron
+# /etc/cron.d/backplane
+15 3 * * *  root  /opt/backplane/infra/ops/backup.sh            >>/var/log/backplane-backup.log 2>&1
+*/5 * * * * root  /opt/backplane/infra/ops/watchdog.sh          >/dev/null 2>&1
+# Weekly: prove last night's archive restores (needs the identity: run it where the key is,
+# or put a separate restore-only identity on a verification box).
+# 0 5 * * 0 root AGE_IDENTITY_FILE=/root/backplane-backup.key /opt/backplane/infra/ops/restore-verify.sh "$(ls -t /var/backups/backplane/bp-backup-*.tar.* | grep -v sha256 | head -1)"
+# Daily: remove workspaces closed by account deletion more than 30 days ago (GDPR erasure).
+30 4 * * *  root  cd /opt/backplane/infra/docker && docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT bp_purge_deleted_tenants(30)"' >>/var/log/backplane-purge.log 2>&1
+```
+
+Watchdog settings go in `/etc/backplane/watchdog.env` (`READYZ_URL`,
+`WATCH_PATHS`, `DISK_WARN_PCT`, `DISK_CRIT_PCT`, `ALERT_WEBHOOK_URL`,
+`BACKUP_MAX_AGE_HOURS`). It exits 0/1/2 (ok/warning/critical), alerts when a
+problem starts, every `ALERT_REPEAT_MIN` minutes while it lasts, and once on
+recovery.
+
+## Restoring for real
+
+1. `restore-verify.sh <archive> --keep` – checks it and leaves the decrypted
+   files in the printed scratch directory.
+2. Stop `app`, then restore into the live Postgres as the owner:
+   `docker compose exec -T postgres sh -c 'pg_restore --clean --if-exists --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db.dump`
+3. Put `ca.crt` / `ca.key` from `boat_ca.tar` back into the `boat_ca` volume
+   (owner 10001, key mode 0640) and `objects.tar` into `minio_data`.
+4. Set the escrowed `BP_KEK` (its fingerprint must match `env-meta.json`),
+   start the stack, run `migrate`, and check `/readyz`.

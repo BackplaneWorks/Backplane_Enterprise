@@ -23,6 +23,16 @@ const NON_TENANT_POLICIES: &[(&str, &str)] = &[
     ("social_identities", "social_read"),
 ];
 
+/// Operator-only policies (FORCE RLS binds the table owner too, so the
+/// schema owner's purge needs its own policy). Allowed only if the policy
+/// excludes `bp_app` by name *and* `bp_app` holds no privilege for that
+/// command on the table, both checked below.
+const OWNER_ONLY_POLICIES: &[(&str, &str)] = &[
+    // Closed workspaces waiting for `bp_purge_deleted_tenants` (operator).
+    ("deleted_tenants", "purge_read"),
+    ("deleted_tenants", "purge_delete"),
+];
+
 fn mentions_tenant(expr: &str) -> bool {
     expr.contains("bp_tenant()") || expr.contains("app.tenant_id")
 }
@@ -107,6 +117,29 @@ async fn every_policy_is_bound_to_the_current_tenant() {
             // An exempt policy may only ever be a read policy.
             if cmd != "r" {
                 bad.push(format!("{table}.{policy}: exempt policy must be FOR SELECT, is '{cmd}'"));
+            }
+            continue;
+        }
+        if OWNER_ONLY_POLICIES.contains(&(table.as_str(), policy.as_str())) {
+            let privilege = match cmd.as_str() {
+                "r" => "SELECT",
+                "d" => "DELETE",
+                _ => {
+                    bad.push(format!("{table}.{policy}: owner-only policy must be FOR SELECT or DELETE, is '{cmd}'"));
+                    continue;
+                }
+            };
+            if using.as_deref() != Some("(CURRENT_USER <> 'bp_app'::name)") {
+                bad.push(format!("{table}.{policy}: owner-only policy must exclude bp_app, USING is {using:?}"));
+            }
+            let app_may: bool = sqlx::query_scalar("SELECT has_table_privilege('bp_app', $1, $2)")
+                .bind(format!("public.{table}"))
+                .bind(privilege)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+            if app_may {
+                bad.push(format!("{table}.{policy}: bp_app must not hold {privilege} on an owner-only table"));
             }
             continue;
         }

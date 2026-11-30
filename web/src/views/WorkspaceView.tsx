@@ -3,12 +3,13 @@ import { PageHead } from '../components/ui';
 import { useSession } from '../context/SessionContext';
 import { hasPermission } from '../lib/rbac';
 import { AccessSection } from './workspace/AccessSection';
+import { AccountSection } from './workspace/AccountSection';
 import { BotsSection } from './workspace/BotsSection';
 import { MachinesSection } from './workspace/MachinesSection';
 import { SettingsSection } from './workspace/SettingsSection';
 import { VaultSection } from './workspace/VaultSection';
 
-export type WorkspaceSection = 'machines' | 'bots' | 'vault' | 'settings' | 'access';
+export type WorkspaceSection = 'machines' | 'bots' | 'vault' | 'settings' | 'access' | 'account';
 
 const SECTIONS: Array<{ id: WorkspaceSection; label: string }> = [
   { id: 'machines', label: 'Machines' },
@@ -16,6 +17,7 @@ const SECTIONS: Array<{ id: WorkspaceSection; label: string }> = [
   { id: 'vault', label: 'Vault' },
   { id: 'settings', label: 'Settings sync' },
   { id: 'access', label: 'Access tokens' },
+  { id: 'account', label: 'Account' },
 ];
 
 /** `#/workspace/vault` -> `vault`. */
@@ -53,6 +55,7 @@ export const WorkspaceView: React.FC<{ initialSection?: WorkspaceSection }> = ({
     vault: hasPermission(principal, 'SecretsRead'),
     settings: true,
     access: true,
+    account: true,
   };
   const sections = SECTIONS.filter((s) => can[s.id]);
   const section = can[wanted] ? wanted : sections[0].id;
@@ -80,6 +83,7 @@ export const WorkspaceView: React.FC<{ initialSection?: WorkspaceSection }> = ({
         {section === 'vault' && <VaultSection />}
         {section === 'settings' && <SettingsSection />}
         {section === 'access' && <AccessSection />}
+        {section === 'account' && <AccountSection />}
       </div>
     </>
   );
