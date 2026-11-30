@@ -11,6 +11,8 @@ FROM rust:1-bookworm AS builder
 
 ARG BIN=bp-ent-api
 ARG FEATURES=aws-kms
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
