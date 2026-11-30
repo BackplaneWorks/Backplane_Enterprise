@@ -51,11 +51,14 @@ pub struct Customer {
 
 /// What a Checkout Session is for.
 pub enum Checkout<'a> {
-    /// Seat subscription, optionally with the metered Boat VM-hour price.
+    /// A plan subscription: the licensed line (`quantity` seats, 1 for an
+    /// individual plan), optionally with the metered Boat VM-minute price.
     Subscription {
-        seat_price: &'a str,
-        seats: u32,
-        vm_hour_price: Option<&'a str>,
+        /// Our plan name (`cloud_home_monthly`, `cloud_home_annual`, `enterprise`).
+        plan: &'a str,
+        base_price: &'a str,
+        quantity: u32,
+        metered_price: Option<&'a str>,
     },
     /// One-off payment of an approved order.
     OrderPayment {
@@ -243,16 +246,27 @@ pub fn checkout_form(p: &CheckoutParams<'_>) -> Vec<(String, String)> {
         ("metadata[tenant_id]".into(), tenant.clone()),
     ];
     match &p.what {
-        Checkout::Subscription { seat_price, seats, vm_hour_price } => {
+        Checkout::Subscription { plan, base_price, quantity, metered_price } => {
             f.push(("mode".into(), "subscription".into()));
             f.push(("metadata[purpose]".into(), "seats".into()));
-            f.push(("line_items[0][price]".into(), (*seat_price).into()));
-            f.push(("line_items[0][quantity]".into(), seats.to_string()));
-            if let Some(vm) = vm_hour_price {
+            f.push(("metadata[plan]".into(), (*plan).into()));
+            f.push(("line_items[0][price]".into(), (*base_price).into()));
+            f.push(("line_items[0][quantity]".into(), quantity.to_string()));
+            if let Some(vm) = metered_price {
                 // Metered prices take no quantity.
                 f.push(("line_items[1][price]".into(), (*vm).into()));
             }
+            // Stripe Tax: computed from the billing address collected here
+            // and saved back to the existing customer.
+            f.push(("automatic_tax[enabled]".into(), "true".into()));
+            f.push(("billing_address_collection".into(), "required".into()));
+            f.push(("customer_update[address]".into(), "auto".into()));
+            f.push(("customer_update[name]".into(), "auto".into()));
+            f.push(("tax_id_collection[enabled]".into(), "true".into()));
+            // Card on file, verified by Checkout, before compute is unlocked.
+            f.push(("payment_method_collection".into(), "always".into()));
             f.push(("subscription_data[metadata][tenant_id]".into(), tenant));
+            f.push(("subscription_data[metadata][plan]".into(), (*plan).into()));
         }
         Checkout::OrderPayment { amount_cents, currency, order_ref, order_id } => {
             f.push(("mode".into(), "payment".into()));
@@ -308,8 +322,12 @@ mod tests {
             success_url: "https://p/x",
             cancel_url: "https://p/x",
             idempotency_key: "k",
-            what: Checkout::Subscription { seat_price: "price_seat", seats: 7, vm_hour_price: Some("price_vm") },
+            what: Checkout::Subscription { plan: "enterprise", base_price: "price_seat", quantity: 7, metered_price: Some("price_vm") },
         });
+        assert_eq!(get(&f, "automatic_tax[enabled]"), Some("true"));
+        assert_eq!(get(&f, "customer_update[address]"), Some("auto"));
+        assert_eq!(get(&f, "subscription_data[metadata][plan]"), Some("enterprise"));
+        assert_eq!(get(&f, "metadata[plan]"), Some("enterprise"));
         assert_eq!(get(&f, "mode"), Some("subscription"));
         assert_eq!(get(&f, "line_items[0][quantity]"), Some("7"));
         assert_eq!(get(&f, "line_items[1][price]"), Some("price_vm"));

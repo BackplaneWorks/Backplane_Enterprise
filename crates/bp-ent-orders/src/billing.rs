@@ -105,36 +105,109 @@ fn portal_url(svc: &Svc, path: &str) -> String {
     format!("{}{}", svc.ctx.config.public_origin, path)
 }
 
-/// Start (or change) the seat subscription.
-pub async fn seats_checkout(svc: &Svc, who: &Principal, seats: u32) -> Result<CheckoutResponse> {
+/// A self-serve plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Plan {
+    /// Cloud Home, one person, billed monthly.
+    CloudHomeMonthly,
+    /// Cloud Home, one person, billed yearly.
+    CloudHomeAnnual,
+    /// Enterprise: per seat plus metered Boat VM minutes.
+    Enterprise,
+}
+
+impl Plan {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Plan::CloudHomeMonthly => "cloud_home_monthly",
+            Plan::CloudHomeAnnual => "cloud_home_annual",
+            Plan::Enterprise => "enterprise",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Plan> {
+        match s {
+            "cloud_home_monthly" => Some(Plan::CloudHomeMonthly),
+            "cloud_home_annual" => Some(Plan::CloudHomeAnnual),
+            "enterprise" => Some(Plan::Enterprise),
+            _ => None,
+        }
+    }
+}
+
+/// The Stripe prices for a plan: (licensed price, quantity, metered price).
+/// Price ids come only from server configuration, never from the request.
+fn plan_prices(svc: &Svc, plan: Plan, seats: u32) -> Result<(&str, u32, Option<&str>)> {
+    let missing = || Error::conflict("this plan is not available on this server");
+    let cfg = &svc.cfg;
+    Ok(match plan {
+        Plan::CloudHomeMonthly => (
+            cfg.stripe_cloud_home_monthly_price.as_deref().ok_or_else(missing)?,
+            1,
+            cfg.stripe_cloud_home_vm_price.as_deref(),
+        ),
+        Plan::CloudHomeAnnual => (cfg.stripe_cloud_home_annual_price.as_deref().ok_or_else(missing)?, 1, None),
+        Plan::Enterprise => {
+            if !(1..=10_000).contains(&seats) {
+                return Err(Error::invalid("seats must be between 1 and 10,000"));
+            }
+            (cfg.stripe_seat_price.as_deref().ok_or_else(missing)?, seats, cfg.stripe_vm_price.as_deref())
+        }
+    })
+}
+
+/// Start (or change) the tenant's subscription through Stripe Checkout,
+/// with Stripe Tax and a verified payment method.
+pub async fn plan_checkout(svc: &Svc, who: &Principal, plan: Plan, seats: u32) -> Result<CheckoutResponse> {
     who.require(Permission::BillingManage)?;
     who.require_interactive()?;
-    if !(1..=10_000).contains(&seats) {
-        return Err(Error::invalid("seats must be between 1 and 10,000"));
+    let (base_price, quantity, metered_price) = plan_prices(svc, plan, seats)?;
+    {
+        // One live subscription per tenant: changes go through the portal.
+        let mut tx = svc.ctx.db.tenant_tx(who.tenant_id).await?;
+        let acct = account(&mut tx, who.tenant_id).await?;
+        tx.commit().await?;
+        if matches!(acct.status.as_str(), "active" | "trialing" | "past_due" | "unpaid" | "paused") {
+            return Err(Error::conflict("this workspace already has a subscription; change it in the billing portal"));
+        }
     }
-    let seat_price = svc
-        .cfg
-        .stripe_seat_price
-        .as_deref()
-        .ok_or_else(|| Error::conflict("billing is not configured on this server"))?;
     let customer = ensure_customer(svc, who).await?;
     let back = portal_url(svc, "/admin/billing");
     let session = stripe(svc)?
         .create_checkout(CheckoutParams {
             tenant_id: who.tenant_id.0,
             customer: &customer,
-            success_url: &back,
+            success_url: &format!("{back}?checkout=success"),
             cancel_url: &back,
-            idempotency_key: &format!("bpe-seats-{}-{}-{}", who.tenant_id, seats, OffsetDateTime::now_utc().unix_timestamp() / 600),
-            what: Checkout::Subscription { seat_price, seats, vm_hour_price: svc.cfg.stripe_vm_price.as_deref() },
+            idempotency_key: &format!(
+                "bpe-sub-{}-{}-{}-{}",
+                who.tenant_id,
+                plan.as_str(),
+                quantity,
+                OffsetDateTime::now_utc().unix_timestamp() / 600
+            ),
+            what: Checkout::Subscription { plan: plan.as_str(), base_price, quantity, metered_price },
         })
         .await
         .map_err(stripe_err)?;
     let url = session.url.ok_or_else(|| Error::upstream(anyhow::anyhow!("stripe returned no checkout url")))?;
     let mut tx = svc.ctx.db.tenant_tx(who.tenant_id).await?;
-    audit::append(&mut tx, who, "billing.seats_checkout_started", "billing_account", serde_json::json!({ "seats": seats })).await?;
+    audit::append(
+        &mut tx,
+        who,
+        "billing.checkout_started",
+        "billing_account",
+        serde_json::json!({ "plan": plan.as_str(), "seats": quantity }),
+    )
+    .await?;
     tx.commit().await?;
     Ok(CheckoutResponse { checkout_url: url })
+}
+
+/// Start the Enterprise seat subscription (the original endpoint shape).
+pub async fn seats_checkout(svc: &Svc, who: &Principal, seats: u32) -> Result<CheckoutResponse> {
+    plan_checkout(svc, who, Plan::Enterprise, seats).await
 }
 
 pub async fn billing_portal(svc: &Svc, who: &Principal) -> Result<CheckoutResponse> {
@@ -423,6 +496,14 @@ pub async fn handle_webhook(svc: &Svc, signature: &str, body: &[u8], now: i64) -
         return Err(WebhookError::Malformed);
     }
     let obj = event.get("data").and_then(|d| d.get("object")).ok_or(WebhookError::Malformed)?;
+    // When Stripe created the event: orders dunning transitions that may
+    // be delivered out of order.
+    let created = event
+        .get("created")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
+        .unwrap_or_else(OffsetDateTime::now_utc);
+    let grace = time::Duration::days(svc.cfg.grace_days);
     let Some(tenant) = event_tenant(obj) else {
         return Ok(WebhookOutcome::Ignored);
     };
@@ -451,12 +532,14 @@ pub async fn handle_webhook(svc: &Svc, signature: &str, body: &[u8], now: i64) -
     let outcome = match kind {
         "checkout.session.completed" | "checkout.session.async_payment_succeeded" => match s(obj, &["metadata", "purpose"]) {
             Some("order") => order_paid(&mut tx, tenant, obj).await?,
-            Some("seats") => seats_started(&mut tx, tenant, obj).await?,
+            Some("seats") => seats_started(&mut tx, tenant, obj, created).await?,
             _ => WebhookOutcome::Ignored,
         },
         "customer.subscription.created" | "customer.subscription.updated" | "customer.subscription.deleted" => {
-            subscription_changed(&mut tx, tenant, obj, kind.ends_with("deleted")).await?
+            subscription_changed(&mut tx, tenant, obj, kind.ends_with("deleted"), created, grace).await?
         }
+        "invoice.payment_failed" => invoice_failed(&mut tx, tenant, obj, created, grace).await?,
+        "invoice.paid" | "invoice.payment_succeeded" => invoice_paid(&mut tx, tenant, obj, created).await?,
         _ => WebhookOutcome::Ignored,
     };
     tx.commit().await.map_err(|e| WebhookError::Internal(e.into()))?;
@@ -522,7 +605,7 @@ async fn customer_matches(tx: &mut Tx, tenant: TenantId, obj: &serde_json::Value
     Ok(matches!((on_file.as_deref(), s(obj, &["customer"])), (Some(a), Some(b)) if a == b))
 }
 
-async fn seats_started(tx: &mut Tx, tenant: TenantId, obj: &serde_json::Value) -> Result<WebhookOutcome> {
+async fn seats_started(tx: &mut Tx, tenant: TenantId, obj: &serde_json::Value, created: OffsetDateTime) -> Result<WebhookOutcome> {
     if !customer_matches(tx, tenant, obj).await? {
         tracing::warn!(%tenant, "stripe subscription event for a customer not on file; ignored");
         return Ok(WebhookOutcome::Ignored);
@@ -530,17 +613,115 @@ async fn seats_started(tx: &mut Tx, tenant: TenantId, obj: &serde_json::Value) -
     sqlx::query(
         "UPDATE billing_accounts SET stripe_subscription_id = COALESCE($2, stripe_subscription_id), \
            subscription_status = CASE WHEN subscription_status IN ('none', 'canceled', 'incomplete') THEN 'active' ELSE subscription_status END, \
-           updated_at = now() WHERE tenant_id = $1",
+           plan = COALESCE($3, plan), updated_at = now() WHERE tenant_id = $1",
     )
     .bind(tenant.0)
     .bind(s(obj, &["subscription"]))
+    .bind(s(obj, &["metadata", "plan"]).and_then(Plan::parse).map(Plan::as_str))
     .execute(&mut **tx)
     .await?;
+    // A completed subscription checkout is a verified, paid card: lift any
+    // read-only state from an earlier lapse.
+    if s(obj, &["payment_status"]).is_none_or(|p| p == "paid" || p == "no_payment_required") {
+        clear_grace(tx, tenant, created, "checkout_completed").await?;
+    }
     audit::append_system(tx, tenant, "stripe-webhook", "billing.subscription_started", "billing_account", serde_json::json!({})).await?;
     Ok(WebhookOutcome::Processed)
 }
 
-async fn subscription_changed(tx: &mut Tx, tenant: TenantId, obj: &serde_json::Value, deleted: bool) -> Result<WebhookOutcome> {
+// -------------------------------------------------------------- dunning
+
+/// Start a grace window (read only, VMs paused) unless one is running.
+/// The first failure's window is kept: repeated failures do not extend it.
+/// Returns whether the dunning state changed.
+async fn enter_grace(tx: &mut Tx, tenant: TenantId, created: OffsetDateTime, grace: time::Duration, why: &str) -> Result<bool> {
+    let n = sqlx::query(
+        "UPDATE billing_accounts SET payment_failed_at = COALESCE(payment_failed_at, $2), \
+           grace_until = COALESCE(grace_until, $2 + $3::interval), dunning_event_at = $2, updated_at = now() \
+         WHERE tenant_id = $1 AND (dunning_event_at IS NULL OR dunning_event_at <= $2) AND grace_until IS NULL",
+    )
+    .bind(tenant.0)
+    .bind(created)
+    .bind(format!("{} seconds", grace.whole_seconds()))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if n == 1 {
+        audit::append_system(tx, tenant, "stripe-webhook", "billing.grace_started", "billing_account", serde_json::json!({ "reason": why, "grace_days": grace.whole_days() })).await?;
+    }
+    Ok(n == 1)
+}
+
+/// End dunning: writes and Boat VMs are allowed again at once.
+async fn clear_grace(tx: &mut Tx, tenant: TenantId, created: OffsetDateTime, why: &str) -> Result<bool> {
+    let n = sqlx::query(
+        "UPDATE billing_accounts SET payment_failed_at = NULL, grace_until = NULL, dunning_event_at = $2, updated_at = now() \
+         WHERE tenant_id = $1 AND (dunning_event_at IS NULL OR dunning_event_at <= $2) AND grace_until IS NOT NULL",
+    )
+    .bind(tenant.0)
+    .bind(created)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if n == 1 {
+        audit::append_system(tx, tenant, "stripe-webhook", "billing.restored", "billing_account", serde_json::json!({ "reason": why })).await?;
+    }
+    Ok(n == 1)
+}
+
+/// Only subscription invoices take part in dunning.
+fn invoice_is_for_subscription(obj: &serde_json::Value) -> bool {
+    s(obj, &["subscription"]).is_some() || s(obj, &["parent", "subscription_details", "subscription"]).is_some()
+}
+
+async fn invoice_failed(tx: &mut Tx, tenant: TenantId, obj: &serde_json::Value, created: OffsetDateTime, grace: time::Duration) -> Result<WebhookOutcome> {
+    if !invoice_is_for_subscription(obj) {
+        return Ok(WebhookOutcome::Ignored);
+    }
+    if !customer_matches(tx, tenant, obj).await? {
+        tracing::warn!(%tenant, "stripe invoice event for a customer not on file; ignored");
+        return Ok(WebhookOutcome::Ignored);
+    }
+    enter_grace(tx, tenant, created, grace, "payment_failed").await?;
+    Ok(WebhookOutcome::Processed)
+}
+
+async fn invoice_paid(tx: &mut Tx, tenant: TenantId, obj: &serde_json::Value, created: OffsetDateTime) -> Result<WebhookOutcome> {
+    if !invoice_is_for_subscription(obj) {
+        return Ok(WebhookOutcome::Ignored);
+    }
+    if !customer_matches(tx, tenant, obj).await? {
+        tracing::warn!(%tenant, "stripe invoice event for a customer not on file; ignored");
+        return Ok(WebhookOutcome::Ignored);
+    }
+    // Paying an overdue invoice makes the subscription current again; a
+    // cancelled subscription stays cancelled (a new checkout restores it).
+    sqlx::query(
+        "UPDATE billing_accounts SET subscription_status = 'active', updated_at = now() \
+         WHERE tenant_id = $1 AND subscription_status IN ('past_due', 'unpaid')",
+    )
+    .bind(tenant.0)
+    .execute(&mut **tx)
+    .await?;
+    let still_cancelled: bool = sqlx::query_scalar("SELECT subscription_status = 'canceled' FROM billing_accounts WHERE tenant_id = $1")
+        .bind(tenant.0)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(true);
+    if !still_cancelled {
+        clear_grace(tx, tenant, created, "invoice_paid").await?;
+    }
+    Ok(WebhookOutcome::Processed)
+}
+
+async fn subscription_changed(
+    tx: &mut Tx,
+    tenant: TenantId,
+    obj: &serde_json::Value,
+    deleted: bool,
+    created: OffsetDateTime,
+    grace: time::Duration,
+) -> Result<WebhookOutcome> {
     if !customer_matches(tx, tenant, obj).await? {
         tracing::warn!(%tenant, "stripe subscription event for a customer not on file; ignored");
         return Ok(WebhookOutcome::Ignored);
@@ -560,17 +741,29 @@ async fn subscription_changed(tx: &mut Tx, tenant: TenantId, obj: &serde_json::V
         .or_else(|| items.and_then(|a| a.first()).and_then(|it| it.get("current_period_end")))
         .and_then(serde_json::Value::as_i64)
         .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok());
+    // Plan from the metadata we set at checkout (signed with the event).
+    let plan = s(obj, &["metadata", "plan"]).and_then(Plan::parse).map(Plan::as_str);
     sqlx::query(
         "UPDATE billing_accounts SET stripe_subscription_id = $2, subscription_status = $3, seats = $4, \
-           current_period_end = $5, updated_at = now() WHERE tenant_id = $1",
+           current_period_end = $5, plan = COALESCE($6, plan), updated_at = now() WHERE tenant_id = $1",
     )
     .bind(tenant.0)
     .bind(s(obj, &["id"]))
     .bind(status)
     .bind(if deleted { 0 } else { seats })
     .bind(period_end)
+    .bind(plan)
     .execute(&mut **tx)
     .await?;
+    match status {
+        "active" | "trialing" => {
+            clear_grace(tx, tenant, created, "subscription_active").await?;
+        }
+        "past_due" | "unpaid" | "paused" | "canceled" => {
+            enter_grace(tx, tenant, created, grace, if deleted { "subscription_deleted" } else { status }).await?;
+        }
+        _ => {}
+    }
     audit::append_system(tx, tenant, "stripe-webhook", "billing.subscription_changed", "billing_account", serde_json::json!({ "status": status, "seats": seats })).await?;
     Ok(WebhookOutcome::Processed)
 }

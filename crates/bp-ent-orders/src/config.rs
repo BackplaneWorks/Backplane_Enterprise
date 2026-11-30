@@ -17,6 +17,17 @@ pub struct OrdersConfig {
     pub stripe_vm_price: Option<String>,
     /// Billing meter event name for Boat VM minutes.
     pub stripe_vm_meter_event: String,
+    /// Cloud Home (individual) flat price ids.
+    pub stripe_cloud_home_monthly_price: Option<String>,
+    pub stripe_cloud_home_annual_price: Option<String>,
+    /// Metered Boat VM-minute price for Cloud Home monthly (optional; an
+    /// annual subscription cannot carry a monthly metered line).
+    pub stripe_cloud_home_vm_price: Option<String>,
+    /// Days a tenant stays in grace (read only, VMs paused) after a failed
+    /// payment or cancellation before it is shown as lapsed.
+    pub grace_days: i64,
+    /// Escape hatch: never lock tenants even when Stripe is configured.
+    pub billing_enforcement_disabled: bool,
     /// Display-only prices for the billing summary estimate.
     pub seat_price_cents: i64,
     pub vm_hour_price_cents: i64,
@@ -58,6 +69,11 @@ impl Default for OrdersConfig {
             stripe_seat_price: None,
             stripe_vm_price: None,
             stripe_vm_meter_event: "boat_vm_minutes".into(),
+            stripe_cloud_home_monthly_price: None,
+            stripe_cloud_home_annual_price: None,
+            stripe_cloud_home_vm_price: None,
+            grace_days: crate::dunning::DEFAULT_GRACE_DAYS,
+            billing_enforcement_disabled: false,
             seat_price_cents: 0,
             vm_hour_price_cents: 0,
             plan_name: "Backplane Enterprise".into(),
@@ -82,6 +98,9 @@ impl OrdersConfig {
     /// Environment:
     /// - `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_SEAT_PRICE_ID`,
     ///   `STRIPE_VM_PRICE_ID`, `STRIPE_VM_METER_EVENT` (default `boat_vm_minutes`)
+    /// - `STRIPE_CLOUD_HOME_MONTHLY_PRICE_ID`, `STRIPE_CLOUD_HOME_ANNUAL_PRICE_ID`,
+    ///   `STRIPE_CLOUD_HOME_VM_PRICE_ID`
+    /// - `BP_BILLING_GRACE_DAYS` (default 14), `BP_BILLING_ENFORCEMENT_DISABLED`
     /// - `BP_SEAT_PRICE_CENTS`, `BP_VM_HOUR_PRICE_CENTS`, `BP_PLAN_NAME` (display only)
     /// - `GOOGLE_MAIL_CLIENT_ID`, `GOOGLE_MAIL_CLIENT_SECRET`
     /// - `MICROSOFT_MAIL_CLIENT_ID`, `MICROSOFT_MAIL_CLIENT_SECRET`, `MICROSOFT_MAIL_TENANT`
@@ -95,6 +114,11 @@ impl OrdersConfig {
             stripe_seat_price: opt("STRIPE_SEAT_PRICE_ID"),
             stripe_vm_price: opt("STRIPE_VM_PRICE_ID"),
             stripe_vm_meter_event: opt("STRIPE_VM_METER_EVENT").unwrap_or(d.stripe_vm_meter_event),
+            stripe_cloud_home_monthly_price: opt("STRIPE_CLOUD_HOME_MONTHLY_PRICE_ID"),
+            stripe_cloud_home_annual_price: opt("STRIPE_CLOUD_HOME_ANNUAL_PRICE_ID"),
+            stripe_cloud_home_vm_price: opt("STRIPE_CLOUD_HOME_VM_PRICE_ID"),
+            grace_days: opt("BP_BILLING_GRACE_DAYS").and_then(|v| v.parse().ok()).filter(|d| (1..=90).contains(d)).unwrap_or(d.grace_days),
+            billing_enforcement_disabled: bp_ent_core::config::env_flag("BP_BILLING_ENFORCEMENT_DISABLED"),
             seat_price_cents: opt("BP_SEAT_PRICE_CENTS").and_then(|v| v.parse().ok()).unwrap_or(0),
             vm_hour_price_cents: opt("BP_VM_HOUR_PRICE_CENTS").and_then(|v| v.parse().ok()).unwrap_or(0),
             plan_name: opt("BP_PLAN_NAME").unwrap_or(d.plan_name),

@@ -390,6 +390,11 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
     let orders = {
         let svc = bp_ent_orders::Svc::new(ctx.clone(), bp_ent_orders::OrdersConfig::from_env());
         m.routers.push(bp_ent_orders::routes::router(svc.clone()));
+        // Dunning: a tenant in grace / lapsed is read only (402) everywhere.
+        let guard_svc = svc.clone();
+        m.guards.push(Box::new(move |r: axum::Router| {
+            r.layer(axum::middleware::from_fn_with_state(guard_svc, bp_ent_orders::dunning::write_guard))
+        }));
         let s = svc.clone();
         bp_ent_api::jobs::spawn_every("mail-sync", Duration::from_secs(300), move || {
             let s = s.clone();

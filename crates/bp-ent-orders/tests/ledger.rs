@@ -84,6 +84,7 @@ async fn env() -> Option<Env> {
         stripe_webhook_secret: Some(Secret::new(WHSEC.to_string())),
         stripe_api_base: Some(base.clone()),
         stripe_seat_price: Some("price_seat".into()),
+        stripe_cloud_home_monthly_price: Some("price_home_m".into()),
         google_client_id: Some("cid".into()),
         google_client_secret: Some(Secret::new("csecret".to_string())),
         gmail_api_base: Some(base.clone()),
@@ -637,5 +638,127 @@ async fn http_routes_require_auth_and_webhook_requires_signature() {
     assert_eq!(status, StatusCode::OK);
     let (status, ..) = call(hook("t=1,v1=00", vec![b'a'; 600 * 1024])).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    e.db.cleanup().await;
+}
+
+#[tokio::test]
+async fn dunning_grace_read_only_and_restore() {
+    use bp_ent_orders::dunning::{self, Entitlement};
+    let Some(e) = env().await else { return };
+    let ((a, buyer, admin), (b, _b_admin)) = two_tenants(&e).await;
+    let db = &e.svc.ctx.db;
+    assert!(e.svc.billing_enforced());
+    // Never subscribed: may use the portal, may not run Boat VMs.
+    assert_eq!(dunning::entitlement(db, a).await.unwrap(), Entitlement::None);
+
+    // Cloud Home checkout: tax on, plan in signed metadata, price from config only.
+    assert!(matches!(billing::plan_checkout(&e.svc, &buyer, billing::Plan::CloudHomeMonthly, 1).await, Err(Error::Forbidden)));
+    billing::plan_checkout(&e.svc, &admin, billing::Plan::CloudHomeMonthly, 1).await.unwrap();
+    assert!(matches!(billing::plan_checkout(&e.svc, &admin, billing::Plan::CloudHomeAnnual, 1).await, Err(Error::Conflict(_))));
+    {
+        let calls = e.mock.stripe_calls.lock().unwrap();
+        let (_, f) = calls.iter().rev().find(|(p, _)| p == "/v1/checkout/sessions").unwrap();
+        assert_eq!(f["automatic_tax[enabled]"], "true");
+        assert_eq!(f["line_items[0][price]"], "price_home_m");
+        assert_eq!(f["line_items[0][quantity]"], "1");
+        assert_eq!(f["subscription_data[metadata][plan]"], "cloud_home_monthly");
+    }
+
+    let t0 = time::OffsetDateTime::now_utc().unix_timestamp();
+    let ev = |id: &str, kind: &str, created: i64, obj: serde_json::Value| {
+        serde_json::to_vec(&serde_json::json!({ "id": id, "type": kind, "created": created, "data": { "object": obj } })).unwrap()
+    };
+    let meta = serde_json::json!({ "tenant_id": a.0.to_string(), "plan": "cloud_home_monthly" });
+    let sub = |status: &str| serde_json::json!({ "id": "sub_h", "customer": "cus_test", "status": status, "metadata": meta, "items": { "data": [ { "quantity": 1 } ] } });
+    let invoice = |customer: &str| serde_json::json!({
+        "id": "in_1", "customer": customer,
+        "parent": { "subscription_details": { "subscription": "sub_h", "metadata": meta } }
+    });
+
+    assert_eq!(deliver(&e.svc, &ev("evt_d1", "customer.subscription.created", t0, sub("active"))).await.unwrap(), WebhookOutcome::Processed);
+    assert_eq!(dunning::entitlement(db, a).await.unwrap(), Entitlement::Active);
+    assert_eq!(dunning::status(&e.svc, &admin).await.unwrap().plan.as_deref(), Some("cloud_home_monthly"));
+
+    // A failed invoice for a customer not on file does nothing.
+    assert_eq!(deliver(&e.svc, &ev("evt_d2", "invoice.payment_failed", t0 + 10, invoice("cus_other"))).await.unwrap(), WebhookOutcome::Ignored);
+    assert_eq!(dunning::entitlement(db, a).await.unwrap(), Entitlement::Active);
+
+    // Payment fails: 14-day grace, read only, no compute.
+    deliver(&e.svc, &ev("evt_d3", "invoice.payment_failed", t0 + 20, invoice("cus_test"))).await.unwrap();
+    let Entitlement::Grace { until } = dunning::entitlement(db, a).await.unwrap() else { panic!("expected grace") };
+    assert_eq!(until.unix_timestamp(), t0 + 20 + 14 * 86_400);
+    let st = dunning::status(&e.svc, &buyer).await.unwrap();
+    assert!(st.enforced && !st.can_write && !st.can_run_compute && !st.can_manage);
+    // Retries do not extend the window; past_due keeps it.
+    deliver(&e.svc, &ev("evt_d4", "invoice.payment_failed", t0 + 3_000, invoice("cus_test"))).await.unwrap();
+    deliver(&e.svc, &ev("evt_d5", "customer.subscription.updated", t0 + 3_001, sub("past_due"))).await.unwrap();
+    assert_eq!(dunning::entitlement(db, a).await.unwrap(), Entitlement::Grace { until });
+    // An older "paid" delivered late cannot undo the newer failure.
+    deliver(&e.svc, &ev("evt_d6", "invoice.paid", t0 + 5, invoice("cus_test"))).await.unwrap();
+    assert_eq!(dunning::entitlement(db, a).await.unwrap(), Entitlement::Grace { until });
+    // The other tenant is untouched.
+    assert_eq!(dunning::entitlement(db, b).await.unwrap(), Entitlement::None);
+
+    // Paid: restored at once, data untouched.
+    deliver(&e.svc, &ev("evt_d7", "invoice.paid", t0 + 4_000, invoice("cus_test"))).await.unwrap();
+    assert_eq!(dunning::entitlement(db, a).await.unwrap(), Entitlement::Active);
+
+    // Cancelled: grace, then lapsed when the window passes. Still nothing deleted.
+    deliver(&e.svc, &ev("evt_d8", "customer.subscription.deleted", t0 + 5_000, sub("canceled"))).await.unwrap();
+    assert!(matches!(dunning::entitlement(db, a).await.unwrap(), Entitlement::Grace { .. }));
+    sqlx::query("UPDATE billing_accounts SET grace_until = now() - interval '1 second' WHERE tenant_id = $1").bind(a.0).execute(e.db.admin_pool()).await.unwrap();
+    assert_eq!(dunning::entitlement(db, a).await.unwrap(), Entitlement::Lapsed);
+    // Paying an old invoice does not revive a cancelled subscription.
+    deliver(&e.svc, &ev("evt_d9", "invoice.paid", t0 + 6_000, invoice("cus_test"))).await.unwrap();
+    assert_eq!(dunning::entitlement(db, a).await.unwrap(), Entitlement::Lapsed);
+    // A new checkout does.
+    let done = serde_json::json!({ "id": "cs_2", "customer": "cus_test", "subscription": "sub_h2", "payment_status": "paid", "metadata": { "tenant_id": a.0.to_string(), "purpose": "seats", "plan": "cloud_home_monthly" } });
+    deliver(&e.svc, &ev("evt_d10", "checkout.session.completed", t0 + 7_000, done)).await.unwrap();
+    assert_eq!(dunning::entitlement(db, a).await.unwrap(), Entitlement::Active);
+
+    // The tenant cannot exempt itself (column-level grant), the operator can.
+    let mut tx = db.tenant_tx(a).await.unwrap();
+    assert!(sqlx::query("UPDATE billing_accounts SET billing_exempt = true WHERE tenant_id = $1").bind(a.0).execute(&mut *tx).await.is_err());
+    drop(tx);
+    sqlx::query("UPDATE billing_accounts SET billing_exempt = true, grace_until = now() WHERE tenant_id = $1").bind(a.0).execute(e.db.admin_pool()).await.unwrap();
+    assert_eq!(dunning::entitlement(db, a).await.unwrap(), Entitlement::Exempt);
+    e.db.cleanup().await;
+}
+
+#[tokio::test]
+async fn read_only_tenant_writes_are_refused_over_http() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    let Some(e) = env().await else { return };
+    let ((a, _buyer, admin), _) = two_tenants(&e).await;
+    sqlx::query("INSERT INTO billing_accounts (tenant_id, stripe_customer_id, subscription_status, grace_until) VALUES ($1, 'cus_test', 'past_due', now() + interval '3 days')")
+        .bind(a.0)
+        .execute(e.db.admin_pool())
+        .await
+        .unwrap();
+    let token = e.db.token(&admin, bp_ent_core::AuthKind::UserToken).await;
+    let app = bp_ent_orders::routes::router(e.svc.clone())
+        .layer(axum::middleware::from_fn_with_state(e.svc.clone(), bp_ent_orders::dunning::write_guard));
+    let call = |method: &str, path: &str, body: &str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let r = app.clone().oneshot(call("POST", "/v1/orders", "{}")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::PAYMENT_REQUIRED);
+    let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+    assert!(contains(&body, "billing_read_only"));
+    // Reads and the way out (billing) still work.
+    assert_eq!(app.clone().oneshot(call("GET", "/v1/orders", "")).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(app.clone().oneshot(call("GET", "/v1/billing/status", "")).await.unwrap().status(), StatusCode::OK);
+    assert_ne!(app.clone().oneshot(call("POST", "/v1/billing/portal", "")).await.unwrap().status(), StatusCode::PAYMENT_REQUIRED);
+    // Unauthenticated writes fall through to the route's own 401.
+    let anon = Request::post("/v1/orders").header("content-type", "application/json").body(Body::from("{}")).unwrap();
+    assert_eq!(app.clone().oneshot(anon).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     e.db.cleanup().await;
 }
