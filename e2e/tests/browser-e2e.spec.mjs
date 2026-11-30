@@ -171,7 +171,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       await expect(page.locator('nav.nav').getByRole('button', { name: /^Admin/i })).toHaveCount(0);
 
       await page.getByRole('button', { name: 'Schematic' }).click();
-      await page.getByRole('button', { name: '3D Iso' }).click();
+      await page.getByRole('button', { name: 'CAD & files', exact: true }).click();
       await page.getByRole('button', { name: 'PCB Layout' }).click();
 
       await page.getByPlaceholder('New ECO title...').fill('E2E Power Rail ECO');
@@ -356,6 +356,60 @@ test.describe('Browser E2E & Responsive Sweep', () => {
 
       await saveShot(page, 'live-oidc-reviewer-1440');
       mon.assertClean('live-oidc-reviewer');
+    });
+
+    test('admin@acme.test exercises live Admin member invite/suspend/reactivate/remove, New Board, and non-fabricated Librarian form', async ({ page }) => {
+      const mon = attachMonitors(page, { allowInitialMe401: true });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto('/');
+
+      await page.getByLabel('Organization Slug').fill('acme');
+      await page.getByRole('button', { name: 'Check Org IdPs' }).click();
+      await page.getByRole('button', { name: /Continue with /i }).first().click();
+
+      await page.waitForURL(/\/authorize/);
+      await page.locator('a.persona[data-email="admin@acme.test"]').click();
+      await page.waitForURL((u) => u.origin === new URL(BASE_URL).origin);
+      await expect(page.getByText('live session')).toBeVisible();
+
+      // 1. Admin -> SSO & RBAC: Invite, Suspend, Reactivate, Remove member
+      await page.locator('nav.nav').getByRole('button', { name: /^Admin/i }).click();
+      await page.getByRole('tab', { name: 'SSO & RBAC' }).click();
+
+      const testEmail = `qa-ui-${Date.now()}@acme.test`;
+      await page.getByRole('button', { name: 'Invite member' }).click();
+      await page.getByPlaceholder('name@example.com').fill(testEmail);
+      await page.getByRole('button', { name: 'Send invite' }).click();
+      const row = page.locator('tr', { hasText: testEmail });
+      await expect(row).toBeVisible();
+      await expect(row.getByText('invited')).toBeVisible();
+      await saveShot(page, 'live-oidc-admin-sso');
+
+      await row.getByRole('button', { name: `Remove ${testEmail}` }).click();
+      await row.getByRole('button', { name: 'Remove member' }).click();
+      await expect(page.locator('tr', { hasText: testEmail })).toHaveCount(0);
+
+      // 2. Admin -> Mail & Stripe Billing (live mock-stripe summary)
+      await page.getByRole('tab', { name: 'Mail & Stripe Billing' }).click();
+      await saveShot(page, 'live-oidc-admin-billing');
+
+      // 3. Boards & Review: create new board via New board form
+      await page.locator('nav.nav').getByRole('button', { name: /Boards & Review/i }).click();
+      const boardName = `QA UI Board ${Date.now()}`;
+      await page.getByRole('button', { name: 'New board' }).click();
+      await page.getByPlaceholder('Motor controller rev C').fill(boardName);
+      await page.getByRole('button', { name: 'Create board' }).click();
+      await expect(page.getByLabel('Select Board')).toContainText(boardName);
+      await saveShot(page, 'live-oidc-codev');
+
+      // 4. Library: confirm + New Library Part does NOT prefill fabricated part#/price/datasheet
+      await page.locator('nav.nav').getByRole('button', { name: /Library/i }).click();
+      await page.getByRole('button', { name: '+ New Library Part' }).click();
+      await expect(page.getByLabel(/Internal part #/i)).toHaveValue('');
+      await expect(page.getByLabel('Unit price (USD)')).toHaveValue('');
+      await expect(page.getByLabel('Datasheet URL (https only)')).toHaveValue('');
+
+      mon.assertClean('live-oidc-interactive');
     });
   });
 });

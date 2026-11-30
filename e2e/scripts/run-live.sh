@@ -17,8 +17,13 @@ fi
 
 export BP_BASE_URL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["apiUrl"])' "${TOKENS_FILE}")"
 export BP_MOCK_APNS_URL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mockApnsUrl",""))' "${TOKENS_FILE}")"
+export BP_MOCK_STRIPE_URL="${BP_MOCK_STRIPE_URL:-https://localhost:8445}"
+export BP_STRIPE_WEBHOOK_SECRET="${BP_STRIPE_WEBHOOK_SECRET:-whsec_bp_local_test_secret}"
 export BP_LOCAL_OIDC=1
 export BP_IGNORE_HTTPS_ERRORS=1
+if [[ -f "${LOCAL_DIR}/local-oidc-ca.crt" ]]; then
+  export NODE_EXTRA_CA_CERTS="${LOCAL_DIR}/local-oidc-ca.crt"
+fi
 
 if [[ -f "${LOCAL_DIR}/boat-vm-id.txt" ]]; then
   export BP_BOAT_VM_ID="$(tr -d '[:space:]' < "${LOCAL_DIR}/boat-vm-id.txt")"

@@ -206,4 +206,31 @@ test.describe('API Security, Headers, Auth, CSRF, Tenant Isolation & RBAC', () =
       }
     }
   });
+
+  test('GET /v1/me exposes accurate canViewApprovals flag across all 5 roles', async () => {
+    const matrix = [
+      { env: 'BP_ADMIN_TOKEN', role: 'org_admin', expected: true },
+      { env: 'BP_LIBRARIAN_TOKEN', role: 'librarian', expected: true },
+      { env: 'BP_PURCHASING_TOKEN', role: 'purchasing', expected: true },
+      { env: 'BP_ENGINEER_TOKEN', role: 'engineer', expected: false },
+      { env: 'BP_REVIEWER_TOKEN', role: 'external_reviewer', expected: false },
+    ];
+    const present = matrix.filter((m) => Boolean(process.env[m.env]));
+    test.skip(present.length === 0, 'No role tokens provided');
+
+    for (const item of present) {
+      const token = process.env[item.env];
+      const me = await apiFetch('/v1/me', { token });
+      expect(me.status).toBe(200);
+      expect(me.json.role).toBe(item.role);
+      expect(me.json.canViewApprovals).toBe(item.expected);
+
+      const appr = await apiFetch('/v1/admin/approvals', { token });
+      if (item.expected) {
+        expect(appr.status, `${item.role} /v1/admin/approvals`).toBe(200);
+      } else {
+        expect(appr.status, `${item.role} /v1/admin/approvals`).toBe(403);
+      }
+    }
+  });
 });
