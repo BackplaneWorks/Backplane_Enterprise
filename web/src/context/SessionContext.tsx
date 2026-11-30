@@ -330,7 +330,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         ? me.canViewApprovals
         : admin || can('OrdersApprove') || can('PartsRelease');
     load('approvals', seesQueue, api.listPendingApprovals, setPendingApprovals);
-    load('audit log', can('AuditRead'), api.listAuditLogs, setAuditLogs);
+    // A refresh brings the newest page; older pages already paged in stay below it.
+    load('audit log', can('AuditRead'), api.listAuditLogs, (page) =>
+      setAuditLogs((prev) => {
+        if (page.length === 0) return page;
+        const oldest = page[page.length - 1].seq;
+        return [...page, ...prev.filter((e) => e.seq < oldest)];
+      }),
+    );
     load('billing', can('BillingManage'), api.getBillingSummary, setBilling);
     load('mailboxes', can('MailManage'), api.listMailConnectors, setMailConnectors);
     load('order mail', can('MailManage'), api.listOrderEmails, setOrderEmails);
