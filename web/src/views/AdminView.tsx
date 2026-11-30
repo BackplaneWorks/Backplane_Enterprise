@@ -208,14 +208,13 @@ export const AdminView: React.FC = () => {
     }
   };
 
-  const pendingCount = pendingApprovals.filter((a) => a.status === 'pending').length;
   const vmsUp = boatVms.filter((vm) => vm.tunnelState === 'connected_mtls').length;
   const seatsOver = billing.seatsIncluded > 0 && billing.seatsActive > billing.seatsIncluded;
 
   return (
     <>
       <PageHead
-        num="04"
+        num="05"
         eyebrow="Admin"
         title="Enterprise Admin Console"
         sub="Identity and roles, the Boat VM fleet, LLM routing policy, human approval gates, bridges, billing, tenant keys and the hash-chained audit log."
