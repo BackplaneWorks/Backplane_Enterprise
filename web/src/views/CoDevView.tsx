@@ -448,7 +448,7 @@ export const CoDevView: React.FC = () => {
         <div className="stack lg-gap">
           <Panel
             title={board.slug}
-            meta={currentRevision ? `${currentRevision.tag} · ${currentRevision.commitSha}` : undefined}
+            meta={currentRevision ? `${currentRevision.tag} · ${currentRevision.commitSha.slice(0, 8)}` : undefined}
             actions={
               <>
                 {mode === 'pcb' && (
@@ -537,7 +537,7 @@ export const CoDevView: React.FC = () => {
               >
                 {board.revisions.map((rev) => (
                   <option key={rev.id} value={rev.id}>
-                    {rev.tag} ({rev.commitSha})
+                    {rev.tag} ({rev.commitSha.slice(0, 8)})
                   </option>
                 ))}
               </select>
