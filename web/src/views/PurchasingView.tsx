@@ -75,6 +75,7 @@ export const PurchasingView: React.FC = () => {
     notify,
     recordAudit,
     navigate,
+    refreshAll,
   } = useSession();
 
   const [pickedBoardId, setSelectedBoardId] = useState(boards[0]?.id ?? '');
@@ -182,8 +183,10 @@ export const PurchasingView: React.FC = () => {
       if (updated.state === order.state && updated.approvalRequestId) {
         notify(
           'info',
-          `${order.orderNumber} is awaiting a second approver (request ${updated.approvalRequestId}).`,
+          `${order.orderNumber} is awaiting a second approver. The request is in the approval queue.`,
         );
+        // The new request belongs in the queue on Overview and under Admin.
+        void refreshAll();
       } else if (updated.state === order.state && updated.paymentState === 'pending') {
         notify(
           'info',

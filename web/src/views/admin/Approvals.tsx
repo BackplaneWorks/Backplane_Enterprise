@@ -43,7 +43,7 @@ function summaryFacts(summary: PendingApproval['summary']): Array<[string, strin
  * (admins and the gates' approver roles): on Overview and under Admin → Approval Gates.
  */
 export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval queue' }) => {
-  const { sandboxMode, pendingApprovals, setPendingApprovals, notify, recordAudit } = useSession();
+  const { sandboxMode, pendingApprovals, setPendingApprovals, notify, recordAudit, refreshAll } = useSession();
   const [rejecting, setRejecting] = useState<string | null>(null);
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
@@ -59,6 +59,8 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
       notify('success', `${gateTitle(item.gateKind)}: request ${decision}.`);
       setRejecting(null);
       setReason('');
+      // What was waiting on this decision (an order, a part, a bot) has moved: re-read it.
+      void refreshAll();
     } catch (err) {
       notify('error', message(err, 'Could not record the decision'));
     } finally {

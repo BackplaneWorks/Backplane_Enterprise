@@ -57,11 +57,16 @@ describe('approvals', () => {
 
   it('lets an approver who is not an admin decide from Overview, in plain words', async () => {
     const writes: Write[] = [];
+    const routes: Record<string, unknown> = { '/v1/orders': [], '/v1/mail/connectors': [], '/v1/mail/events': [], '/v1/admin/approvals': [request] };
     serve(
       { ...base, role: 'purchasing', canViewApprovals: true, permissions: ['orders:read', 'orders:write', 'orders:approve', 'mail:manage'] },
-      { '/v1/orders': [], '/v1/mail/connectors': [], '/v1/mail/events': [], '/v1/admin/approvals': [request] },
+      routes,
       writes,
-      () => ({ ...request, status: 'rejected' }),
+      () => {
+        // Once decided the request leaves the pending queue, as on the server.
+        routes['/v1/admin/approvals'] = [];
+        return { ...request, status: 'rejected' };
+      },
     );
     render(<App />);
     const panel = (await screen.findByText('Waiting for your sign-off')).closest('section')!;
