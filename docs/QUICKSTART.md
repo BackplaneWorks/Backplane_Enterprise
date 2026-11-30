@@ -120,3 +120,11 @@ Any authenticated Enterprise account (no subscription required) can send pushes 
 
 1. **On the Boat hub:** create `<boat-home>/secrets/enterprise.json` (`0600`) containing `{"url":"https://enterprise.example.com","token":"<your-user-token>"}`. When no local APNs `.p8` key is configured, the hub automatically delivers alerts through `POST /v1/push/send`.
 2. **On iPhone:** open **Settings → Notifications**, enter your Enterprise URL and user token under **Enterprise Push**, and tap **Sign in**. Your APNs device token is registered under your Enterprise account only (`GET /v1/push/devices`, strictly isolated per user).
+
+## 6. Shared Settings Backup
+
+With the same `<home>/secrets/enterprise.json` on any of your hubs (desktop or Boat), the hub backs up its **shared settings** to your Enterprise account automatically: theme, language, quiet hours, notifications, default and favorite models, and project pins, icons, colors and groups. Folders/paths, ports, KiCad/SolidCraft pane state, builds, accounts and secrets never leave the machine; the server refuses any other key.
+
+- The hub sends a backup a few seconds after you change a shared setting, at start, and every six hours (`PUT /v1/me/settings-backup`, merged per key, last write wins).
+- A new or reinstalled machine restores from it at start: a newer setting on the machine is never overwritten.
+- `GET /v1/me/settings-backup` shows the stored copy; `DELETE` forgets it. Needs a full-scope user token (a device token is refused).

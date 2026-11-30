@@ -718,3 +718,37 @@ async fn axum_rejections_return_json_error_envelope() {
     assert_eq!(hdrs[header::CONTENT_TYPE], "application/json");
     assert_eq!(v["error"]["code"], "method_not_allowed");
 }
+
+#[tokio::test]
+async fn settings_backup_merges_per_user_and_refuses_machine_local_keys() {
+    let h = harness!();
+    let t = h.db.tenant("acme").await;
+    let alice = h.db.user_with(t, Role::Engineer, AuthKind::UserToken).await;
+    let a = h.db.token(&alice, AuthKind::UserToken).await;
+    let bob = h.db.user_with(t, Role::Engineer, AuthKind::UserToken).await;
+    let b = h.db.token(&bob, AuthKind::UserToken).await;
+    let path = "/v1/me/settings-backup";
+
+    let (s, empty, _) = h.call(Method::GET, path, Cred::Bearer(&a), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(empty["entries"], json!({}));
+
+    let (s, put, _) = h.call(Method::PUT, path, Cred::Bearer(&a), Some(json!({"v":1,"entries":{"ui.theme":{"value":"dark","at":10},"notify.quiet":{"value":"22:00-07:00","at":10}}}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(put["changed"], 2);
+    // an older write from another machine never wins; a newer one does
+    let (_, put, _) = h.call(Method::PUT, path, Cred::Bearer(&a), Some(json!({"v":1,"entries":{"ui.theme":{"value":"light","at":5},"lang":{"value":"ja","at":11}}}))).await;
+    assert_eq!(put["entries"]["ui.theme"]["value"], "dark");
+    assert_eq!(put["entries"]["lang"]["value"], "ja");
+
+    let (s, _, _) = h.call(Method::PUT, path, Cred::Bearer(&a), Some(json!({"v":1,"entries":{"secret.openai":{"value":"sk","at":99}}}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "a secret is never stored");
+
+    let (_, other, _) = h.call(Method::GET, path, Cred::Bearer(&b), None).await;
+    assert_eq!(other["entries"], json!({}), "one user's backup is theirs alone");
+
+    let (s, _, _) = h.call(Method::DELETE, path, Cred::Bearer(&a), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, gone, _) = h.call(Method::GET, path, Cred::Bearer(&a), None).await;
+    assert_eq!(gone["entries"], json!({}));
+}
