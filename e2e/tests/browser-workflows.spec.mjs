@@ -5,7 +5,10 @@ import { apiFetch, BASE_URL, cookieNameForBaseUrl, isSandboxMode } from '../lib/
 
 const SCREENSHOT_DIR = path.resolve(process.cwd(), 'artifacts/screenshots');
 
-function attachMonitors(page, { allowInitialMe401 = false, allowRevoked401 = false } = {}) {
+function attachMonitors(
+  page,
+  { allowInitialMe401 = false, allowRevoked401 = false, allowSimulatedBoards500 = false } = {},
+) {
   const consoleErrors = [];
   const pageErrors = [];
   const httpFailures = [];
@@ -26,6 +29,7 @@ function attachMonitors(page, { allowInitialMe401 = false, allowRevoked401 = fal
       const locUrl = msg.location()?.url || '';
       if (allowInitialMe401 && text.includes('401')) return;
       if (allowRevoked401 && text.includes('401')) return;
+      if (allowSimulatedBoards500 && text.includes('500')) return;
       if (isExternalIdpFavicon(locUrl)) return;
       consoleErrors.push(locUrl ? `${text} (${locUrl})` : text);
     }
@@ -39,6 +43,7 @@ function attachMonitors(page, { allowInitialMe401 = false, allowRevoked401 = fal
       const url = res.url();
       if (allowInitialMe401 && url.endsWith('/v1/me') && status === 401) return;
       if (allowRevoked401 && status === 401) return;
+      if (allowSimulatedBoards500 && status === 500 && url.endsWith('/v1/boards')) return;
       if (isExternalIdpFavicon(url)) return;
       httpFailures.push(`${status} ${res.request().method()} ${url}`);
     }
@@ -365,6 +370,79 @@ test.describe('Live Console Workflows E2E (Approvals, Sharing, Library, Admin, S
     } finally {
       await ctx.close();
       await apiFetch(`/v1/admin/users/${uid}`, { sessionCookie: adminSession, method: 'DELETE' });
+    }
+  });
+
+  test('Purchasing live New order + Filter orders + clean ledger (zero AAD leakage)', async ({ browser }) => {
+    const adminSession = process.env.BP_SESSION_COOKIE;
+    test.skip(!adminSession, 'Requires BP_SESSION_COOKIE');
+
+    const ctx = await browser.newContext();
+    try {
+      await injectSession(ctx, adminSession);
+      const page = await ctx.newPage();
+      const mon = attachMonitors(page);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto('/#/purchasing');
+      await expect(page.getByText('live session')).toBeVisible();
+      await expect(page.getByRole('heading', { name: /Purchasing, BOM/i })).toBeVisible();
+      await expect(page.locator('body')).not.toContainText('AAD tenant|orders|');
+
+      const ts = Date.now();
+      const fabRef = `JLC-LIVE-${ts}`;
+      await page.getByRole('button', { name: 'New order', exact: true }).click();
+      await page.getByLabel('Title *').fill(`QA Live Order ${ts}`);
+      await page.getByLabel('Fab / vendor').fill('JLCPCB');
+      await page.getByLabel('Fab reference').fill(fabRef);
+      await page.getByRole('button', { name: 'Draft order', exact: true }).click();
+
+      await page.getByLabel('Filter orders').selectOption('draft');
+      await expect(page.getByText(fabRef)).toBeVisible();
+      await saveShot(page, 'live-purchasing-ledger');
+
+      mon.assertClean('live-purchasing-ledger');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('Session reliability: load failure shows "Could not load" banner and Retry clears it once recovered', async ({
+    browser,
+  }) => {
+    const adminSession = process.env.BP_SESSION_COOKIE;
+    test.skip(!adminSession, 'Requires BP_SESSION_COOKIE');
+
+    const ctx = await browser.newContext();
+    try {
+      await injectSession(ctx, adminSession);
+      const page = await ctx.newPage();
+      const mon = attachMonitors(page, { allowSimulatedBoards500: true });
+      await page.setViewportSize({ width: 1440, height: 900 });
+
+      // Simulate transient backend failure on initial /v1/boards load
+      await page.route('**/v1/boards', (route) =>
+        route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { code: 'internal', message: 'simulated outage' } }),
+        }),
+      );
+
+      await page.goto('/');
+      await expect(page.getByText('live session')).toBeVisible();
+      await expect(page.getByText(/Could not load boards/i)).toBeVisible();
+      const retryBtn = page.getByRole('button', { name: 'Retry', exact: true });
+      await expect(retryBtn).toBeVisible();
+      await saveShot(page, 'live-load-error-banner');
+
+      // Remove simulated failure and click Retry -> banner clears cleanly
+      await page.unroute('**/v1/boards');
+      await retryBtn.click();
+      await expect(page.getByText(/Could not load boards/i)).toHaveCount(0);
+
+      mon.assertClean('live-load-error-retry');
+    } finally {
+      await ctx.close();
     }
   });
 });

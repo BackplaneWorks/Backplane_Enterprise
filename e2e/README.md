@@ -9,6 +9,19 @@ cd e2e
 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install
 ```
 
+## Suites (`e2e/tests/`)
+
+- `api-security.spec.mjs`: Auth/CSRF, token-kind isolation, multi-tenant isolation, 5-role RBAC & `canViewApprovals` matrix, normalized Axum `4xx` (`422`/`400`/`415`/`405`) JSON envelopes, CSP/security headers.
+- `security-pentest.spec.mjs`: SVG/document XSS sandboxing, SSRF & open-redirect defenses, path traversal & `413` body-limit checks, forged tenant-swap, intra-tenant privacy, four-eyes & last-admin lockout, HMAC/Stripe webhook forgery.
+- `api-functional.spec.mjs`: Core board/revision/ECO lifecycle, KiCad `kicad_httplib` v1 + scoped tokens, orders, BOM swap, Boat VMs + live `bp-boat-acme-1` mTLS check, `mock-apns` push & `410` retirement, DEK rotation + audit chain.
+- `api-workspace.spec.mjs`: `bp-ent-workspace` settings snapshots/baseline (`304`/`409`/`422`), secrets vault write-only/reveal/audit redaction, shared org bots governance.
+- `api-billing.spec.mjs`: Live HTTPS `mock-stripe` (`:8445`) seat checkout, billing portal, signed webhook + idempotent replay + stale timestamp `400`, usage flush, RBAC.
+- `api-desktop-auth.spec.mjs`: Desktop OAuth+PKCE loopback flow + single-use verifier burn, audit `?before=&limit=` cursor pagination + hash continuity, cross-role approval queue scoping, settings `baseSha` `409` conflict.
+- `api-bridges-orders.spec.mjs`: Bidirectional HTTPS webhook bridge (`X-BP-Signature` HMAC + `/rotate-secret` + replay), paid order four-eyes → Stripe Checkout → signed webhook → auto-placed, `demo-controller` CAD artifacts.
+- `api-mailbox.spec.mjs`: Live Gmail & Microsoft Graph OAuth+PKCE (`mock-mail:8446`), DMARC auto-apply (`shipped`), spoof quarantine, RBAC, human apply, customer notification.
+- `browser-e2e.spec.mjs`, `browser-workspace.spec.mjs`, `browser-workflows.spec.mjs`: Headless Chromium E2E across sandbox & local HTTPS OIDC (`admin`, `buyer`, `ext`), light/dark themes, 1440/768/390px viewports, Workspace 5 tabs, Board CAD/SVG + sharing switch, Library clone/delete, Overview approvals, Admin LLM policy/Audit filter, Purchasing ledger, and session-ended / load-error recovery.
+- `restart-persistence.spec.mjs`: Seeds encrypted boards, orders, settings snapshots, and vault secrets before container restarts and verifies full decryption afterwards.
+
 ## Modes
 
 ### 1. Sandbox Browser E2E (no backend needed)
@@ -17,10 +30,10 @@ Builds `web/` in sandbox mode to `/tmp/bp-e2e-sandbox-dist` and runs Playwright 
 ./e2e/scripts/run-sandbox.sh
 ```
 
-### 2. Live Zero-AWS Compose Stack E2E (API + Security + Workspace + Browser OIDC)
-After `infra/docker/local/bootstrap-local.sh` is running, execute the full live suite (loads `/tmp/bp-ent-local/{tokens.json,boat-vm-id.txt}` and mints a fresh OIDC session cookie without printing secrets):
+### 2. Live Zero-AWS Compose Stack E2E (API + Security + Workspace + Mocks + Browser OIDC)
+After `infra/docker/local/bootstrap-local.sh` is running, execute the full live suite (loads `/tmp/bp-ent-local/{tokens.json,boat-vm-id.txt}`, exports `BP_MOCK_*` URLs, and mints a fresh OIDC session cookie without printing secrets):
 ```bash
-./e2e/scripts/run-live.sh live     # or: api | browser
+./e2e/scripts/run-live.sh live     # or: api | security | browser
 ```
 
 ### 3. Container Restart Persistence Check
