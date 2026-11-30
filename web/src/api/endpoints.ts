@@ -271,6 +271,8 @@ export const api = {
   getKeyInfo: () => apiRequest<KeyInfo>('/v1/admin/keys'),
   rotateTenantDek: () => apiRequest<KeyInfo>('/v1/admin/keys/rotate', { method: 'POST' }),
   getBillingSummary: () => apiRequest<BillingSummary>('/v1/billing/summary'),
+  startSeatsCheckout: (seats: number) =>
+    apiRequest<CheckoutSessionResponse>('/v1/billing/checkout', { method: 'POST', body: { seats } }),
   openBillingPortal: () =>
     apiRequest<CheckoutSessionResponse>('/v1/billing/portal', { method: 'POST' }),
 

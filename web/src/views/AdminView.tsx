@@ -130,6 +130,27 @@ export const AdminView: React.FC = () => {
   };
 
   const vmsUp = boatVms.filter((vm) => vm.tunnelState === 'connected_mtls').length;
+  const [seatCount, setSeatCount] = useState<number | null>(null);
+  const seatsWanted = seatCount ?? Math.max(billing.seatsActive, billing.seatsIncluded, 1);
+
+  const handleSeatsCheckout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (sandboxMode) {
+      notify('info', `Sandbox: Stripe Checkout would open for ${seatsWanted} seats.`);
+      return;
+    }
+    try {
+      const res = await api.startSeatsCheckout(seatsWanted);
+      const safe = sanitizeExternalUrl(res.checkoutUrl);
+      if (!safe) throw new Error('Blocked unsafe Stripe Checkout URL');
+      window.location.assign(safe);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not start checkout');
+    }
+  };
+
+  // The server says `none` (or nothing) until a subscription exists.
+  const subscribed = Boolean(billing.subscriptionStatus) && billing.subscriptionStatus !== 'none';
   const seatsOver = billing.seatsIncluded > 0 && billing.seatsActive > billing.seatsIncluded;
 
   return (
@@ -275,7 +296,7 @@ export const AdminView: React.FC = () => {
             <Stat
               label="Plan"
               value={<span className="stat-text">{billing.planName}</span>}
-              sub={billing.subscriptionStatus ? humanize(billing.subscriptionStatus) : undefined}
+              sub={subscribed ? humanize(billing.subscriptionStatus ?? '') : 'no subscription yet'}
             />
             <Stat
               label="Seats"
@@ -328,7 +349,27 @@ export const AdminView: React.FC = () => {
                 {billing.stripeCustomerLinked ? 'linked' : 'not linked'}
               </dd>
               <dt>Subscription</dt>
-              <dd>{billing.subscriptionStatus ? humanize(billing.subscriptionStatus) : '—'}</dd>
+              <dd>{subscribed ? humanize(billing.subscriptionStatus ?? '') : 'none'}</dd>
+              <dt>Seats</dt>
+              <dd>
+                <form className="row tight" onSubmit={(e) => void handleSeatsCheckout(e)}>
+                  <input
+                    className="input mono w-qty"
+                    type="number"
+                    min={1}
+                    max={10000}
+                    aria-label="Seats to subscribe"
+                    value={seatsWanted}
+                    onChange={(e) => setSeatCount(Math.min(10000, Math.max(1, Number(e.target.value) || 1)))}
+                  />
+                  <button type="submit" className="btn btn-sm">
+                    {subscribed ? 'Change seats' : 'Subscribe'}
+                  </button>
+                  <span className="dim">
+                    {billing.seatsActive} active member{billing.seatsActive === 1 ? '' : 's'} · opens Stripe Checkout
+                  </span>
+                </form>
+              </dd>
               <dt>Order mailboxes</dt>
               <dd>
                 {mailConnectors.length === 0
