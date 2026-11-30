@@ -79,20 +79,19 @@ impl RotatingServerCertResolver {
 
 impl ResolvesServerCert for RotatingServerCertResolver {
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        if let Ok(guard) = self.cached.read() {
+        {
+            let guard = self.cached.read().unwrap_or_else(|e| e.into_inner());
             if Instant::now() < guard.rotate_after {
                 return Some(guard.certified_key.clone());
             }
         }
-        if let Ok(mut guard) = self.cached.write() {
-            if Instant::now() >= guard.rotate_after {
-                if let Ok(fresh) = Self::mint(&self.ca, &self.dns_names) {
-                    *guard = fresh;
-                }
+        let mut guard = self.cached.write().unwrap_or_else(|e| e.into_inner());
+        if Instant::now() >= guard.rotate_after {
+            if let Ok(fresh) = Self::mint(&self.ca, &self.dns_names) {
+                *guard = fresh;
             }
-            return Some(guard.certified_key.clone());
         }
-        None
+        Some(guard.certified_key.clone())
     }
 }
 

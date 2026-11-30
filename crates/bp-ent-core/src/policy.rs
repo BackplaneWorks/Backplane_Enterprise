@@ -132,10 +132,9 @@ impl LlmPolicy {
                 }
             }
             if let Some(u) = &r.base_url {
-                let ok = url::Url::parse(u).map(|u| u.scheme() == "https" && u.host_str().is_some()).unwrap_or(false);
-                if !ok {
-                    return Err(Error::invalid("provider base_url must be an https URL"));
-                }
+                crate::safehttp::check_url(u, true).map_err(|_| {
+                    Error::invalid("provider base_url must be a valid https URL without credentials or metadata host")
+                })?;
             }
             if r.provider == LlmProvider::SelfHosted && r.base_url.is_none() {
                 return Err(Error::invalid("a self-hosted provider needs a base_url"));
@@ -554,6 +553,22 @@ mod tests {
         let p = LlmPolicy { providers: vec![rule(LlmProvider::SelfHosted, &["*"], false)], ..LlmPolicy::default() };
         assert!(p.validate().is_err());
         assert_ne!(p.evaluate(LlmProvider::SelfHosted, "m", Some("https://x.example")), LlmDecision::Allow);
+
+        // Private/internal HTTPS endpoints are allowed for self-hosted, but metadata/creds are rejected.
+        for bad_url in [
+            "https://169.254.169.254/v1",
+            "https://[fd00:ec2::254]/v1",
+            "https://user:pass@llm.corp.internal/v1",
+            "http://llm.corp.internal/v1",
+        ] {
+            let mut r = rule(LlmProvider::SelfHosted, &["*"], false);
+            r.base_url = Some(bad_url.into());
+            let p = LlmPolicy { providers: vec![r], ..LlmPolicy::default() };
+            assert!(p.validate().is_err(), "{bad_url} should be rejected");
+        }
+        let mut r = rule(LlmProvider::SelfHosted, &["*"], false);
+        r.base_url = Some("https://llm.corp.internal/v1".into());
+        assert!(LlmPolicy { providers: vec![r], ..LlmPolicy::default() }.validate().is_ok());
     }
 
     #[test]
