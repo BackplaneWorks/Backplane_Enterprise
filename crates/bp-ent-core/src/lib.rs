@@ -51,7 +51,10 @@ impl AppCtx {
         let db = Db::connect(config.database_url.expose(), config.db_max_connections).await?;
         let provider = crypto::provider_from_env().await?;
         let cipher = EnvelopeCipher::new(provider, Arc::new(crypto::PgDekStore::new(db.clone())));
-        let http = SafeHttp::new(config.http_allow_private)?;
+        let http = SafeHttp::new_with_extra_ca(
+            config.http_allow_private,
+            config.http_extra_ca_cert_file.as_deref(),
+        )?;
         Ok(Self { db, cipher, http, config })
     }
 }

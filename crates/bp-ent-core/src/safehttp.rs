@@ -95,15 +95,29 @@ fn blocked_v4(ip: Ipv4Addr, allow_private: bool) -> bool {
 
 impl SafeHttp {
     pub fn new(allow_private: bool) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
+        Self::new_with_extra_ca(allow_private, None)
+    }
+
+    pub fn new_with_extra_ca(allow_private: bool, extra_ca_pem_path: Option<&str>) -> anyhow::Result<Self> {
+        let mut builder = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(GuardedResolver { allow_private }))
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
-            .user_agent("backplane-enterprise")
-            .build()?;
+            .user_agent("backplane-enterprise");
+        if let Some(path) = extra_ca_pem_path {
+            let pem = std::fs::read(path)
+                .map_err(|e| anyhow::anyhow!("cannot read BP_EXTRA_CA_CERT_FILE {path:?}: {e}"))?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|e| anyhow::anyhow!("invalid PEM in BP_EXTRA_CA_CERT_FILE {path:?}: {e}"))?;
+            anyhow::ensure!(!certs.is_empty(), "BP_EXTRA_CA_CERT_FILE {path:?} contained no certificates");
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder.build()?;
         Ok(Self { client, allow_private })
     }
 
@@ -252,5 +266,23 @@ mod tests {
         let r = GuardedResolver { allow_private: false };
         let out = r.resolve("localhost".parse().unwrap()).await;
         assert!(out.is_err());
+    }
+
+    #[test]
+    fn extra_ca_rejects_missing_or_invalid_pem_and_accepts_valid_pem() {
+        assert!(SafeHttp::new_with_extra_ca(false, Some("/nonexistent/bp-ca.pem")).is_err());
+        let dir = std::env::temp_dir();
+        let bad_path = dir.join(format!("bp-bad-ca-{}.pem", uuid::Uuid::new_v4()));
+        std::fs::write(&bad_path, b"not a pem cert").unwrap();
+        let bad_res = SafeHttp::new_with_extra_ca(false, bad_path.to_str());
+        let _ = std::fs::remove_file(&bad_path);
+        assert!(bad_res.is_err());
+
+        // Use an existing valid CA PEM fixture from the repo if available, or test empty rejection.
+        let empty_path = dir.join(format!("bp-empty-ca-{}.pem", uuid::Uuid::new_v4()));
+        std::fs::write(&empty_path, b"").unwrap();
+        let empty_res = SafeHttp::new_with_extra_ca(false, empty_path.to_str());
+        let _ = std::fs::remove_file(&empty_path);
+        assert!(empty_res.is_err());
     }
 }

@@ -20,6 +20,9 @@ pub struct CoreConfig {
     /// Allow outbound requests to private addresses (self-host with an
     /// internal IdP or LLM). Cloud metadata addresses stay blocked regardless.
     pub http_allow_private: bool,
+    /// Optional PEM bundle path of additional root CAs for outbound HTTPS
+    /// (e.g. an internal corporate CA or local OIDC test IdP).
+    pub http_extra_ca_cert_file: Option<String>,
 }
 
 impl CoreConfig {
@@ -30,6 +33,7 @@ impl CoreConfig {
     /// - `BP_SESSION_TTL_HOURS` (default 12)
     /// - `BP_INSECURE_COOKIES=1` (local http only)
     /// - `BP_HTTP_ALLOW_PRIVATE=1`
+    /// - `BP_EXTRA_CA_CERT_FILE` (optional PEM bundle for extra trusted CAs)
     pub fn from_env() -> anyhow::Result<Self> {
         let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL is not set")?;
         let public_origin = normalize_origin(
@@ -43,6 +47,10 @@ impl CoreConfig {
         if cookie_secure && !public_origin.starts_with("https://") {
             bail!("BP_PUBLIC_ORIGIN must be https (or set BP_INSECURE_COOKIES=1 for local development)");
         }
+        let http_extra_ca_cert_file = std::env::var("BP_EXTRA_CA_CERT_FILE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Ok(Self {
             database_url: Secret::new(database_url),
             db_max_connections: env_parse("BP_DB_MAX_CONNECTIONS", 20)?,
@@ -51,6 +59,7 @@ impl CoreConfig {
             cookie_secure,
             session_ttl: Duration::from_secs(env_parse::<u64>("BP_SESSION_TTL_HOURS", 12)? * 3600),
             http_allow_private: env_flag("BP_HTTP_ALLOW_PRIVATE"),
+            http_extra_ca_cert_file,
         })
     }
 

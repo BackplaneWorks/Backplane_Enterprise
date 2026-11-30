@@ -80,6 +80,7 @@ impl TestDb {
             cookie_secure: true,
             session_ttl: Duration::from_secs(3600),
             http_allow_private: false,
+            http_extra_ca_cert_file: None,
         };
         let ctx = AppCtx { db, cipher, http: SafeHttp::new(false)?, config: Arc::new(config) };
         Ok(TestDb { name, admin_opts, admin, ctx })
