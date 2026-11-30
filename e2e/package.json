@@ -6,11 +6,11 @@
   "description": "Local end-to-end Playwright, API, security, and restart-persistence QA suite for Backplane Enterprise (zero AWS).",
   "scripts": {
     "test": "DISPLAY= playwright test",
-    "test:sandbox": "DISPLAY= BP_SANDBOX_MODE=1 playwright test tests/browser-e2e.spec.mjs",
+    "test:sandbox": "DISPLAY= BP_SANDBOX_MODE=1 playwright test tests/browser-e2e.spec.mjs tests/browser-workspace.spec.mjs",
     "test:api": "DISPLAY= playwright test tests/api-security.spec.mjs tests/api-functional.spec.mjs tests/api-workspace.spec.mjs tests/api-billing.spec.mjs",
     "test:security": "DISPLAY= playwright test tests/api-security.spec.mjs tests/security-pentest.spec.mjs",
-    "test:browser": "DISPLAY= playwright test tests/browser-e2e.spec.mjs",
-    "test:live": "DISPLAY= playwright test tests/api-security.spec.mjs tests/security-pentest.spec.mjs tests/api-functional.spec.mjs tests/api-workspace.spec.mjs tests/api-billing.spec.mjs tests/browser-e2e.spec.mjs",
+    "test:browser": "DISPLAY= playwright test tests/browser-e2e.spec.mjs tests/browser-workspace.spec.mjs",
+    "test:live": "DISPLAY= playwright test tests/api-security.spec.mjs tests/security-pentest.spec.mjs tests/api-functional.spec.mjs tests/api-workspace.spec.mjs tests/api-billing.spec.mjs tests/browser-e2e.spec.mjs tests/browser-workspace.spec.mjs",
     "test:persistence:seed": "DISPLAY= BP_PERSIST_PHASE=seed playwright test tests/restart-persistence.spec.mjs",
     "test:persistence:verify": "DISPLAY= BP_PERSIST_PHASE=verify playwright test tests/restart-persistence.spec.mjs"
   },

@@ -233,4 +233,52 @@ test.describe('API Security, Headers, Auth, CSRF, Tenant Isolation & RBAC', () =
       }
     }
   });
+
+  test('Axum 4xx rejections (422, 400, 415, 405) return normalized JSON error envelopes', async () => {
+    const token = process.env.BP_ADMIN_TOKEN;
+    test.skip(!token, 'No BP_ADMIN_TOKEN provided');
+
+    // 422 missing required serde field -> must return JSON { error: { code, message } }
+    const missingField = await apiFetch('/v1/librarian/parts', {
+      method: 'POST',
+      token,
+      body: {},
+    });
+    expect(missingField.status).toBe(422);
+    expect(missingField.headers.get('content-type') || '').toContain('application/json');
+    expect(missingField.json?.error?.code).toBeTruthy();
+    expect(missingField.json?.error?.message).toMatch(/partNumber/i);
+
+    // 400 malformed JSON body -> JSON error envelope
+    const malformed = await apiFetch('/v1/librarian/parts', {
+      method: 'POST',
+      token,
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid',
+    });
+    expect(malformed.status).toBe(400);
+    expect(malformed.headers.get('content-type') || '').toContain('application/json');
+    expect(malformed.json?.error?.code).toBeTruthy();
+    expect(typeof malformed.json?.error?.message).toBe('string');
+
+    // 415 wrong content-type -> JSON error envelope
+    const wrongType = await apiFetch('/v1/librarian/parts', {
+      method: 'POST',
+      token,
+      headers: { 'Content-Type': 'text/plain' },
+      body: 'hello',
+    });
+    expect(wrongType.status).toBe(415);
+    expect(wrongType.headers.get('content-type') || '').toContain('application/json');
+    expect(wrongType.json?.error?.code).toBeTruthy();
+
+    // 405 method not allowed -> JSON error envelope
+    const methodNotAllowed = await apiFetch('/v1/me', {
+      method: 'PUT',
+      token,
+    });
+    expect(methodNotAllowed.status).toBe(405);
+    expect(methodNotAllowed.headers.get('content-type') || '').toContain('application/json');
+    expect(methodNotAllowed.json?.error?.code).toBeTruthy();
+  });
 });
