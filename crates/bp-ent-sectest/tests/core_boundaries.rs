@@ -374,3 +374,36 @@ async fn secrets_and_emails_are_redacted_from_debug_output() {
     assert!(!dbg.contains(&p.email) && !dbg.contains("example.test"), "principal Debug leaks the e-mail: {dbg}");
     db.cleanup().await;
 }
+
+/// Attack: slip a forged second Origin header, initiate WebSocket without Upgrade,
+/// or smuggle cloud IMDS over IPv4-compatible / IPv4-translated / local-NAT64 / Teredo IPv6.
+#[test]
+fn csrf_rejects_duplicate_origin_and_safehttp_blocks_ipv6_metadata_encodings() {
+    let dup_post = headers(&[
+        ("origin", TEST_ORIGIN.to_string()),
+        ("origin", "https://evil.example".to_string()),
+        ("x-bp-csrf", "1".to_string()),
+    ]);
+    assert!(bphttp::check_csrf(TEST_ORIGIN, &Method::POST, &dup_post).is_err());
+
+    let dup_get = headers(&[
+        ("origin", TEST_ORIGIN.to_string()),
+        ("origin", TEST_ORIGIN.to_string()),
+    ]);
+    assert!(bphttp::check_csrf(TEST_ORIGIN, &Method::GET, &dup_get).is_err());
+
+    let ws_key_only = headers(&[("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==".to_string())]);
+    assert!(bphttp::check_csrf(TEST_ORIGIN, &Method::GET, &ws_key_only).is_err());
+
+    for ip in [
+        "::169.254.169.254",
+        "::ffff:0:169.254.169.254",
+        "64:ff9b:1::169.254.169.254",
+        "2001:0:4136:e378:8000:63bf:5601:5601",
+    ] {
+        assert!(
+            bp_ent_core::safehttp::is_blocked(ip.parse().unwrap(), true),
+            "self-host allow_private=true must still block {ip}"
+        );
+    }
+}

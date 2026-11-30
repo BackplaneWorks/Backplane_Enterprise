@@ -64,10 +64,17 @@ pub async fn authenticate(ctx: &AppCtx, method: &Method, headers: &HeaderMap) ->
 ///   matching `Origin`;
 /// - other safe requests need a matching `Origin` only if one is sent.
 pub fn check_csrf(public_origin: &str, method: &Method, headers: &HeaderMap) -> Result<(), Error> {
-    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let has_origin = headers.contains_key(header::ORIGIN);
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin = origins.next().and_then(|v| v.to_str().ok());
+    if origins.next().is_some() {
+        // Refuse duplicate Origin headers rather than risking proxy/parser disagreement.
+        return Err(Error::Forbidden);
+    }
     let origin_ok = origin == Some(public_origin);
     let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
-    let upgrade = headers.contains_key(header::UPGRADE);
+    let upgrade = headers.contains_key(header::UPGRADE)
+        || headers.contains_key(header::SEC_WEBSOCKET_KEY);
     if !safe {
         if origin_ok && headers.contains_key(CSRF_HEADER) {
             return Ok(());
@@ -77,7 +84,7 @@ pub fn check_csrf(public_origin: &str, method: &Method, headers: &HeaderMap) -> 
     if upgrade && !origin_ok {
         return Err(Error::Forbidden);
     }
-    if origin.is_some() && !origin_ok {
+    if has_origin && !origin_ok {
         return Err(Error::Forbidden);
     }
     Ok(())
@@ -142,6 +149,9 @@ mod tests {
             let h = headers(&[("origin", o), ("x-bp-csrf", "1")]);
             assert!(check_csrf(ORIGIN, &Method::PUT, &h).is_err(), "{o}");
         }
+        // duplicate Origin headers (valid first + spoofed second) must be refused
+        let dup = headers(&[("origin", ORIGIN), ("origin", "https://evil.example"), ("x-bp-csrf", "1")]);
+        assert!(check_csrf(ORIGIN, &Method::POST, &dup).is_err());
     }
 
     #[test]
@@ -149,7 +159,9 @@ mod tests {
         assert!(check_csrf(ORIGIN, &Method::GET, &headers(&[])).is_ok());
         assert!(check_csrf(ORIGIN, &Method::GET, &headers(&[("origin", ORIGIN)])).is_ok());
         assert!(check_csrf(ORIGIN, &Method::GET, &headers(&[("origin", "https://evil.example")])).is_err());
+        assert!(check_csrf(ORIGIN, &Method::GET, &headers(&[("origin", ORIGIN), ("origin", ORIGIN)])).is_err());
         assert!(check_csrf(ORIGIN, &Method::GET, &headers(&[("upgrade", "websocket")])).is_err());
+        assert!(check_csrf(ORIGIN, &Method::GET, &headers(&[("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")])).is_err());
         assert!(check_csrf(ORIGIN, &Method::GET, &headers(&[("upgrade", "websocket"), ("origin", "https://evil.example")])).is_err());
         assert!(check_csrf(ORIGIN, &Method::GET, &headers(&[("upgrade", "websocket"), ("origin", ORIGIN)])).is_ok());
     }
