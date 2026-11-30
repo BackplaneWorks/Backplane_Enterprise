@@ -52,6 +52,10 @@ test.describe('API Security, Headers, Auth, CSRF, Tenant Isolation & RBAC', () =
       '/v1/bridges',
       '/v1/push/status',
       '/v1/push/devices',
+      '/v1/settings/sync',
+      '/v1/settings/snapshots',
+      '/v1/vault/secrets',
+      '/v1/bots',
     ];
     for (const p of protectedGets) {
       const res = await apiFetch(p);
@@ -180,7 +184,7 @@ test.describe('API Security, Headers, Auth, CSRF, Tenant Isolation & RBAC', () =
       { env: 'BP_ENGINEER_TOKEN', role: 'engineer', allow: ['/v1/boards', '/v1/librarian/parts'], deny: ['/v1/admin/users', '/v1/admin/audit', '/v1/admin/keys', '/v1/bridges'] },
       { env: 'BP_LIBRARIAN_TOKEN', role: 'librarian', allow: ['/v1/boards', '/v1/librarian/parts'], deny: ['/v1/orders', '/v1/admin/users', '/v1/admin/audit'] },
       { env: 'BP_PURCHASING_TOKEN', role: 'purchasing', allow: ['/v1/orders', '/v1/boards', '/v1/librarian/parts'], deny: ['/v1/vms', '/v1/admin/users', '/v1/admin/audit'] },
-      { env: 'BP_REVIEWER_TOKEN', role: 'external_reviewer', allow: ['/v1/boards'], deny: ['/v1/librarian/parts', '/v1/orders', '/v1/vms', '/v1/admin/users', '/v1/admin/audit'] },
+      { env: 'BP_REVIEWER_TOKEN', role: 'external_reviewer', allow: ['/v1/boards'], deny: ['/v1/librarian/parts', '/v1/orders', '/v1/vms', '/v1/admin/users', '/v1/admin/audit', '/v1/vault/secrets', '/v1/bots'] },
     ];
 
     const present = roles.filter((r) => Boolean(process.env[r.env]));

@@ -58,6 +58,30 @@ test.describe('Container Restart Persistence Verification', () => {
     });
     expect(order.status).toBe(201);
 
+    const snap = await apiFetch('/v1/settings/snapshots', {
+      ...auth,
+      method: 'POST',
+      body: {
+        settings: { persistTag: tag, theme: 'dark' },
+        deviceLabel: 'persist-qa-node',
+        note: 'Restart persistence check',
+      },
+    });
+    expect([200, 201]).toContain(snap.status);
+
+    const secretVal = `persist-secret-${tag}`;
+    const secret = await apiFetch('/v1/vault/secrets', {
+      ...auth,
+      method: 'POST',
+      body: {
+        scope: 'user',
+        name: `persist_${tag}`,
+        value: secretVal,
+        description: 'Restart persistence secret',
+      },
+    });
+    expect(secret.status).toBe(201);
+
     fs.mkdirSync(path.dirname(MANIFEST_PATH), { recursive: true });
     fs.writeFileSync(
       MANIFEST_PATH,
@@ -68,6 +92,9 @@ test.describe('Container Restart Persistence Verification', () => {
           boardId: board.json.id,
           partId: part.json.id,
           orderId: order.json.id,
+          snapshotId: snap.json.snapshot.id,
+          secretId: secret.json.id,
+          secretName: `persist_${tag}`,
         },
         null,
         2,
@@ -75,7 +102,7 @@ test.describe('Container Restart Persistence Verification', () => {
     );
   });
 
-  test('verify records, encrypted order decryption, and audit chain after restart', async () => {
+  test('verify records, encrypted order/settings/vault decryption, and audit chain after restart', async () => {
     test.skip(phase !== 'verify', 'Not in verify phase');
     const auth = liveAuthOpts();
     test.skip(!auth, 'Set BP_ADMIN_TOKEN or BP_SESSION_COOKIE');
@@ -95,6 +122,21 @@ test.describe('Container Restart Persistence Verification', () => {
     expect(order.status).toBe(200);
     expect(order.json.title).toBe(`Persist Order ${manifest.tag}`);
     expect(order.json.totalCents).toBe(9900);
+
+    if (manifest.snapshotId) {
+      const snap = await apiFetch(`/v1/settings/snapshots/${manifest.snapshotId}`, auth);
+      expect(snap.status).toBe(200);
+      expect(snap.json.settings.persistTag).toBe(manifest.tag);
+    }
+
+    if (manifest.secretId) {
+      const rev = await apiFetch(`/v1/vault/secrets/${manifest.secretId}/reveal`, {
+        ...auth,
+        method: 'POST',
+      });
+      expect(rev.status).toBe(200);
+      expect(rev.json.value).toBe(`persist-secret-${manifest.tag}`);
+    }
 
     const verify = await apiFetch('/v1/admin/audit/verify', auth);
     expect(verify.status).toBe(200);
