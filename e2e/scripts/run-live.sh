@@ -17,7 +17,8 @@ fi
 
 export BP_BASE_URL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["apiUrl"])' "${TOKENS_FILE}")"
 export BP_MOCK_APNS_URL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mockApnsUrl",""))' "${TOKENS_FILE}")"
-export BP_MOCK_STRIPE_URL="${BP_MOCK_STRIPE_URL:-https://localhost:8445}"
+export BP_MOCK_STRIPE_URL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mockStripeUrl","https://localhost:8445"))' "${TOKENS_FILE}")"
+export BP_MOCK_MAIL_URL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mockMailUrl","https://localhost:8446"))' "${TOKENS_FILE}")"
 export BP_STRIPE_WEBHOOK_SECRET="${BP_STRIPE_WEBHOOK_SECRET:-whsec_bp_local_test_secret}"
 export BP_LOCAL_OIDC=1
 export BP_IGNORE_HTTPS_ERRORS=1

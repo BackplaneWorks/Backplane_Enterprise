@@ -1,0 +1,370 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { test, expect } from '@playwright/test';
+import { apiFetch, BASE_URL, cookieNameForBaseUrl, isSandboxMode } from '../lib/api-client.mjs';
+
+const SCREENSHOT_DIR = path.resolve(process.cwd(), 'artifacts/screenshots');
+
+function attachMonitors(page, { allowInitialMe401 = false, allowRevoked401 = false } = {}) {
+  const consoleErrors = [];
+  const pageErrors = [];
+  const httpFailures = [];
+
+  const portalOrigin = new URL(BASE_URL).origin;
+  const isExternalIdpFavicon = (url) => {
+    try {
+      const u = new URL(url);
+      return u.origin !== portalOrigin && u.pathname === '/favicon.ico';
+    } catch {
+      return false;
+    }
+  };
+
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      const text = msg.text();
+      const locUrl = msg.location()?.url || '';
+      if (allowInitialMe401 && text.includes('401')) return;
+      if (allowRevoked401 && text.includes('401')) return;
+      if (isExternalIdpFavicon(locUrl)) return;
+      consoleErrors.push(locUrl ? `${text} (${locUrl})` : text);
+    }
+  });
+  page.on('pageerror', (err) => {
+    pageErrors.push(String(err));
+  });
+  page.on('response', (res) => {
+    const status = res.status();
+    if (status >= 400) {
+      const url = res.url();
+      if (allowInitialMe401 && url.endsWith('/v1/me') && status === 401) return;
+      if (allowRevoked401 && status === 401) return;
+      if (isExternalIdpFavicon(url)) return;
+      httpFailures.push(`${status} ${res.request().method()} ${url}`);
+    }
+  });
+
+  return {
+    assertClean(contextLabel) {
+      expect(pageErrors, `${contextLabel}: uncaught page errors`).toEqual([]);
+      expect(httpFailures, `${contextLabel}: unexpected HTTP >=400 responses`).toEqual([]);
+      expect(consoleErrors, `${contextLabel}: console.error messages`).toEqual([]);
+    },
+  };
+}
+
+async function saveShot(page, name) {
+  fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, `${name}.png`), fullPage: false });
+}
+
+async function mintSessionCookieFor(persona) {
+  const startRes = await fetch(`${BASE_URL}/v1/auth/oauth/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ orgSlug: 'acme', provider: 'oidc' }),
+    redirect: 'manual',
+  });
+  expect(startRes.status).toBe(200);
+  const startJson = await startRes.json();
+
+  const rawSet =
+    typeof startRes.headers.getSetCookie === 'function'
+      ? startRes.headers.getSetCookie()
+      : [startRes.headers.get('set-cookie')].filter(Boolean);
+  const loginPair = rawSet.map((s) => s.split(';')[0].trim()).find((p) => p.includes('bpe_login='));
+  expect(loginPair).toBeTruthy();
+
+  const idpRes = await fetch(`${startJson.authorizeUrl}&persona=${encodeURIComponent(persona)}`, {
+    redirect: 'manual',
+  });
+  expect([302, 303, 307]).toContain(idpRes.status);
+  const cbUrl = idpRes.headers.get('location');
+  expect(cbUrl).toBeTruthy();
+
+  const cbRes = await fetch(cbUrl, {
+    headers: { Cookie: loginPair },
+    redirect: 'manual',
+  });
+  expect([302, 303]).toContain(cbRes.status);
+
+  const cbCookies =
+    typeof cbRes.headers.getSetCookie === 'function'
+      ? cbRes.headers.getSetCookie()
+      : [cbRes.headers.get('set-cookie')].filter(Boolean);
+  const sessPair = cbCookies.map((s) => s.split(';')[0].trim()).find((p) => p.includes('bpe_session='));
+  expect(sessPair).toBeTruthy();
+  return sessPair.split('=').slice(1).join('=');
+}
+
+async function injectSession(context, rawSessionValue) {
+  const val = rawSessionValue.includes('=') ? rawSessionValue.split('=').slice(1).join('=') : rawSessionValue;
+  await context.addCookies([
+    {
+      name: cookieNameForBaseUrl(BASE_URL),
+      value: val,
+      url: BASE_URL,
+      httpOnly: true,
+      sameSite: 'Lax',
+    },
+  ]);
+}
+
+test.describe('Live Console Workflows E2E (Approvals, Sharing, Library, Admin, Session Reliability)', () => {
+  const localOidc = process.env.BP_LOCAL_OIDC === '1';
+  test.skip(isSandboxMode() || !localOidc, 'Requires BP_LOCAL_OIDC=1 against live compose stack');
+
+  test('buyer@acme.test approves a place_order request from Overview (Waiting for your sign-off)', async ({
+    browser,
+  }) => {
+    const adminSession = process.env.BP_SESSION_COOKIE;
+    test.skip(!adminSession, 'Requires BP_SESSION_COOKIE');
+
+    // Admin creates an order and requests placement -> creates pending place_order gate requested by admin
+    const ts = Date.now();
+    const ord = await apiFetch('/v1/orders', {
+      sessionCookie: adminSession,
+      method: 'POST',
+      body: {
+        title: `QA Buyer Overview Order ${ts}`,
+        boardName: 'StickHub',
+        quantity: 2,
+        currency: 'USD',
+        totalCents: 12500,
+        vendorName: 'JLCPCB',
+        paymentRequired: false,
+      },
+    });
+    expect(ord.status).toBe(201);
+    const orderId = ord.json.id;
+    const orderNumber = ord.json.orderNumber;
+
+    for (const s of ['quote_requested', 'pending_approval']) {
+      const tr = await apiFetch(`/v1/orders/${orderId}/transition`, {
+        sessionCookie: adminSession,
+        method: 'POST',
+        body: { state: s },
+      });
+      expect(tr.status).toBe(200);
+    }
+    const reqPlace = await apiFetch(`/v1/orders/${orderId}/transition`, {
+      sessionCookie: adminSession,
+      method: 'POST',
+      body: { state: 'ordered' },
+    });
+    expect(reqPlace.status).toBe(202);
+    expect(reqPlace.json.approvalRequestId).toBeTruthy();
+
+    const buyerSession = await mintSessionCookieFor('buyer@acme.test');
+    const ctx = await browser.newContext();
+    try {
+      await injectSession(ctx, buyerSession);
+      const page = await ctx.newPage();
+      const mon = attachMonitors(page);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto('/');
+      await expect(page.getByText('live session')).toBeVisible();
+
+      // Purchasing has no Admin tab, but sees Overview approval queue directly
+      await expect(page.locator('nav.nav').getByRole('button', { name: /^Admin/i })).toHaveCount(0);
+      await expect(page.getByRole('heading', { name: 'Waiting for your sign-off' })).toBeVisible();
+
+      const item = page.locator('.item', { hasText: orderNumber }).first();
+      await expect(item).toBeVisible();
+      await expect(item).toContainText('Place an order');
+      // Must render labelled facts, never raw JSON object syntax
+      await expect(item).not.toContainText('{"order_ref"');
+      await saveShot(page, 'live-buyer-overview-approvals');
+
+      await item.getByRole('button', { name: 'Approve', exact: true }).click();
+      await expect(item.getByText('approved')).toBeVisible();
+      mon.assertClean('live-buyer-overview-approvals');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('Shared with reviewers switch in Boards toggles live board visibility for ext@acme.test', async ({
+    browser,
+  }) => {
+    const adminSession = process.env.BP_SESSION_COOKIE;
+    test.skip(!adminSession, 'Requires BP_SESSION_COOKIE');
+
+    const ts = Date.now();
+    const boardName = `QA Share Board ${ts}`;
+    const board = await apiFetch('/v1/boards', {
+      sessionCookie: adminSession,
+      method: 'POST',
+      body: {
+        name: boardName,
+        slug: `qa-share-${ts}`,
+        widthMm: 50,
+        heightMm: 40,
+        layerCount: 2,
+      },
+    });
+    expect(board.status).toBe(201);
+
+    const extSession = await mintSessionCookieFor('ext@acme.test');
+    const extCtx = await browser.newContext();
+    const adminCtx = await browser.newContext();
+    try {
+      await injectSession(extCtx, extSession);
+      await injectSession(adminCtx, adminSession);
+
+      const extPage = await extCtx.newPage();
+      const extMon = attachMonitors(extPage);
+      await extPage.setViewportSize({ width: 1440, height: 900 });
+      await extPage.goto('/#/codev');
+      await expect(extPage.getByText('live session')).toBeVisible();
+      await expect(extPage.locator('body')).not.toContainText(boardName);
+
+      // Admin enables "Shared with reviewers" switch on the newly created board
+      const adminPage = await adminCtx.newPage();
+      const adminMon = attachMonitors(adminPage);
+      await adminPage.setViewportSize({ width: 1440, height: 900 });
+      await adminPage.goto('/#/codev');
+      await expect(adminPage.getByText('live session')).toBeVisible();
+
+      const adminSelect = adminPage.getByLabel('Select Board');
+      await expect(adminSelect).toContainText(boardName);
+      await adminSelect.selectOption(board.json.id);
+
+      const shareSwitch = adminPage.getByRole('switch', { name: /Internal only|Shared with reviewers/ });
+      await expect(shareSwitch).toHaveAttribute('aria-checked', 'false');
+      await shareSwitch.click();
+      await expect(shareSwitch).toHaveAttribute('aria-checked', 'true');
+      await expect(shareSwitch).toContainText('Shared with reviewers');
+      await saveShot(adminPage, 'live-codev-shared-switch');
+
+      // Reload as ext@acme.test -> shared board is now visible
+      await extPage.reload();
+      await expect(extPage.getByLabel('Select Board')).toContainText(boardName);
+
+      // Toggle back off cleanly
+      await shareSwitch.click();
+      await expect(shareSwitch).toHaveAttribute('aria-checked', 'false');
+
+      adminMon.assertClean('live-codev-share-admin');
+      extMon.assertClean('live-codev-share-ext');
+    } finally {
+      await extCtx.close();
+      await adminCtx.close();
+    }
+  });
+
+  test('Library clone & delete part + Admin LLM policy & Audit Log filter work live cleanly', async ({
+    browser,
+  }) => {
+    const adminSession = process.env.BP_SESSION_COOKIE;
+    test.skip(!adminSession, 'Requires BP_SESSION_COOKIE');
+
+    const ctx = await browser.newContext();
+    try {
+      await injectSession(ctx, adminSession);
+      const page = await ctx.newPage();
+      const mon = attachMonitors(page);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto('/');
+      await expect(page.getByText('live session')).toBeVisible();
+
+      // 1. Library: create Draft part -> Clone as Draft -> verify clone -> Delete both
+      const ts = Date.now();
+      const pn1 = `QA-CL-${ts}`;
+      const mpn1 = `MPN-${ts}`;
+      const pn2 = `QA-CL-${ts}-B`;
+      const mpn2 = `MPN-${ts}-B`;
+
+      await page.locator('nav.nav').getByRole('button', { name: /Library/i }).click();
+      await page.getByRole('button', { name: '+ New Library Part' }).click();
+      await page.getByLabel(/Internal part #/i).fill(pn1);
+      await page.getByLabel(/MPN \*/i).fill(mpn1);
+      await page.getByLabel(/Manufacturer \*/i).fill('AcmeSemi');
+      await page.getByRole('button', { name: 'Save Part to Tenant Library' }).click();
+      await expect(page.getByRole('heading', { name: mpn1 })).toBeVisible();
+
+      await page.getByRole('button', { name: 'Clone', exact: true }).click();
+      await page.getByLabel('New internal part number').fill(pn2);
+      await page.getByLabel('New MPN').fill(mpn2);
+      await page.getByRole('button', { name: 'Clone as Draft', exact: true }).click();
+      await expect(page.getByRole('heading', { name: mpn2 })).toBeVisible();
+      await saveShot(page, 'live-library-actions');
+
+      // Delete clone, then select original and delete it
+      await page.getByRole('button', { name: 'Delete', exact: true }).click();
+      await page.getByRole('button', { name: 'Delete part', exact: true }).click();
+      await expect(page.locator('tr', { hasText: pn2 })).toHaveCount(0);
+
+      await page.locator('tr', { hasText: pn1 }).click();
+      await expect(page.getByRole('heading', { name: mpn1 })).toBeVisible();
+      await page.getByRole('button', { name: 'Delete', exact: true }).click();
+      await page.getByRole('button', { name: 'Delete part', exact: true }).click();
+      await expect(page.locator('tr', { hasText: pn1 })).toHaveCount(0);
+
+      // 2. Admin -> LLM Policy & ZDR screen
+      await page.locator('nav.nav').getByRole('button', { name: /^Admin/i }).click();
+      await page.getByRole('tab', { name: 'LLM Policy & ZDR' }).click();
+      await expect(page.getByRole('heading', { name: 'Routing policy' })).toBeVisible();
+      await expect(page.getByRole('switch', { name: /ZDR-Only Enforced/i })).toBeVisible();
+      await saveShot(page, 'live-admin-llm-policy');
+
+      // 3. Admin -> KMS & Audit Log filter
+      await page.getByRole('tab', { name: 'KMS & Audit Log' }).click();
+      await expect(page.getByLabel('Filter audit entries')).toBeVisible();
+      await page.getByLabel('Filter audit entries').fill('part');
+      await expect(page.locator('tr', { hasText: /part\./i }).first()).toBeVisible();
+      await saveShot(page, 'live-admin-audit-paging');
+
+      mon.assertClean('live-library-admin-workflows');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('Session reliability: suspending a logged-in user routes to Sign in with "Your session ended"', async ({
+    browser,
+  }) => {
+    const adminSession = process.env.BP_SESSION_COOKIE;
+    test.skip(!adminSession, 'Requires BP_SESSION_COOKIE');
+
+    const ts = Date.now();
+    const email = `qa-revoke-${ts}@acme.test`;
+    const invite = await apiFetch('/v1/admin/users', {
+      sessionCookie: adminSession,
+      method: 'POST',
+      body: { email, displayName: 'QA Revoke Probe', role: 'engineer' },
+    });
+    expect(invite.status).toBe(201);
+    const uid = invite.json.id;
+
+    const ctx = await browser.newContext();
+    try {
+      const userSession = await mintSessionCookieFor(email);
+      await injectSession(ctx, userSession);
+
+      const page = await ctx.newPage();
+      const mon = attachMonitors(page, { allowRevoked401: true });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto('/');
+      await expect(page.getByText('live session')).toBeVisible();
+
+      // Admin suspends user -> immediately revokes their active browser session
+      const susp = await apiFetch(`/v1/admin/users/${uid}/status`, {
+        sessionCookie: adminSession,
+        method: 'PATCH',
+        body: { status: 'suspended' },
+      });
+      expect(susp.status).toBe(200);
+
+      // Next non-/v1/me API call in the browser returns 401 -> redirects to Sign in with notice
+      await page.locator('nav.nav').getByRole('button', { name: /^Workspace/i }).click();
+      await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+      await expect(page.getByText('Your session ended. Sign in again to continue.')).toBeVisible();
+
+      mon.assertClean('live-session-ended');
+    } finally {
+      await ctx.close();
+      await apiFetch(`/v1/admin/users/${uid}`, { sessionCookie: adminSession, method: 'DELETE' });
+    }
+  });
+});

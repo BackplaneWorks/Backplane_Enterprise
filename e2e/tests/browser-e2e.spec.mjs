@@ -358,18 +358,31 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       mon.assertClean('live-oidc-reviewer');
     });
 
-    test('admin@acme.test exercises live Admin member invite/suspend/reactivate/remove, New Board, and non-fabricated Librarian form', async ({ page }) => {
-      const mon = attachMonitors(page, { allowInitialMe401: true });
+    test('admin@acme.test exercises live Admin member invite/suspend/reactivate/remove, New Board, and non-fabricated Librarian form', async ({ context, page }) => {
+      const sess = process.env.BP_SESSION_COOKIE;
+      const mon = attachMonitors(page, { allowInitialMe401: !sess });
       await page.setViewportSize({ width: 1440, height: 900 });
-      await page.goto('/');
-
-      await page.getByLabel('Organization Slug').fill('acme');
-      await page.getByRole('button', { name: 'Check Org IdPs' }).click();
-      await page.getByRole('button', { name: /Continue with /i }).first().click();
-
-      await page.waitForURL(/\/authorize/);
-      await page.locator('a.persona[data-email="admin@acme.test"]').click();
-      await page.waitForURL((u) => u.origin === new URL(BASE_URL).origin);
+      if (sess) {
+        const rawVal = sess.includes('=') ? sess.split('=').slice(1).join('=') : sess;
+        await context.addCookies([
+          {
+            name: cookieNameForBaseUrl(BASE_URL),
+            value: rawVal,
+            url: BASE_URL,
+            httpOnly: true,
+            sameSite: 'Lax',
+          },
+        ]);
+        await page.goto('/');
+      } else {
+        await page.goto('/');
+        await page.getByLabel('Organization Slug').fill('acme');
+        await page.getByRole('button', { name: 'Check Org IdPs' }).click();
+        await page.getByRole('button', { name: /Continue with /i }).first().click();
+        await page.waitForURL(/\/authorize/);
+        await page.locator('a.persona[data-email="admin@acme.test"]').click();
+        await page.waitForURL((u) => u.origin === new URL(BASE_URL).origin);
+      }
       await expect(page.getByText('live session')).toBeVisible();
 
       // 1. Admin -> SSO & RBAC: Invite, Suspend, Reactivate, Remove member
