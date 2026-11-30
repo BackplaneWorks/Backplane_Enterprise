@@ -1158,3 +1158,266 @@ async fn solidcraft_ipc_channel_round_trips_through_relay() {
     client_task.abort();
     tdb.cleanup().await;
 }
+
+#[tokio::test]
+async fn health_ping_does_not_prevent_idle_reaper_while_workload_traffic_updates_activity() {
+    use bp_ent_relay::{
+        client_router_with_state, mtls_router_with_state, reap_idle_vms, MtlsRelayServer,
+        RelayChannel, RelayFrame,
+    };
+    use futures::{SinkExt, StreamExt};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use rustls::{ClientConfig, RootCertStore};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsConnector;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+
+    let tenant = tdb.tenant("reap-relay-org").await;
+    let admin = tdb.user(tenant, Role::OrgAdmin).await;
+    let eng = tdb.user(tenant, Role::Engineer).await;
+    let tok_admin = tdb.token(&admin, AuthKind::UserToken).await;
+    let tok_eng = tdb.token(&eng, AuthKind::UserToken).await;
+
+    let (state, _sink, ca) = test_state(&tdb);
+    let client_app = client_router_with_state(state.clone());
+    let mtls_app = mtls_router_with_state(state.clone());
+
+    let created_resp = client_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_admin}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "reap-boat",
+                        "assignedUserId": eng.user_id.0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created_resp.status(), StatusCode::OK);
+    let created: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(created_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let vm_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+
+    let cert_resp = client_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/vms/{vm_id}/cert"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_admin}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cert_resp.status(), StatusCode::OK);
+    let cert_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(cert_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    let wake_resp = client_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/vms/{vm_id}/wake"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_eng}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wake_resp.status(), StatusCode::OK);
+
+    let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client_addr = client_listener.local_addr().unwrap();
+    let client_task = tokio::spawn(async move {
+        let _ = axum::serve(client_listener, client_app).await;
+    });
+
+    let mtls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mtls_addr = mtls_listener.local_addr().unwrap();
+    let mtls_server = MtlsRelayServer::new(&ca, &["localhost"], mtls_app).unwrap();
+    let mtls_task = tokio::spawn(async move {
+        let _ = mtls_server.serve(mtls_listener).await;
+    });
+
+    let mut ca_reader = std::io::BufReader::new(cert_json["caCertPem"].as_str().unwrap().as_bytes());
+    let mut roots = RootCertStore::empty();
+    for c in rustls_pemfile::certs(&mut ca_reader) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let mut crt_reader = std::io::BufReader::new(cert_json["certPem"].as_str().unwrap().as_bytes());
+    let cert_chain: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut crt_reader).map(|c| c.unwrap()).collect();
+    let mut key_reader = std::io::BufReader::new(cert_json["keyPem"].as_str().unwrap().as_bytes());
+    let priv_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
+        .unwrap()
+        .expect("boat private key");
+    let cfg = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(cert_chain, priv_key)
+        .unwrap();
+    let connector = TlsConnector::from(Arc::new(cfg));
+    let tcp_boat = TcpStream::connect(mtls_addr).await.unwrap();
+    let tls_boat = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp_boat)
+        .await
+        .unwrap();
+    let boat_req = format!("wss://localhost:{}/v1/relay/boat/connect", mtls_addr.port())
+        .into_client_request()
+        .unwrap();
+    let (mut boat_ws, _) = tokio_tungstenite::client_async(boat_req, tls_boat)
+        .await
+        .unwrap();
+
+    let mut desk_req = format!("ws://127.0.0.1:{}/v1/relay/desktop/connect/{vm_id}", client_addr.port())
+        .into_client_request()
+        .unwrap();
+    desk_req.headers_mut().insert(
+        header::AUTHORIZATION,
+        axum::http::HeaderValue::from_str(&format!("Bearer {tok_eng}")).unwrap(),
+    );
+    let tcp_desk = TcpStream::connect(client_addr).await.unwrap();
+    let (mut desk_ws, _) = tokio_tungstenite::client_async(desk_req, tcp_desk)
+        .await
+        .unwrap();
+
+    // 1. Backdate activity by 30m and send HealthPing: must NOT bump `last_active_at`.
+    sqlx::query(
+        "UPDATE boat_vms SET last_active_at = now() - interval '30 minutes' WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .execute(tdb.admin_pool())
+    .await
+    .unwrap();
+
+    let ping_frame = RelayFrame::new(RelayChannel::HealthPing, b"ping".to_vec()).unwrap();
+    boat_ws
+        .send(Message::Binary(ping_frame.encode_bin().unwrap().into()))
+        .await
+        .unwrap();
+    let _ = loop {
+        match desk_ws.next().await.unwrap().unwrap() {
+            Message::Binary(b) => break RelayFrame::decode_bin(&b).unwrap(),
+            Message::Text(t) => break RelayFrame::decode_json(&t).unwrap(),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected msg on desktop: {other:?}"),
+        }
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let last_active_after_ping: OffsetDateTime = sqlx::query_scalar(
+        "SELECT last_active_at FROM boat_vms WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert!(
+        OffsetDateTime::now_utc() - last_active_after_ping > time::Duration::minutes(20),
+        "HealthPing improperly refreshed last_active_at: {last_active_after_ping}"
+    );
+
+    // 2. Send real workload frame (`SolidcraftIpc`): MUST refresh `last_active_at` so VM is NOT reaped.
+    let work_frame = RelayFrame::new(RelayChannel::SolidcraftIpc, br#"{"ping":1}"#.to_vec()).unwrap();
+    desk_ws
+        .send(Message::Binary(work_frame.encode_bin().unwrap().into()))
+        .await
+        .unwrap();
+    let _ = loop {
+        match boat_ws.next().await.unwrap().unwrap() {
+            Message::Binary(b) => break RelayFrame::decode_bin(&b).unwrap(),
+            Message::Text(t) => break RelayFrame::decode_json(&t).unwrap(),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected msg on boat: {other:?}"),
+        }
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let last_active_after_work: OffsetDateTime = sqlx::query_scalar(
+        "SELECT last_active_at FROM boat_vms WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert!(
+        OffsetDateTime::now_utc() - last_active_after_work < time::Duration::seconds(30),
+        "workload frame did not refresh last_active_at: {last_active_after_work}"
+    );
+    let reaped_active = reap_idle_vms(
+        &state.ctx.db,
+        &state.provisioner,
+        &state.meter_sink,
+        std::time::Duration::from_secs(900),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reaped_active, 0);
+
+    // 3. Backdate activity again and send HealthPing -> reaper must still stop the idle VM.
+    sqlx::query(
+        "UPDATE boat_vms SET last_active_at = now() - interval '30 minutes' WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .execute(tdb.admin_pool())
+    .await
+    .unwrap();
+    boat_ws
+        .send(Message::Binary(ping_frame.encode_bin().unwrap().into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let reaped_idle = reap_idle_vms(
+        &state.ctx.db,
+        &state.provisioner,
+        &state.meter_sink,
+        std::time::Duration::from_secs(900),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reaped_idle, 1);
+    let final_state: String = sqlx::query_scalar(
+        "SELECT state FROM boat_vms WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(final_state, "stopped");
+
+    let _ = desk_ws.close(None).await;
+    let _ = boat_ws.close(None).await;
+    mtls_task.abort();
+    client_task.abort();
+    tdb.cleanup().await;
+}

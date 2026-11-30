@@ -365,6 +365,12 @@ fn parse_enrollment_token(token: &str) -> Option<TenantId> {
     Some(TenantId(Uuid::try_parse(tenant_hex).ok()?))
 }
 
+/// Background `HealthPing` keepalives prove tunnel liveness (`touch_heartbeat`)
+/// without resetting `boat_vms.last_active_at`, so idle VMs still reap cleanly.
+fn should_touch_vm_activity(channel: RelayChannel) -> bool {
+    !matches!(channel, RelayChannel::HealthPing)
+}
+
 async fn touch_vm_activity(ctx: &AppCtx, tenant_id: TenantId, vm_id: Uuid) {
     if let Ok(mut tx) = ctx.db.tenant_tx(tenant_id).await {
         let _ = sqlx::query(
@@ -1223,7 +1229,7 @@ async fn handle_desktop_socket(
     let mut ping = tokio::time::interval(WS_PING_INTERVAL);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
-    let mut last_activity_touch = Instant::now();
+    let mut last_activity_touch: Option<Instant> = None;
     let mut last_rx = Instant::now();
     let mut rate = FrameRateLimiter::new(MAX_FRAMES_PER_MIN, MAX_BYTES_PER_MIN);
 
@@ -1254,9 +1260,10 @@ async fn handle_desktop_socket(
                         if let Ok(ch) = RelayFrame::validate_bin_header(&bytes) {
                             if matches!(ch, RelayChannel::HealthPing) {
                                 state.registry.touch_heartbeat(tenant_id, vm_id).await;
-                            }
-                            if last_activity_touch.elapsed() >= ACTIVITY_TOUCH_THROTTLE {
-                                last_activity_touch = Instant::now();
+                            } else if should_touch_vm_activity(ch)
+                                && last_activity_touch.is_none_or(|t| t.elapsed() >= ACTIVITY_TOUCH_THROTTLE)
+                            {
+                                last_activity_touch = Some(Instant::now());
                                 touch_vm_activity(&state.ctx, tenant_id, vm_id).await;
                             }
                             if !matches!(
@@ -1281,9 +1288,10 @@ async fn handle_desktop_socket(
                         if let Ok(frame) = RelayFrame::decode_json(&txt) {
                             if matches!(frame.channel, RelayChannel::HealthPing) {
                                 state.registry.touch_heartbeat(tenant_id, vm_id).await;
-                            }
-                            if last_activity_touch.elapsed() >= ACTIVITY_TOUCH_THROTTLE {
-                                last_activity_touch = Instant::now();
+                            } else if should_touch_vm_activity(frame.channel)
+                                && last_activity_touch.is_none_or(|t| t.elapsed() >= ACTIVITY_TOUCH_THROTTLE)
+                            {
+                                last_activity_touch = Some(Instant::now());
                                 touch_vm_activity(&state.ctx, tenant_id, vm_id).await;
                             }
                             if !matches!(
@@ -1458,7 +1466,7 @@ async fn handle_boat_socket(
     let mut ping = tokio::time::interval(WS_PING_INTERVAL);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
-    let mut last_activity_touch = Instant::now();
+    let mut last_activity_touch: Option<Instant> = None;
     let mut last_rx = Instant::now();
     let mut rate = FrameRateLimiter::new(MAX_FRAMES_PER_MIN, MAX_BYTES_PER_MIN);
 
@@ -1489,9 +1497,10 @@ async fn handle_boat_socket(
                         if let Ok(ch) = RelayFrame::validate_bin_header(&bytes) {
                             if matches!(ch, RelayChannel::HealthPing) {
                                 state.registry.touch_heartbeat(identity.tenant_id, identity.vm_id).await;
-                            }
-                            if last_activity_touch.elapsed() >= ACTIVITY_TOUCH_THROTTLE {
-                                last_activity_touch = Instant::now();
+                            } else if should_touch_vm_activity(ch)
+                                && last_activity_touch.is_none_or(|t| t.elapsed() >= ACTIVITY_TOUCH_THROTTLE)
+                            {
+                                last_activity_touch = Some(Instant::now());
                                 touch_vm_activity(&state.ctx, identity.tenant_id, identity.vm_id).await;
                             }
                             let _ = state
@@ -1510,9 +1519,10 @@ async fn handle_boat_socket(
                         if let Ok(frame) = RelayFrame::decode_json(&txt) {
                             if matches!(frame.channel, RelayChannel::HealthPing) {
                                 state.registry.touch_heartbeat(identity.tenant_id, identity.vm_id).await;
-                            }
-                            if last_activity_touch.elapsed() >= ACTIVITY_TOUCH_THROTTLE {
-                                last_activity_touch = Instant::now();
+                            } else if should_touch_vm_activity(frame.channel)
+                                && last_activity_touch.is_none_or(|t| t.elapsed() >= ACTIVITY_TOUCH_THROTTLE)
+                            {
+                                last_activity_touch = Some(Instant::now());
                                 touch_vm_activity(&state.ctx, identity.tenant_id, identity.vm_id).await;
                             }
                             let _ = state
@@ -1626,5 +1636,19 @@ mod tests {
         let mut b = FrameRateLimiter::new(100, 50);
         assert!(b.allow(30));
         assert!(!b.allow(21));
+    }
+
+    #[test]
+    fn health_ping_does_not_count_as_billable_vm_activity() {
+        assert!(!should_touch_vm_activity(RelayChannel::HealthPing));
+        for ch in [
+            RelayChannel::BackplaneChat,
+            RelayChannel::FileSync,
+            RelayChannel::KicadIpc,
+            RelayChannel::BuildLogs,
+            RelayChannel::SolidcraftIpc,
+        ] {
+            assert!(should_touch_vm_activity(ch), "{ch:?} should record activity");
+        }
     }
 }

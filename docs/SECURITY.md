@@ -337,7 +337,7 @@ No finding in this review breaks tenant isolation. No cross-tenant read or write
 
 - Desktop sign-in completes without a confirmation page; the login rate limiter is per process (F-23).
 - Container base images are pinned by tag, not digest (F-14).
-- The idle reaper ignores traffic on long sessions; the VM provisioner is a mock and nothing in this repository starts a real VM yet (F-19).
+- The VM provisioner is a mock and nothing in this repository starts a real cloud VM yet (F-19).
 - Organisation slugs that imitate another customer's name are not detected (reserved words are refused) (F-21).
 - The SAML verifier is hand-written and has had no independent review or fuzzing (§4).
 - Not exercised end to end against live AWS services: AWS SES send, live AWS KMS / RDS / `terraform apply` (local zero-AWS TLS mocks in `infra/docker/local/` exercise OIDC/PKCE, APNs + dead-token pruning, Stripe Checkout/Portal/webhooks, Gmail & Microsoft Graph OAuth/PKCE + DMARC sync, and Bridges HMAC); `terraform validate` and `helm template` were not run locally; CI workflow runners for `cargo deny`, `cargo audit`, and `trivy` run in GitHub Actions.
@@ -367,7 +367,7 @@ No finding in this review breaks tenant isolation. No cross-tenant read or write
 | F-16 | High | infra | Nothing sets the `bp_app` login password on RDS | Fixed, verified by review: `BP_APP_DB_PASSWORD` goes to the migrate task only |
 | F-17 | Med | infra | Compose gives the API MinIO root credentials; Helm NetworkPolicy allow-rules have no `from`; task role KMS/S3 permissions are unconditional | Fixed, verified by review |
 | F-18 | Low | infra | Edge forwards the client-supplied `X-Forwarded-For`; Terraform state holds DB passwords (needs an encrypted remote backend) | Edge now sets `X-Forwarded-For` itself: fixed. Remote encrypted state backend is an operator step (documented) |
-| F-19 | Low | relay | A stopped VM that dials in is flipped back to `running`; idle reaper ignores traffic on long sessions; mock provisioner and no-op meter are the defaults | Tunnel refused unless the VM is provisioning or running: fixed. Mock provisioner and no-op meter remain the defaults until bp-ent-api wires real ones: Open |
+| F-19 | Low | relay | A stopped VM that dials in is flipped back to `running`; idle reaper & heartbeat keepalives interacted with `last_active_at`; mock provisioner and no-op meter are the defaults | Tunnel refused unless the VM is provisioning or running, and workload traffic updates `last_active_at` while `HealthPing` keepalives no longer defeat `reap_idle_vms`: fixed (relay integration test). Mock provisioner and no-op meter remain the defaults until cloud provisioning is wired: Open |
 | F-20 | Low | orders | Outbound client for fixed provider hosts was not `https_only` | Fixed, verified by review: `https_only` in production; plain http only for a configured loopback test base (crate test) |
 | F-21 | Low | core | Tenants could register look-alike or reserved slugs | Reserved slugs (`admin`, `api`, `login`, …) are refused: fixed, verified by review. Look-alikes of another customer's name are not detected |
 | W-1 | Med | web | CSP allowed connections to any HTTPS host; two diverging nginx configs | Fixed, verified |
