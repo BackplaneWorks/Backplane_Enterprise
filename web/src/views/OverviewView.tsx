@@ -357,7 +357,7 @@ export const OverviewView: React.FC = () => {
               </Empty>
             ) : (
               <div>
-                {boards.map((b) => (
+                {boards.slice(0, 8).map((b) => (
                   <button
                     key={b.id}
                     type="button"
@@ -367,13 +367,20 @@ export const OverviewView: React.FC = () => {
                     <span className="grow">
                       <div className="cell-main">{b.name}</div>
                       <div className="cell-sub">
-                        {b.widthMm} × {b.heightMm} mm · {b.layerCount}L ·{' '}
+                        {b.widthMm > 0 && b.heightMm > 0 ? `${b.widthMm} × ${b.heightMm} mm · ` : ''}
+                        {b.layerCount}L ·{' '}
                         {b.revisions[0]?.tag ?? 'no revisions'}
                       </div>
                     </span>
                     <span className="arrow">→</span>
                   </button>
                 ))}
+                {boards.length > 8 && (
+                  <button type="button" className="item-link" onClick={() => navigate('codev')}>
+                    <span className="grow dim">and {boards.length - 8} more</span>
+                    <span className="arrow">All boards →</span>
+                  </button>
+                )}
               </div>
             )}
           </Panel>
