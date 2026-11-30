@@ -383,6 +383,9 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
     #[cfg(feature = "push")]
     m.routers.push(bp_ent_push::router(ctx.clone()));
 
+    #[cfg(feature = "workspace")]
+    m.routers.push(bp_ent_workspace::router(ctx.clone()));
+
     #[cfg(feature = "orders")]
     let orders = {
         let svc = bp_ent_orders::Svc::new(ctx.clone(), bp_ent_orders::OrdersConfig::from_env());

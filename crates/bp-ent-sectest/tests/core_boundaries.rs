@@ -202,9 +202,9 @@ async fn key_rows_are_tenant_scoped() {
 fn role_matrix_is_pinned() {
     use Permission::*;
     let expect: [(Role, &[Permission]); 4] = [
-        (Role::Engineer, &[PartsRead, PartsWrite, BoardsRead, BoardsComment, BoardsWrite, OrdersRead, OrdersWrite, VmUse, LlmUse]),
-        (Role::Librarian, &[PartsRead, PartsWrite, PartsRelease, BoardsRead, BoardsComment, VmUse, LlmUse]),
-        (Role::Purchasing, &[PartsRead, BoardsRead, BoardsComment, OrdersRead, OrdersWrite, OrdersApprove, MailManage]),
+        (Role::Engineer, &[PartsRead, PartsWrite, BoardsRead, BoardsComment, BoardsWrite, OrdersRead, OrdersWrite, VmUse, LlmUse, SecretsRead]),
+        (Role::Librarian, &[PartsRead, PartsWrite, PartsRelease, BoardsRead, BoardsComment, VmUse, LlmUse, SecretsRead]),
+        (Role::Purchasing, &[PartsRead, BoardsRead, BoardsComment, OrdersRead, OrdersWrite, OrdersApprove, MailManage, SecretsRead]),
         (Role::ExternalReviewer, &[BoardsRead, BoardsComment]),
     ];
     for (role, perms) in expect {
@@ -215,8 +215,8 @@ fn role_matrix_is_pinned() {
     for p in Permission::ALL {
         assert!(Role::OrgAdmin.has(p));
     }
-    // The guest role can never reach parts, orders, VMs, LLMs, mail, billing or admin.
-    for p in [PartsRead, PartsWrite, PartsRelease, BoardsWrite, OrdersRead, OrdersWrite, OrdersApprove, MailManage, BillingManage, VmUse, VmManage, LlmUse, AdminManage, AuditRead] {
+    // The guest role can never reach parts, orders, VMs, LLMs, mail, billing, admin, the vault or bots.
+    for p in [PartsRead, PartsWrite, PartsRelease, BoardsWrite, OrdersRead, OrdersWrite, OrdersApprove, MailManage, BillingManage, VmUse, VmManage, LlmUse, AdminManage, AuditRead, SecretsRead, SecretsManage, BotsManage] {
         assert!(!Role::ExternalReviewer.has(p), "external reviewer has {p:?}");
     }
     // Only admins approve their way into admin functions.

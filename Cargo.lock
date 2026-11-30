@@ -647,6 +647,7 @@ dependencies = [
  "bp-ent-orders",
  "bp-ent-push",
  "bp-ent-relay",
+ "bp-ent-workspace",
  "flate2",
  "http 1.5.0",
  "http-body-util",
@@ -883,6 +884,28 @@ dependencies = [
  "time",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "bp-ent-workspace"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bp-ent-core",
+ "hex",
+ "http 1.5.0",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -43,14 +43,14 @@ impl Role {
             Role::OrgAdmin => &Permission::ALL,
             Role::Engineer => &[
                 PartsRead, PartsWrite, BoardsRead, BoardsComment, BoardsWrite, OrdersRead,
-                OrdersWrite, VmUse, LlmUse,
+                OrdersWrite, VmUse, LlmUse, SecretsRead,
             ],
             Role::Librarian => &[
-                PartsRead, PartsWrite, PartsRelease, BoardsRead, BoardsComment, VmUse, LlmUse,
+                PartsRead, PartsWrite, PartsRelease, BoardsRead, BoardsComment, VmUse, LlmUse, SecretsRead,
             ],
             Role::Purchasing => &[
                 PartsRead, BoardsRead, BoardsComment, OrdersRead, OrdersWrite, OrdersApprove,
-                MailManage,
+                MailManage, SecretsRead,
             ],
             Role::ExternalReviewer => &[BoardsRead, BoardsComment],
         }
@@ -94,10 +94,17 @@ pub enum Permission {
     /// Users, roles, SSO, LLM policy, approval gates, key rotation.
     AdminManage,
     AuditRead,
+    /// Keep personal secrets in the vault and reveal the org secrets shared
+    /// with one's role.
+    SecretsRead,
+    /// Create, rotate, share and delete org secrets.
+    SecretsManage,
+    /// Publish and edit shared org bots.
+    BotsManage,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 16] = [
+    pub const ALL: [Permission; 19] = [
         Permission::PartsRead,
         Permission::PartsWrite,
         Permission::PartsRelease,
@@ -114,6 +121,9 @@ impl Permission {
         Permission::LlmUse,
         Permission::AdminManage,
         Permission::AuditRead,
+        Permission::SecretsRead,
+        Permission::SecretsManage,
+        Permission::BotsManage,
     ];
 
     /// The scope string used in tokens, e.g. `parts:read`.
@@ -135,6 +145,9 @@ impl Permission {
             Permission::LlmUse => "llm:use",
             Permission::AdminManage => "admin:manage",
             Permission::AuditRead => "audit:read",
+            Permission::SecretsRead => "secrets:read",
+            Permission::SecretsManage => "secrets:manage",
+            Permission::BotsManage => "bots:manage",
         }
     }
 
@@ -296,6 +309,8 @@ mod tests {
                 Permission::AuditRead,
                 Permission::BillingManage,
                 Permission::VmManage,
+                Permission::SecretsManage,
+                Permission::BotsManage,
             ] {
                 assert_eq!(r.has(p), admin, "{r:?} {p:?}");
             }
