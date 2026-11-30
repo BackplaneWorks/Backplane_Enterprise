@@ -190,6 +190,7 @@ pub async fn ensure_may_start(
 
 /// Stop one running VM for a guardrail reason, closing its billing interval
 /// at `now`. Returns whether it was stopped.
+#[allow(clippy::too_many_arguments)]
 async fn stop_for(
     db: &Db,
     tenant: TenantId,
