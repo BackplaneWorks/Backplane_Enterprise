@@ -290,3 +290,35 @@ async fn roles_and_tenants_are_kept_apart() {
     let shared_events: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'board.shared_externally'").fetch_one(h.db.admin_pool()).await.unwrap();
     assert_eq!(shared_events, 1);
 }
+
+#[tokio::test]
+async fn solidcraft_and_cad_artifacts_roundtrip() {
+    let h = harness!();
+    let t = h.db.tenant("acme").await;
+    let (_, eng) = h.user(t, Role::Engineer).await;
+    let board = h.board(&eng, "enclosure-cad").await;
+    let rev = h.revision(&eng, &board, "sc-1", json!({})).await;
+
+    for (kind, name, expected_ct, payload) in [
+        ("solidcraft", "housing.sc", "application/zip", b"PK-SOLIDCRAFT-DESIGN".to_vec()),
+        ("model_stl", "housing.stl", "model/stl", b"solid housing\nendsolid\n".to_vec()),
+        ("model_3mf", "housing.3mf", "model/3mf", b"PK-3MF-DATA".to_vec()),
+        ("model_iges", "housing.igs", "model/iges", b"IGES-START".to_vec()),
+        ("model_obj", "housing.obj", "model/obj", b"v 0 0 0\n".to_vec()),
+    ] {
+        let url = format!("/v1/boards/{board}/revisions/{rev}/artifacts/{kind}?name={name}");
+        let (s, _, _) = h.raw(Method::PUT, &url, &eng, expected_ct, payload.clone()).await;
+        assert_eq!(s, StatusCode::OK, "PUT {kind}");
+
+        let (s, headers, body) = h.raw(Method::GET, &url, &eng, "", vec![]).await;
+        assert_eq!(s, StatusCode::OK, "GET {kind}");
+        assert_eq!(body, payload, "payload mismatch for {kind}");
+        assert_eq!(headers[header::CONTENT_TYPE], expected_ct);
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.contains("default-src 'none'") && csp.contains("sandbox"));
+    }
+
+    let (s, list) = h.call(Method::GET, &format!("/v1/boards/{board}/revisions/{rev}/artifacts"), &eng, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 5);
+}
