@@ -18,6 +18,8 @@ const LIFECYCLE_TONE: Record<PartLifecycle, Tone> = {
 
 const LIFECYCLES: PartLifecycle[] = ['Draft', 'In Review', 'Released', 'Obsolete'];
 
+import { PartActions } from './library/PartActions';
+
 export const LibrarianView: React.FC = () => {
   const { principal, sandboxMode, parts, setParts, notify, recordAudit } = useSession();
   const [search, setSearch] = useState('');
@@ -559,6 +561,7 @@ export const LibrarianView: React.FC = () => {
                     </div>
                   </div>
                 )}
+                {canWrite && <PartActions key={selectedPart.id} part={selectedPart} onSelect={setSelectedPartId} />}
               </Panel>
 
               <div className="cols-2">

@@ -1347,3 +1347,9 @@ button.item-link:hover {
 .w-amount {
   width: 140px;
 }
+
+/* An edit form opened at the bottom of a panel. */
+.inset-form.top {
+  border-bottom: 0;
+  border-top: 1px solid var(--line);
+}

@@ -318,4 +318,52 @@ describe('live session', () => {
     expect(screen.getByText('#100')).toBeInTheDocument();
     expect(screen.queryByText('#199')).toBeNull();
   });
+
+  it('edits, clones and deletes a part; a Released part\u2019s change waits for approval', async () => {
+    const part = {
+      id: 'p-1', partNumber: 'IC-0001', mpn: 'STM32G431CBT6', manufacturer: 'ST', category: 'MCU', value: 'M4',
+      packageName: 'LQFP-48', lifecycle: 'Released', preferredByFab: false, fabStockQty: 0, unitPriceUsd: 4.2,
+      datasheetUrl: '', description: 'MCU', attributes: {}, whereUsed: [], updatedAt: '2026-11-29T10:00:00Z',
+    };
+    const calls: Array<{ method: string; path: string; body: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        const reply = (status: number, body: unknown) => ({ ok: status < 400, status, statusText: 'x', json: async () => body });
+        if (method === 'GET') {
+          if (path === '/v1/me') return reply(200, { ...base, role: 'librarian', permissions: ['parts:read', 'parts:write', 'parts:release'] });
+          if (path === '/v1/librarian/parts') return reply(200, [part]);
+          return reply(200, []);
+        }
+        calls.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        if (method === 'PUT') return reply(202, { status: 'pending_approval', requestId: 'ap-9' });
+        if (method === 'POST') return reply(201, { ...part, id: 'p-2', partNumber: 'IC-0002', lifecycle: 'Draft' });
+        return reply(204, undefined);
+      }),
+    );
+    window.history.replaceState(null, '', '/#/librarian');
+    render(<App />);
+    await screen.findByText('Edit');
+
+    fireEvent.click(screen.getByText('Edit'));
+    fireEvent.change(screen.getByDisplayValue('4.2'), { target: { value: '3.9' } });
+    fireEvent.click(screen.getByText('Save part'));
+    await waitFor(() => expect(screen.getByText(/waits for an approver before it takes effect/)).toBeInTheDocument());
+    expect(calls[0]).toEqual({ method: 'PUT', path: '/v1/librarian/parts/p-1', body: { value: 'M4', description: 'MCU', unitPriceUsd: 3.9, datasheetUrl: '' } });
+    // Not applied locally: the price on screen is still the stored one.
+    expect(screen.getByText('$4.20')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Clone'));
+    fireEvent.change(screen.getByLabelText('New internal part number'), { target: { value: 'IC-0002' } });
+    fireEvent.click(screen.getByText('Clone as Draft'));
+    await waitFor(() => expect(screen.getByText(/IC-0002 created from IC-0001/)).toBeInTheDocument());
+    expect(calls[1]).toEqual({ method: 'POST', path: '/v1/librarian/parts/p-1/clone', body: { partNumber: 'IC-0002' } });
+
+    fireEvent.click(screen.getByText('Delete'));
+    fireEvent.click(screen.getByText('Delete part'));
+    await waitFor(() => expect(calls.length).toBe(3));
+    expect(calls[2]).toMatchObject({ method: 'DELETE', path: '/v1/librarian/parts/p-2' });
+  });
 });
