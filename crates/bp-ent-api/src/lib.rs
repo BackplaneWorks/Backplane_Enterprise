@@ -59,7 +59,7 @@ pub struct Mounts {
 
 /// The routes this crate owns (auth, me, admin), without the feature crates.
 pub fn core_router(st: ApiState) -> Router {
-    let authed = with_auth(Router::new().merge(routes::me::router()).merge(routes::settings_backup::router()).merge(routes::admin::router()).with_state(st.clone()), &st.ctx);
+    let authed = with_auth(Router::new().merge(routes::me::router()).merge(routes::settings_backup::router()).merge(routes::account::router()).merge(routes::admin::router()).with_state(st.clone()), &st.ctx);
     Router::new().merge(routes::sso::router().with_state(st)).merge(authed)
 }
 
