@@ -67,6 +67,9 @@ case "${MODE}" in
   api)
     DISPLAY= npm run test:api
     ;;
+  security)
+    DISPLAY= npm run test:security
+    ;;
   browser)
     DISPLAY= npm run test:browser
     ;;
