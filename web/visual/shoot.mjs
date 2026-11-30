@@ -113,6 +113,8 @@ const chrome = spawn(
     '--hide-scrollbars',
     '--disable-extensions',
     '--disable-background-networking',
+    // Hosted CI runners restrict unprivileged user namespaces, which Chrome's sandbox needs.
+    ...(process.env.CI ? ['--no-sandbox'] : []),
     'about:blank',
   ],
   { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, DISPLAY: '' } },
