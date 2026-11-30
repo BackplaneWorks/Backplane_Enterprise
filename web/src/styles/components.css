@@ -1366,3 +1366,8 @@ button.item-link:hover {
     overflow-x: auto;
   }
 }
+
+/* A descriptive first cell (a file's kind) may wrap; identifiers still do not. */
+.tbl td > .cell-main.wrap {
+  white-space: normal;
+}

@@ -108,7 +108,6 @@ export const RevisionFiles: React.FC<RevisionFilesProps> = ({
                 <th>File</th>
                 <th>Name</th>
                 <th className="r">Size</th>
-                <th>SHA-256</th>
                 <th>Stored</th>
                 <th className="r">
                   <span className="sr-only">Download</span>
@@ -122,7 +121,7 @@ export const RevisionFiles: React.FC<RevisionFilesProps> = ({
                   .map((a) => (
                     <tr key={a.id}>
                       <td>
-                        <div className="cell-main">{artifactLabel(a.kind)}</div>
+                        <div className="cell-main wrap">{artifactLabel(a.kind)}</div>
                         <div className="cell-sub">{group}</div>
                       </td>
                       <td className="mono">
@@ -133,12 +132,12 @@ export const RevisionFiles: React.FC<RevisionFilesProps> = ({
                         ) : (
                           <span className="faint">—</span>
                         )}
+                        <div className="cell-sub" title={`SHA-256 ${a.sha256}`}>
+                          sha256 {a.sha256.slice(0, 12)}
+                        </div>
                       </td>
                       <td className="r num nowrap">{formatBytes(a.sizeBytes)}</td>
-                      <td className="mono faint" title={a.sha256}>
-                        {a.sha256.slice(0, 12)}
-                      </td>
-                      <td className="faint nowrap">{fmtTime(a.createdAt)}</td>
+                      <td className="dim nowrap">{fmtTime(a.createdAt)}</td>
                       <td className="r shrink">
                         {offline ? (
                           <Status tone="idle">demo</Status>
