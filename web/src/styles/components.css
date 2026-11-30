@@ -1263,3 +1263,10 @@ button.item-link:hover {
   max-height: min(66vh, 640px);
   min-height: 240px;
 }
+
+/* A row's identifier (part number, host name, secret name) stays whole: the table scrolls
+   sideways before a name is broken one syllable per line. */
+.tbl td.cell-main,
+.tbl td > .cell-main {
+  white-space: nowrap;
+}

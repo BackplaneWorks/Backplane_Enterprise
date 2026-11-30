@@ -668,3 +668,10 @@
     display: none;
   }
 }
+
+/* The current place is cut with an ellipsis when the bar runs out of room. */
+.crumbs b:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
