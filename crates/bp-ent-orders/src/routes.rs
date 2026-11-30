@@ -45,6 +45,7 @@ pub fn router(svc: Svc) -> Router {
         .route("/v1/mail/events/{id}/apply", post(apply_mail_event))
         .route("/v1/mail/orders/{id}/notify", post(notify_customer))
         .route("/v1/billing/summary", get(billing_summary))
+        .route("/v1/billing/status", get(billing_status))
         .route("/v1/billing/checkout", post(seats_checkout))
         .route("/v1/billing/portal", post(billing_portal))
         .route("/v1/billing/orders/{id}/checkout", post(order_checkout))
@@ -239,13 +240,23 @@ async fn billing_summary(State(svc): State<Svc>, who: Principal) -> Result<impl 
     Ok(Json(billing::summary(&svc, &who).await?))
 }
 
-#[derive(Deserialize)]
-struct SeatsInput {
-    seats: u32,
+async fn billing_status(State(svc): State<Svc>, who: Principal) -> Result<impl IntoResponse> {
+    Ok(Json(crate::dunning::status(&svc, &who).await?))
 }
 
-async fn seats_checkout(State(svc): State<Svc>, who: Principal, Json(input): Json<SeatsInput>) -> Result<impl IntoResponse> {
-    Ok(Json(billing::seats_checkout(&svc, &who, input.seats).await?))
+/// `{ "plan": "cloud_home_monthly" | "cloud_home_annual" | "enterprise", "seats": n }`.
+/// Without `plan` it is the Enterprise seat subscription (original shape).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckoutInput {
+    plan: Option<billing::Plan>,
+    seats: Option<u32>,
+}
+
+async fn seats_checkout(State(svc): State<Svc>, who: Principal, Json(input): Json<CheckoutInput>) -> Result<impl IntoResponse> {
+    let plan = input.plan.unwrap_or(billing::Plan::Enterprise);
+    let seats = input.seats.unwrap_or(1);
+    Ok(Json(billing::plan_checkout(&svc, &who, plan, seats).await?))
 }
 
 async fn billing_portal(State(svc): State<Svc>, who: Principal) -> Result<impl IntoResponse> {

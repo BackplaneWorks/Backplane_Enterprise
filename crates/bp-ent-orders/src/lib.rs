@@ -5,6 +5,7 @@
 //! - [`mail`]: Gmail / Microsoft Graph connectors, sanitiser, status parser.
 //! - [`mailbox`]: connecting mailboxes, syncing order mail, notifications.
 //! - [`stripe`], [`billing`]: checkout, billing portal, metering, webhooks.
+//! - [`dunning`]: entitlement, grace period and the read-only write guard.
 //! - [`routes`]: the Axum routes mounted by `bp-ent-api`.
 
 #![forbid(unsafe_code)]
@@ -13,6 +14,7 @@ pub mod billing;
 pub mod bom;
 pub mod config;
 pub mod documents;
+pub mod dunning;
 pub mod mail;
 pub mod mailbox;
 pub mod model;
@@ -61,6 +63,13 @@ impl Svc {
             .any(|b| b.is_some());
         let http = net::client_with_ca(!overridden, ctx.config.http_extra_ca_cert_file.as_deref());
         Self { ctx, cfg: Arc::new(cfg), http, stripe }
+    }
+
+    /// Billing is enforced (read-only dunning, paid-compute gate) only on a
+    /// server that bills through Stripe. A self-hosted install without
+    /// Stripe keys is never locked.
+    pub fn billing_enforced(&self) -> bool {
+        self.stripe.is_some() && self.cfg.stripe_webhook_secret.is_some() && !self.cfg.billing_enforcement_disabled
     }
 }
 

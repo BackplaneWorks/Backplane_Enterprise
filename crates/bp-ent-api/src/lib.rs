@@ -55,6 +55,9 @@ pub fn migrators() -> Vec<Migrator> {
 #[derive(Default)]
 pub struct Mounts {
     pub routers: Vec<Router>,
+    /// Layers over every API route (core and feature crates), applied in
+    /// order, e.g. the billing read-only write guard.
+    pub guards: Vec<Box<dyn FnOnce(Router) -> Router + Send>>,
 }
 
 /// The routes this crate owns (auth, me, admin), without the feature crates.
@@ -69,6 +72,10 @@ pub fn app(st: ApiState, mounts: Mounts) -> Router {
     let mut api = core_router(st.clone());
     for r in mounts.routers {
         api = api.merge(r);
+    }
+    // After every route is merged, so a guard sees the whole API.
+    for g in mounts.guards {
+        api = g(api);
     }
     let api = api
         .route("/healthz", get(|| async { "ok" }))
