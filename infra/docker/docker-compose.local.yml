@@ -5,6 +5,10 @@ services:
       dockerfile: Dockerfile.local-services
     restart: unless-stopped
     command: ["python3", "/opt/bp-local/mock_apns.py"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "${BIND_HOST:-127.0.0.1}:${MOCK_APNS_PORT:-8099}:8099"
     networks:
@@ -21,6 +25,10 @@ services:
       dockerfile: Dockerfile.local-services
     restart: unless-stopped
     command: ["python3", "/opt/bp-local/local_oidc.py"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       OIDC_ISSUER: https://local-oidc:8444
       OIDC_BROWSER_ORIGIN: https://localhost:8444
@@ -38,6 +46,34 @@ services:
       timeout: 3s
       retries: 10
 
+  mock-stripe:
+    build:
+      context: ./local
+      dockerfile: Dockerfile.local-services
+    restart: unless-stopped
+    depends_on:
+      local-oidc:
+        condition: service_healthy
+    command: ["python3", "/opt/bp-local/mock_stripe.py"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      MOCK_STRIPE_KEY: ${STRIPE_SECRET_KEY:-sk_test_bp_local_only}
+      BP_PUBLIC_ORIGIN: http://localhost:8080
+    volumes:
+      - local_oidc_ca:/etc/local-oidc-ca
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${MOCK_STRIPE_PORT:-8445}:8445"
+    networks:
+      - bp_internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsSk https://127.0.0.1:8445/healthz >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   app:
     depends_on:
       migrate:
@@ -50,6 +86,8 @@ services:
         condition: service_healthy
       local-oidc:
         condition: service_healthy
+      mock-stripe:
+        condition: service_healthy
     environment:
       BP_PUBLIC_ORIGIN: http://localhost:8080
       BP_API_BASE_URL: http://localhost:8080
@@ -59,6 +97,13 @@ services:
       BP_EXTRA_CA_CERT_FILE: /etc/local-oidc-ca/ca.crt
       BP_APNS_MOCK_URL: http://mock-apns:8099
       BP_RELAY_MTLS_HOST: app,localhost
+      STRIPE_API_BASE: https://mock-stripe:8445
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-sk_test_bp_local_only}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-whsec_bp_local_test_secret}
+      STRIPE_SEAT_PRICE_ID: ${STRIPE_SEAT_PRICE_ID:-price_seat_local}
+      STRIPE_VM_PRICE_ID: ${STRIPE_VM_PRICE_ID:-price_vm_local}
+      BP_SEAT_PRICE_CENTS: ${BP_SEAT_PRICE_CENTS:-4900}
+      BP_VM_HOUR_PRICE_CENTS: ${BP_VM_HOUR_PRICE_CENTS:-150}
     volumes:
       - boat_ca:/etc/backplane-boat-ca:ro
       - local_oidc_ca:/etc/local-oidc-ca:ro

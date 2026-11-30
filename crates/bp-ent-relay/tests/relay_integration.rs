@@ -962,3 +962,199 @@ async fn relay_enforces_per_user_isolation_surface_separation_and_far_ws_bridgin
     let _ = std::fs::remove_dir_all(&tmp_dir);
     tdb.cleanup().await;
 }
+
+#[tokio::test]
+async fn solidcraft_ipc_channel_round_trips_through_relay() {
+    use bp_ent_relay::{
+        client_router_with_state, mtls_router_with_state, MtlsRelayServer, RelayChannel, RelayFrame,
+    };
+    use futures::{SinkExt, StreamExt};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use rustls::{ClientConfig, RootCertStore};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsConnector;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+
+    let tenant = tdb.tenant("sc-relay-org").await;
+    let admin = tdb.user(tenant, Role::OrgAdmin).await;
+    let eng = tdb.user(tenant, Role::Engineer).await;
+    let tok_admin = tdb.token(&admin, AuthKind::UserToken).await;
+    let tok_eng = tdb.token(&eng, AuthKind::UserToken).await;
+
+    let (state, _sink, ca) = test_state(&tdb);
+    let client_app = client_router_with_state(state.clone());
+    let mtls_app = mtls_router_with_state(state);
+
+    let created_resp = client_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_admin}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "sc-boat",
+                        "assignedUserId": eng.user_id.0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created_resp.status(), StatusCode::OK);
+    let created: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(created_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let vm_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+
+    let cert_resp = client_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/vms/{vm_id}/cert"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_admin}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cert_resp.status(), StatusCode::OK);
+    let cert_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(cert_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    let wake_resp = client_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/vms/{vm_id}/wake"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_eng}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wake_resp.status(), StatusCode::OK);
+
+    let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client_addr = client_listener.local_addr().unwrap();
+    let client_task = tokio::spawn(async move {
+        let _ = axum::serve(client_listener, client_app).await;
+    });
+
+    let mtls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mtls_addr = mtls_listener.local_addr().unwrap();
+    let mtls_server = MtlsRelayServer::new(&ca, &["localhost"], mtls_app).unwrap();
+    let mtls_task = tokio::spawn(async move {
+        let _ = mtls_server.serve(mtls_listener).await;
+    });
+
+    // Connect Boat WS over mTLS.
+    let mut ca_reader = std::io::BufReader::new(cert_json["caCertPem"].as_str().unwrap().as_bytes());
+    let mut roots = RootCertStore::empty();
+    for c in rustls_pemfile::certs(&mut ca_reader) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let mut crt_reader = std::io::BufReader::new(cert_json["certPem"].as_str().unwrap().as_bytes());
+    let cert_chain: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut crt_reader).map(|c| c.unwrap()).collect();
+    let mut key_reader = std::io::BufReader::new(cert_json["keyPem"].as_str().unwrap().as_bytes());
+    let priv_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
+        .unwrap()
+        .expect("boat private key");
+    let cfg = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(cert_chain, priv_key)
+        .unwrap();
+    let connector = TlsConnector::from(Arc::new(cfg));
+    let tcp_boat = TcpStream::connect(mtls_addr).await.unwrap();
+    let tls_boat = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp_boat)
+        .await
+        .unwrap();
+    let boat_req = format!("wss://localhost:{}/v1/relay/boat/connect", mtls_addr.port())
+        .into_client_request()
+        .unwrap();
+    let (mut boat_ws, _) = tokio_tungstenite::client_async(boat_req, tls_boat)
+        .await
+        .unwrap();
+
+    // Connect Desktop WS with eng's Bearer token.
+    let mut desk_req = format!("ws://127.0.0.1:{}/v1/relay/desktop/connect/{vm_id}", client_addr.port())
+        .into_client_request()
+        .unwrap();
+    desk_req.headers_mut().insert(
+        header::AUTHORIZATION,
+        axum::http::HeaderValue::from_str(&format!("Bearer {tok_eng}")).unwrap(),
+    );
+    let tcp_desk = TcpStream::connect(client_addr).await.unwrap();
+    let (mut desk_ws, _) = tokio_tungstenite::client_async(desk_req, tcp_desk)
+        .await
+        .unwrap();
+
+    // 1. JSON SolidcraftIpc frame: Desktop -> Relay -> Boat.
+    let req_frame = RelayFrame::new(
+        RelayChannel::SolidcraftIpc,
+        br#"{"jsonrpc":"2.0","id":1,"method":"solidcraft.execute","params":{"part":"housing.sc"}}"#.to_vec(),
+    )
+    .unwrap();
+    desk_ws
+        .send(Message::Text(req_frame.encode_json().unwrap().into()))
+        .await
+        .unwrap();
+
+    let boat_got = loop {
+        match boat_ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => break RelayFrame::decode_json(&t).unwrap(),
+            Message::Binary(b) => break RelayFrame::decode_bin(&b).unwrap(),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected ws msg on boat: {other:?}"),
+        }
+    };
+    assert_eq!(boat_got, req_frame);
+
+    // 2. Binary SolidcraftIpc frame: Boat -> Relay -> Desktop.
+    let rep_frame = RelayFrame::new(
+        RelayChannel::SolidcraftIpc,
+        br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true,"bodies":1}}"#.to_vec(),
+    )
+    .unwrap();
+    boat_ws
+        .send(Message::Binary(rep_frame.encode_bin().unwrap().into()))
+        .await
+        .unwrap();
+
+    let desk_got = loop {
+        match desk_ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => break RelayFrame::decode_json(&t).unwrap(),
+            Message::Binary(b) => break RelayFrame::decode_bin(&b).unwrap(),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected ws msg on desktop: {other:?}"),
+        }
+    };
+    assert_eq!(desk_got, rep_frame);
+
+    let _ = desk_ws.close(None).await;
+    let _ = boat_ws.close(None).await;
+    mtls_task.abort();
+    client_task.abort();
+    tdb.cleanup().await;
+}

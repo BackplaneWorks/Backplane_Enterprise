@@ -51,10 +51,11 @@ for _ in $(seq 1 60); do
 done
 curl -fsS http://127.0.0.1:8080/readyz >/dev/null
 
-echo "Waiting for mock-apns and local-oidc..."
+echo "Waiting for mock-apns, local-oidc, and mock-stripe..."
 for _ in $(seq 1 30); do
   if curl -fsS http://127.0.0.1:8099/healthz >/dev/null 2>&1 \
-     && curl -fsSk https://127.0.0.1:8444/healthz >/dev/null 2>&1; then
+     && curl -fsSk https://127.0.0.1:8444/healthz >/dev/null 2>&1 \
+     && curl -fsSk https://127.0.0.1:8445/healthz >/dev/null 2>&1; then
     break
   fi
   sleep 1
@@ -162,6 +163,9 @@ tok_acme_ext="$(issue_tok acme ext@acme.test local-qa-ext)"
 tok_beta_admin="$(issue_tok beta admin@beta.test local-qa-beta-admin)"
 
 TOKENS_FILE="${LOCAL_DIR}/tokens.json"
+ENV_OUT_FILE="${LOCAL_DIR}/e2e.env"
+ADMIN_SESSION_COOKIE="$(awk '$6=="bpe_session" {print $7; exit}' "${COOKIE_JAR}")"
+STRIPE_WHSEC="${STRIPE_WEBHOOK_SECRET:-whsec_bp_local_test_secret}"
 (
   umask 077
   jq -n \
@@ -169,6 +173,7 @@ TOKENS_FILE="${LOCAL_DIR}/tokens.json"
     --arg oidcUrl "https://localhost:8444" \
     --arg oidcCaCert "${CA_CERT}" \
     --arg mockApnsUrl "http://127.0.0.1:8099" \
+    --arg mockStripeUrl "https://localhost:8445" \
     --arg acme_admin "${tok_acme_admin}" \
     --arg acme_eng "${tok_acme_eng}" \
     --arg acme_lib "${tok_acme_lib}" \
@@ -180,6 +185,7 @@ TOKENS_FILE="${LOCAL_DIR}/tokens.json"
       oidcUrl: $oidcUrl,
       oidcCaCert: $oidcCaCert,
       mockApnsUrl: $mockApnsUrl,
+      mockStripeUrl: $mockStripeUrl,
       acme: {
         org_admin: $acme_admin,
         engineer: $acme_eng,
@@ -191,11 +197,26 @@ TOKENS_FILE="${LOCAL_DIR}/tokens.json"
         org_admin: $beta_admin
       }
     }' > "${TOKENS_FILE}"
+
+  {
+    printf 'export BP_BASE_URL=%q\n' "http://127.0.0.1:8080"
+    printf 'export BP_ADMIN_TOKEN=%q\n' "${tok_acme_admin}"
+    printf 'export BP_ENGINEER_TOKEN=%q\n' "${tok_acme_eng}"
+    printf 'export BP_LIBRARIAN_TOKEN=%q\n' "${tok_acme_lib}"
+    printf 'export BP_PURCHASING_TOKEN=%q\n' "${tok_acme_buyer}"
+    printf 'export BP_REVIEWER_TOKEN=%q\n' "${tok_acme_ext}"
+    printf 'export BP_TENANT_B_TOKEN=%q\n' "${tok_beta_admin}"
+    printf 'export BP_SESSION_COOKIE=%q\n' "${ADMIN_SESSION_COOKIE}"
+    printf 'export BP_OIDC_CA_CERT=%q\n' "${CA_CERT}"
+    printf 'export BP_STRIPE_WEBHOOK_SECRET=%q\n' "${STRIPE_WHSEC}"
+  } > "${ENV_OUT_FILE}"
 )
-chmod 0600 "${TOKENS_FILE}"
+chmod 0600 "${TOKENS_FILE}" "${ENV_OUT_FILE}"
 
 echo "Local Backplane Enterprise stack ready:"
 echo "  Portal/API:   http://localhost:8080"
 echo "  Local OIDC:   https://localhost:8444 (CA: ${CA_CERT})"
 echo "  Mock APNs:    http://127.0.0.1:8099"
+echo "  Mock Stripe:  https://localhost:8445 (CA: ${CA_CERT})"
 echo "  Tokens file:  ${TOKENS_FILE} (mode 0600)"
+echo "  E2E env file: ${ENV_OUT_FILE} (mode 0600)"

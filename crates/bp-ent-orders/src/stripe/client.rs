@@ -83,6 +83,16 @@ impl StripeClient {
     /// `base` is configuration, not request data. Anything but https is
     /// refused unless it is a loopback address (tests, stripe-mock).
     pub fn with_base(key: Secret<String>, base: &str) -> Result<Self, StripeError> {
+        Self::with_base_and_ca(key, base, None)
+    }
+
+    /// Same as [`Self::with_base`], optionally trusting additional root CA(s)
+    /// from a PEM bundle (e.g. a local HTTPS stripe mock or corporate CA).
+    pub fn with_base_and_ca(
+        key: Secret<String>,
+        base: &str,
+        extra_ca_pem_path: Option<&str>,
+    ) -> Result<Self, StripeError> {
         let url = url::Url::parse(base).map_err(|_| StripeError::NotConfigured)?;
         let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
         if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
@@ -91,14 +101,24 @@ impl StripeClient {
         if key.expose().is_empty() {
             return Err(StripeError::NotConfigured);
         }
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(5))
             .https_only(!loopback)
-            .user_agent("backplane-enterprise")
-            .build()
-            .map_err(|_| StripeError::Transport)?;
+            .user_agent("backplane-enterprise");
+        if let Some(path) = extra_ca_pem_path {
+            let pem = std::fs::read(path).map_err(|_| StripeError::NotConfigured)?;
+            let certs =
+                reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| StripeError::NotConfigured)?;
+            if certs.is_empty() {
+                return Err(StripeError::NotConfigured);
+            }
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let http = builder.build().map_err(|_| StripeError::Transport)?;
         Ok(Self { http, base: base.trim_end_matches('/').to_string(), key })
     }
 
@@ -306,6 +326,8 @@ mod tests {
         assert!(StripeClient::with_base(Secret::new(String::new()), STRIPE_API_BASE).is_err());
         assert!(StripeClient::with_base(key(), "http://127.0.0.1:12111").is_ok());
         assert!(StripeClient::new(key()).is_ok());
+        assert!(StripeClient::with_base_and_ca(key(), STRIPE_API_BASE, Some("/nonexistent/ca.pem")).is_err());
+        assert!(StripeClient::with_base_and_ca(key(), STRIPE_API_BASE, None).is_ok());
     }
 
     #[test]

@@ -576,7 +576,10 @@ async fn approval_queue_over_http() {
     tx.commit().await.unwrap();
     let bp_ent_core::policy::Approval::Pending { request_id } = a else { panic!("{a:?}") };
 
-    // Engineers are not approvers of anything: no queue for them.
+    // Engineers are not approvers of anything: no queue for them, and /v1/me reports it accurately.
+    assert_eq!(h.call(Method::GET, "/v1/me", Cred::Cookie(&eng), None).await.1["canViewApprovals"], false);
+    assert_eq!(h.call(Method::GET, "/v1/me", Cred::Cookie(&buyer), None).await.1["canViewApprovals"], true);
+    assert_eq!(h.call(Method::GET, "/v1/me", Cred::Cookie(&admin), None).await.1["canViewApprovals"], true);
     assert_eq!(h.call(Method::GET, "/v1/admin/approvals", Cred::Cookie(&eng), None).await.0, StatusCode::FORBIDDEN);
     // Purchasing sees the order request and may decide it.
     let (s, q, _) = h.call(Method::GET, "/v1/admin/approvals", Cred::Cookie(&buyer), None).await;

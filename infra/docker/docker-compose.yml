@@ -156,6 +156,7 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY}
       STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_API_BASE: ${STRIPE_API_BASE:-}
       STRIPE_SEAT_PRICE_ID: ${STRIPE_SEAT_PRICE_ID:-}
       STRIPE_VM_PRICE_ID: ${STRIPE_VM_PRICE_ID:-}
       STRIPE_VM_METER_EVENT: ${STRIPE_VM_METER_EVENT:-boat_vm_minutes}
@@ -174,6 +175,10 @@ services:
     ports:
       - "${BIND_HOST:-127.0.0.1}:${WEB_PORT:-8080}:8080"
       - "${BIND_HOST:-127.0.0.1}:${RELAY_MTLS_PORT:-8493}:8443"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     networks:
       - bp_internal
     healthcheck:

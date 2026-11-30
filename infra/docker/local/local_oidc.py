@@ -64,7 +64,15 @@ def ensure_pki() -> tuple[Path, Path, Path, str, str]:
     srv_crt = CA_DIR / "server.crt"
     rsa_key = CA_DIR / "oidc-rsa.pem"
 
-    if not ca_crt.exists() or not ca_key.exists():
+    ca_needs_gen = not ca_crt.exists() or not ca_key.exists()
+    if not ca_needs_gen:
+        txt = run_openssl(["x509", "-in", str(ca_crt), "-noout", "-text"]).decode("utf-8", errors="replace")
+        if "Certificate Sign" not in txt:
+            ca_needs_gen = True
+            srv_crt.unlink(missing_ok=True)
+            (CA_DIR / "stripe.crt").unlink(missing_ok=True)
+
+    if ca_needs_gen:
         run_openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(ca_key)])
         os.chmod(ca_key, 0o600)
         run_openssl(
@@ -79,6 +87,12 @@ def ensure_pki() -> tuple[Path, Path, Path, str, str]:
                 str(ca_key),
                 "-subj",
                 "/O=Backplane Local Test/CN=Backplane Local OIDC CA",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+                "-addext",
+                "subjectKeyIdentifier=hash",
                 "-out",
                 str(ca_crt),
             ]

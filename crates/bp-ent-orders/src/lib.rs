@@ -42,7 +42,11 @@ impl Svc {
     pub fn new(ctx: AppCtx, cfg: OrdersConfig) -> Self {
         let stripe = cfg.stripe_secret_key.clone().and_then(|key| {
             let base = cfg.stripe_api_base.as_deref().unwrap_or(stripe::client::STRIPE_API_BASE);
-            match stripe::client::StripeClient::with_base(key, base) {
+            match stripe::client::StripeClient::with_base_and_ca(
+                key,
+                base,
+                ctx.config.http_extra_ca_cert_file.as_deref(),
+            ) {
                 Ok(c) => Some(c),
                 Err(_) => {
                     tracing::error!("Stripe is configured with an invalid API base; billing is disabled");

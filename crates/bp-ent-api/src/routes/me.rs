@@ -39,6 +39,8 @@ struct MeOut {
     /// What this credential can actually do: role ∩ scopes. The portal
     /// renders from this; the server enforces it on every route regardless.
     permissions: Vec<Permission>,
+    /// True if this principal can query `/v1/admin/approvals` without 403.
+    can_view_approvals: bool,
 }
 
 pub fn auth_kind_str(k: AuthKind) -> &'static str {
@@ -56,6 +58,16 @@ async fn me(State(st): State<ApiState>, p: Principal) -> Result<Json<MeOut>> {
         .bind(p.user_id.0)
         .fetch_one(&mut *tx)
         .await?;
+    let can_view_approvals = if p.auth == AuthKind::DeviceToken {
+        false
+    } else if p.can(Permission::AdminManage) {
+        true
+    } else {
+        let (_, gates) = policy::load(&mut tx, p.tenant_id).await?;
+        policy::ApprovalGates::GATES
+            .iter()
+            .any(|g| gates.rule(g).map(|r| r.approvers.contains(&p.role)).unwrap_or(false))
+    };
     Ok(Json(MeOut {
         tenant_id: p.tenant_id,
         tenant_slug: r.get("slug"),
@@ -67,6 +79,7 @@ async fn me(State(st): State<ApiState>, p: Principal) -> Result<Json<MeOut>> {
         auth_kind: auth_kind_str(p.auth),
         scopes: p.scopes.to_strings(),
         permissions: Permission::ALL.into_iter().filter(|x| p.can(*x)).collect(),
+        can_view_approvals,
     }))
 }
 
