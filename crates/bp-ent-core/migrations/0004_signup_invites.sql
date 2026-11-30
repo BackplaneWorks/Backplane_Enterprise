@@ -6,13 +6,13 @@ ALTER TABLE tenants ADD COLUMN edition text NOT NULL DEFAULT 'enterprise'
 
 -- ------------------------------------------------------- signup_states
 -- In-flight social sign-ups / sign-ins (<= 15 minutes, single use). There is
--- no tenant yet, so each flow gets a fresh random `tenant_id` that is part of
--- its state value (`<tenant_id>.<secret>`): the row is only reachable inside
--- a transaction for that id, like every other tenant table, and a sign-up
--- that creates a workspace uses that id for it. No foreign key to tenants:
--- the workspace does not exist yet (and for a sign-in never will).
+-- no tenant yet, so every flow lives in one fixed platform scope: tenant_id
+-- is the nil UUID, a value no real tenant can have (ids are random v4), under
+-- the usual tenant_isolation policy. A row is found only by the SHA-256 of
+-- its unguessable state value and holds no customer data beyond what the
+-- person typed into the sign-up form.
 CREATE TABLE signup_states (
-  tenant_id          uuid NOT NULL,
+  tenant_id          uuid NOT NULL CHECK (tenant_id = '00000000-0000-0000-0000-000000000000'),
   state_hash         bytea PRIMARY KEY CHECK (octet_length(state_hash) = 32),
   provider           text NOT NULL CHECK (provider IN ('google', 'github')),
   pkce_verifier      text NOT NULL CHECK (length(pkce_verifier) BETWEEN 43 AND 128),
@@ -22,19 +22,12 @@ CREATE TABLE signup_states (
   created_at         timestamptz NOT NULL DEFAULT now(),
   CHECK (expires_at <= created_at + interval '15 minutes')
 );
+CREATE INDEX signup_states_expiry ON signup_states (expires_at);
 ALTER TABLE signup_states ENABLE ROW LEVEL SECURITY;
 ALTER TABLE signup_states FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON signup_states
   USING (tenant_id = bp_tenant()) WITH CHECK (tenant_id = bp_tenant());
 GRANT SELECT, INSERT, DELETE ON signup_states TO bp_app;
-CREATE INDEX signup_states_expiry ON signup_states (expires_at);
-
--- Abandoned flows belong to no tenant the purge job visits; an expired row
--- is worthless (its verifier and nonce are dead and intent holds no secret),
--- so any session may see and delete it (policies are OR-ed; a DELETE needs
--- the row visible to SELECT too).
-CREATE POLICY signup_states_expired_read ON signup_states FOR SELECT USING (expires_at < now());
-CREATE POLICY signup_states_purge_expired ON signup_states FOR DELETE USING (expires_at < now());
 
 -- --------------------------------------------------- social_identities
 -- Which workspaces a Google / GitHub account belongs to, so a returning

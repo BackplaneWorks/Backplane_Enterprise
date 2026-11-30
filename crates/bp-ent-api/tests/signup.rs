@@ -192,6 +192,7 @@ async fn signup_login_desktop_and_invitations() {
     assert_eq!(s, StatusCode::CREATED, "{inv}");
     assert_eq!(inv["status"], "pending");
     assert_eq!(inv["emailSent"], true);
+    assert!(inv["userId"].as_str().is_some());
     let accept = inv["acceptUrl"].as_str().unwrap().to_string();
     {
         let sent = h.mail.0.lock().unwrap();

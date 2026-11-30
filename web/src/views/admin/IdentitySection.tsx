@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { apiRequest } from '../../api/client';
 import { api } from '../../api/endpoints';
 import { Empty, Panel, Status } from '../../components/ui';
 import { useSession } from '../../context/SessionContext';
@@ -48,19 +49,46 @@ export const IdentitySection: React.FC = () => {
     if (!email) return;
     setBusy(true);
     try {
-      const created: OrgUser = sandboxMode
-        ? {
-            id: `user-${Date.now().toString(36)}`,
-            email,
-            displayName: inviteName.trim(),
-            role: inviteRole,
-            status: 'invited',
-            lastLoginAt: null,
+      if (sandboxMode) {
+        const created: OrgUser = {
+          id: `user-${Date.now().toString(36)}`,
+          email,
+          displayName: inviteName.trim(),
+          role: inviteRole,
+          status: 'invited',
+          lastLoginAt: null,
+        };
+        setUsers((prev) => [...prev, created]);
+        recordAudit('user.invited', created.email);
+        notify('success', `${created.email} invited.`);
+      } else {
+        // A single-use, 7-day link is e-mailed; the member is pre-provisioned
+        // so org SSO with the same address works too.
+        const inv = await apiRequest<{ userId: string; email: string; acceptUrl: string; emailSent: boolean }>('/v1/admin/invitations', {
+          method: 'POST',
+          body: { email, role: inviteRole },
+        });
+        const created: OrgUser = { id: inv.userId, email: inv.email, displayName: '', role: inviteRole, status: 'invited', lastLoginAt: null };
+        setUsers((prev) => [...prev.filter((u) => u.id !== created.id), created]);
+        recordAudit('invitation.created', inv.email);
+        if (inv.emailSent) {
+          notify('success', `Invitation e-mailed to ${inv.email}.`);
+        } else {
+          let copied = false;
+          try {
+            await navigator.clipboard.writeText(inv.acceptUrl);
+            copied = true;
+          } catch {
+            copied = false;
           }
-        : await api.inviteUser({ email, displayName: inviteName.trim(), role: inviteRole });
-      setUsers((prev) => [...prev, created]);
-      recordAudit('user.invited', created.email);
-      notify('success', `${created.email} invited. They become active on their first SSO sign-in.`);
+          notify(
+            'success',
+            copied
+              ? `Invitation created for ${inv.email}; e-mail is not set up, so the link was copied to your clipboard.`
+              : `Invitation created for ${inv.email}; e-mail is not set up. Share this link: ${inv.acceptUrl}`,
+          );
+        }
+      }
       setInviteEmail('');
       setInviteName('');
       setInviting(false);

@@ -67,6 +67,8 @@ struct InvitationOut {
 struct CreatedOut {
     #[serde(flatten)]
     invitation: InvitationOut,
+    /// The pre-provisioned (`invited`) member.
+    user_id: Uuid,
     /// The link, for the admin to share by hand if mail is not set up.
     accept_url: String,
     email_sent: bool,
@@ -146,14 +148,19 @@ async fn create(State(st): State<ApiState>, p: Principal, Json(req): Json<Create
     .bind(INVITE_TTL_DAYS as i32)
     .fetch_one(&mut *tx)
     .await?;
-    // Pre-provision the member so org SSO also recognises them.
-    sqlx::query("INSERT INTO users (id, tenant_id, email, role, status) VALUES ($1, $2, $3, $4, 'invited') ON CONFLICT (tenant_id, email) DO UPDATE SET role = EXCLUDED.role WHERE users.status = 'invited'")
-        .bind(Uuid::new_v4())
-        .bind(tenant.0)
-        .bind(&email)
-        .bind(req.role.as_str())
-        .execute(&mut *tx)
-        .await?;
+    // Pre-provision the member so org SSO also recognises them (only an
+    // `invited` or absent row reaches this point).
+    let user_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (id, tenant_id, email, role, status) VALUES ($1, $2, $3, $4, 'invited') \
+         ON CONFLICT (tenant_id, email) DO UPDATE SET role = EXCLUDED.role WHERE users.status = 'invited' RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant.0)
+    .bind(&email)
+    .bind(req.role.as_str())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Error::conflict("this address is already a member"))?;
     let org: String = sqlx::query_scalar("SELECT name FROM tenants WHERE id = $1").bind(tenant.0).fetch_one(&mut *tx).await?;
     let inviter: String = sqlx::query_scalar("SELECT CASE WHEN name = '' THEN email ELSE name END FROM users WHERE tenant_id = $1 AND id = $2")
         .bind(tenant.0)
@@ -173,7 +180,7 @@ async fn create(State(st): State<ApiState>, p: Principal, Json(req): Json<Create
             false
         }
     };
-    Ok((StatusCode::CREATED, Json(CreatedOut { invitation: out(&row), accept_url: url.into(), email_sent })))
+    Ok((StatusCode::CREATED, Json(CreatedOut { invitation: out(&row), user_id, accept_url: url.into(), email_sent })))
 }
 
 async fn list(State(st): State<ApiState>, p: Principal) -> Result<Json<Vec<InvitationOut>>> {

@@ -14,7 +14,7 @@
 //!
 //! Security: the state value is single use, expires in 10 minutes, and must
 //! come back to the browser that started the flow (a `__Host-` cookie holds
-//! its secret half). Only provider-verified e-mail addresses are accepted.
+//! the same value). Only provider-verified e-mail addresses are accepted.
 //! Every entry point is rate limited per client IP. Tokens, codes and
 //! addresses are never logged.
 
@@ -38,6 +38,8 @@ const DESKTOP_CODE_TTL_SECS: i64 = 120;
 /// Workspaces one social account may own (anti-abuse; an operator can
 /// create more by hand).
 pub const MAX_OWNED_WORKSPACES: i64 = 5;
+/// The one isolation scope of in-flight sign-ups (no real tenant has the nil id).
+const SIGNUP_SCOPE: TenantId = TenantId(Uuid::nil());
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -294,22 +296,19 @@ async fn start_inner(st: &ApiState, req: StartReq) -> Result<(String, HeaderValu
     let provider: std::sync::Arc<dyn SocialProvider> = st.social.get(&req.provider).ok_or(Error::NotFound)?;
     let intent = intent_from(st, &req).await?;
 
-    // Each flow is its own isolation scope until it creates a workspace.
-    let scope = TenantId::new();
-    let secret = random_token(32);
-    let state = format!("{}.{}", scope.0.simple(), secret);
+    let state = random_token(32);
     let nonce = random_token(24);
     let verifier = random_token(48);
     let url = provider.authorize_url(&redirect_uri(ctx, provider.id()), &state, &nonce, &verifier).await?;
 
-    let mut tx = ctx.db.tenant_tx(scope).await?;
-    // Opportunistic purge of abandoned flows (any session may remove expired rows).
+    let mut tx = ctx.db.tenant_tx(SIGNUP_SCOPE).await?;
+    // Abandoned flows go as new ones start.
     sqlx::query("DELETE FROM signup_states WHERE expires_at < now()").execute(&mut *tx).await?;
     sqlx::query(
         "INSERT INTO signup_states (tenant_id, state_hash, provider, pkce_verifier, nonce, intent, expires_at) \
          VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7))",
     )
-    .bind(scope.0)
+    .bind(SIGNUP_SCOPE.0)
     .bind(sha256(state.as_bytes()).as_slice())
     .bind(provider.id())
     .bind(&verifier)
@@ -319,7 +318,7 @@ async fn start_inner(st: &ApiState, req: StartReq) -> Result<(String, HeaderValu
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok((url, crate::routes::sso::set_cookie(ctx, cookie_name(ctx), &secret, FLOW_TTL_SECS)))
+    Ok((url, crate::routes::sso::set_cookie(ctx, cookie_name(ctx), &state, FLOW_TTL_SECS)))
 }
 
 #[derive(Serialize)]
@@ -362,17 +361,19 @@ struct Pending {
 
 /// Consume the flow named by `state` (single use), in the browser that began it.
 async fn take_pending(ctx: &AppCtx, headers: &HeaderMap, state: &str) -> Result<Pending> {
-    let (scope, secret) = split_token(state).ok_or(Error::Unauthorized)?;
-    let cookie = bp_ent_core::http::cookie(headers, cookie_name(ctx)).ok_or(Error::Unauthorized)?;
-    if !ct_eq(cookie.as_bytes(), secret.as_bytes()) {
+    if state.len() < 32 || state.len() > 128 {
         return Err(Error::Unauthorized);
     }
-    let mut tx = ctx.db.tenant_tx(scope).await?;
+    let cookie = bp_ent_core::http::cookie(headers, cookie_name(ctx)).ok_or(Error::Unauthorized)?;
+    if !ct_eq(cookie.as_bytes(), state.as_bytes()) {
+        return Err(Error::Unauthorized);
+    }
+    let mut tx = ctx.db.tenant_tx(SIGNUP_SCOPE).await?;
     let row = sqlx::query(
         "DELETE FROM signup_states WHERE tenant_id = $1 AND state_hash = $2 AND expires_at > now() \
          RETURNING provider, pkce_verifier, nonce, intent",
     )
-    .bind(scope.0)
+    .bind(SIGNUP_SCOPE.0)
     .bind(sha256(state.as_bytes()).as_slice())
     .fetch_optional(&mut *tx)
     .await?

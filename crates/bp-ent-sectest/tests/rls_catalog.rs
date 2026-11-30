@@ -18,6 +18,9 @@ const NON_TENANT_POLICIES: &[(&str, &str)] = &[
     // Login routing (slug / verified domain -> tenant id) must be readable
     // before a tenant is known. Holds no customer data.
     ("tenant_directory", "directory_read"),
+    // Returning Google / GitHub sign-in: (provider, subject) -> workspaces,
+    // looked up only after the provider verified the subject. Ids only.
+    ("social_identities", "social_read"),
 ];
 
 fn mentions_tenant(expr: &str) -> bool {

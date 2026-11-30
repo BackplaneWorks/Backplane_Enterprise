@@ -11,6 +11,7 @@ const OAUTH_ERROR_LABELS: Record<string, string> = {
   failed: 'SSO authentication failed. Please try again or contact your org admin.',
   idp_unavailable: 'The configured Identity Provider is temporarily unreachable.',
   rate_limited: 'Too many sign-in attempts. Please wait a moment and try again.',
+  no_account: 'No workspace is linked to that account. Create one from the sign-up page.',
 };
 
 export const LoginView: React.FC = () => {
@@ -243,6 +244,13 @@ export const LoginView: React.FC = () => {
               </div>
             </section>
           )}
+
+          <div className="stack sm-gap">
+            <a className="btn btn-block" href="/signup">
+              <span>New here? Create an account or sign in with Google / GitHub</span>
+              <span className="arrow">→</span>
+            </a>
+          </div>
 
           <div className="login-foot">
             <span />

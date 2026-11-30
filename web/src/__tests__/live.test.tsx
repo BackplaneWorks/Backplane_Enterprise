@@ -154,8 +154,8 @@ describe('live session', () => {
   it('invites a member and adds an identity provider with the fields the API validates', async () => {
     const writes: Write[] = [];
     serve(ADMIN, { '/v1/admin/users': [], '/v1/admin/idp': [] }, writes, (w) =>
-      w.path === '/v1/admin/users'
-        ? { id: 'u-2', email: 'sam@aeroworks.example', displayName: 'Sam', role: 'librarian', status: 'invited', lastLoginAt: null }
+      w.path === '/v1/admin/invitations'
+        ? { id: 'inv-1', userId: 'u-2', email: 'sam@aeroworks.example', role: 'librarian', status: 'pending', acceptUrl: 'https://bp.example/invite?token=t', emailSent: true }
         : { id: 'i-1', provider: 'google', displayName: 'Google Workspace', domain: 'aeroworks.example', enabled: true, enforcedSso: true, redirectUri: 'https://bp.example/v1/auth/oauth/callback' },
     );
     window.history.replaceState(null, '', '/#/admin/sso');
@@ -169,8 +169,8 @@ describe('live session', () => {
     await waitFor(() => expect(screen.getByText('sam@aeroworks.example')).toBeInTheDocument());
     expect(writes[0]).toEqual({
       method: 'POST',
-      path: '/v1/admin/users',
-      body: { email: 'sam@aeroworks.example', displayName: '', role: 'librarian' },
+      path: '/v1/admin/invitations',
+      body: { email: 'sam@aeroworks.example', role: 'librarian' },
     });
 
     fireEvent.click(screen.getAllByText('Add provider')[0]);
