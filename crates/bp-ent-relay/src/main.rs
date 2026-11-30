@@ -8,8 +8,8 @@
 use anyhow::{bail, Context};
 use bp_ent_core::{config::env_parse, AppCtx};
 use bp_ent_relay::{
-    bridge, client_router_with_state, mtls_router_with_state, reap_idle_vms, MtlsRelayServer,
-    RelayConfig, RelayState,
+    bridge, client_router_with_state, mtls_router_with_state, reap_idle_vms_with_registry,
+    MtlsRelayServer, RelayConfig, RelayState,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -101,13 +101,15 @@ async fn main() -> anyhow::Result<()> {
     let reaper_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            if let Err(err) = reap_idle_vms(
+            if let Err(err) = reap_idle_vms_with_registry(
                 &reaper_state.ctx.db,
                 &reaper_state.provisioner,
                 &reaper_state.meter_sink,
                 reaper_state.config.idle_timeout,
+                Some(&reaper_state.registry),
             )
             .await
             {

@@ -1,6 +1,7 @@
 //! Boat VM lifecycle management, idle auto-stop, wake-on-connect, and
 //! compute-hour metering (`UsageRecord` for Stripe billing).
 
+use crate::registry::TunnelRegistry;
 use async_trait::async_trait;
 use bp_ent_core::{audit, Db, Error, Result, TenantId};
 use serde::{Deserialize, Serialize};
@@ -184,11 +185,74 @@ pub async fn record_usage_in_tx(
 
 /// Background reaper sweep: stops running Boat VMs whose `last_active_at` is
 /// older than `idle_timeout`, emits `UsageRecord`s, and appends audit events.
-pub async fn reap_idle_vms(
+async fn reap_single_idle_vm(
+    db: &Db,
+    tenant: TenantId,
+    vm_id: Uuid,
+    cutoff: OffsetDateTime,
+    provisioner: &Arc<dyn VmProvisioner>,
+    sink: &Arc<dyn UsageMeterSink>,
+    idle_timeout: std::time::Duration,
+) -> Result<bool> {
+    let mut tx = db.tenant_tx(tenant).await?;
+    let row = sqlx::query(
+        "SELECT started_at FROM boat_vms \
+         WHERE tenant_id = $1 AND id = $2 AND state = 'running' AND last_active_at < $3 \
+         FOR UPDATE SKIP LOCKED",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .bind(cutoff)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(row) = row else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+
+    let started_at: Option<OffsetDateTime> = row.get("started_at");
+    let now = OffsetDateTime::now_utc();
+
+    provisioner.stop_vm(tenant, vm_id).await?;
+    sqlx::query(
+        "UPDATE boat_vms SET state = 'stopped', started_at = NULL, stopped_at = $3 \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    if let Some(start) = started_at {
+        let usage = UsageRecord::new(tenant, vm_id, start, now)?;
+        record_usage_in_tx(&mut tx, sink.as_ref(), &usage).await?;
+    }
+
+    audit::append_system(
+        &mut tx,
+        tenant,
+        "relay-reaper",
+        "boat_vm.idle_stopped",
+        &format!("vm:{vm_id}"),
+        serde_json::json!({ "idle_timeout_secs": idle_timeout.as_secs() }),
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Stop every `running` VM whose `last_active_at` exceeds `idle_timeout`,
+/// isolating errors per tenant and per VM and immediately severing any active
+/// tunnel in `registry`.
+pub async fn reap_idle_vms_with_registry(
     db: &Db,
     provisioner: &Arc<dyn VmProvisioner>,
     sink: &Arc<dyn UsageMeterSink>,
     idle_timeout: std::time::Duration,
+    registry: Option<&TunnelRegistry>,
 ) -> Result<u64> {
     let tenants = db.all_tenants().await?;
     let cutoff =
@@ -196,55 +260,75 @@ pub async fn reap_idle_vms(
     let mut stopped_count = 0u64;
 
     for tenant in tenants {
-        let mut tx = db.tenant_tx(tenant).await?;
-        let rows = sqlx::query(
-            "SELECT id, started_at FROM boat_vms \
-             WHERE tenant_id = $1 AND state = 'running' AND last_active_at < $2 \
-             FOR UPDATE",
-        )
-        .bind(tenant.0)
-        .bind(cutoff)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        for row in rows {
-            let vm_id: Uuid = row.get("id");
-            let started_at: Option<OffsetDateTime> = row.get("started_at");
-            let now = OffsetDateTime::now_utc();
-
-            provisioner.stop_vm(tenant, vm_id).await?;
-            sqlx::query(
-                "UPDATE boat_vms SET state = 'stopped', started_at = NULL, stopped_at = $3 \
-                 WHERE tenant_id = $1 AND id = $2",
+        let candidate_ids: Vec<Uuid> = {
+            let mut tx = match db.tenant_tx(tenant).await {
+                Ok(tx) => tx,
+                Err(err) => {
+                    tracing::warn!(%tenant, error = %err, "idle VM scan failed for tenant");
+                    continue;
+                }
+            };
+            match sqlx::query_scalar(
+                "SELECT id FROM boat_vms \
+                 WHERE tenant_id = $1 AND state = 'running' AND last_active_at < $2",
             )
             .bind(tenant.0)
-            .bind(vm_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-
-            if let Some(start) = started_at {
-                let usage = UsageRecord::new(tenant, vm_id, start, now)?;
-                record_usage_in_tx(&mut tx, sink.as_ref(), &usage).await?;
+            .bind(cutoff)
+            .fetch_all(&mut *tx)
+            .await
+            {
+                Ok(ids) => {
+                    if let Err(err) = tx.commit().await {
+                        tracing::warn!(%tenant, error = %err, "idle VM scan commit failed for tenant");
+                        continue;
+                    }
+                    ids
+                }
+                Err(err) => {
+                    tracing::warn!(%tenant, error = %err, "idle VM scan query failed for tenant");
+                    continue;
+                }
             }
+        };
 
-            audit::append_system(
-                &mut tx,
+        for vm_id in candidate_ids {
+            match reap_single_idle_vm(
+                db,
                 tenant,
-                "relay-reaper",
-                "boat_vm.idle_stopped",
-                &format!("vm:{vm_id}"),
-                serde_json::json!({ "idle_timeout_secs": idle_timeout.as_secs() }),
+                vm_id,
+                cutoff,
+                provisioner,
+                sink,
+                idle_timeout,
             )
-            .await?;
-
-            stopped_count += 1;
+            .await
+            {
+                Ok(true) => {
+                    if let Some(reg) = registry {
+                        reg.force_disconnect_vm(tenant, vm_id).await;
+                    }
+                    stopped_count += 1;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(%tenant, %vm_id, error = %err, "idle VM reap failed");
+                }
+            }
         }
-
-        tx.commit().await?;
     }
 
     Ok(stopped_count)
+}
+
+/// Stop every `running` VM whose `last_active_at` exceeds `idle_timeout`
+/// without requiring a [`TunnelRegistry`] handle.
+pub async fn reap_idle_vms(
+    db: &Db,
+    provisioner: &Arc<dyn VmProvisioner>,
+    sink: &Arc<dyn UsageMeterSink>,
+    idle_timeout: std::time::Duration,
+) -> Result<u64> {
+    reap_idle_vms_with_registry(db, provisioner, sink, idle_timeout, None).await
 }
 
 #[cfg(test)]

@@ -22,8 +22,8 @@ pub use ca::{
     BoatCa, IssuedDeviceCert, SignedDeviceCert, VerifiedBoatIdentity, MAX_DEVICE_CERT_TTL_SECS,
 };
 pub use lifecycle::{
-    reap_idle_vms, InMemoryUsageMeterSink, LocalMockProvisioner, NoopUsageMeterSink,
-    UsageMeterSink, UsageRecord, VmProvisioner, VmState,
+    reap_idle_vms, reap_idle_vms_with_registry, InMemoryUsageMeterSink, LocalMockProvisioner,
+    NoopUsageMeterSink, UsageMeterSink, UsageRecord, VmProvisioner, VmState,
 };
 pub use mtls_server::MtlsRelayServer;
 pub use protocol::{RelayChannel, RelayFrame, MAX_FRAME_BYTES, MAX_WS_MESSAGE_BYTES};

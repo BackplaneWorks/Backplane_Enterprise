@@ -1158,7 +1158,6 @@ async fn solidcraft_ipc_channel_round_trips_through_relay() {
     client_task.abort();
     tdb.cleanup().await;
 }
-
 #[tokio::test]
 async fn health_ping_does_not_prevent_idle_reaper_while_workload_traffic_updates_activity() {
     use bp_ent_relay::{
@@ -1419,5 +1418,220 @@ async fn health_ping_does_not_prevent_idle_reaper_while_workload_traffic_updates
     let _ = boat_ws.close(None).await;
     mtls_task.abort();
     client_task.abort();
+    tdb.cleanup().await;
+}
+
+#[tokio::test]
+async fn idle_reaper_isolates_tenant_failures_and_disconnects_reaped_mtls_tunnel() {
+    use bp_ent_core::TenantId;
+    use bp_ent_relay::{
+        client_router_with_state, mtls_router_with_state, reap_idle_vms_with_registry,
+        MtlsRelayServer, VmProvisioner,
+    };
+    use futures::SinkExt;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use rustls::{ClientConfig, RootCertStore};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsConnector;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    struct FailOneTenantProvisioner {
+        fail_tenant: TenantId,
+    }
+
+    #[async_trait::async_trait]
+    impl VmProvisioner for FailOneTenantProvisioner {
+        async fn start_vm(&self, _tenant_id: TenantId, _vm_id: Uuid) -> bp_ent_core::Result<()> {
+            Ok(())
+        }
+
+        async fn stop_vm(&self, tenant_id: TenantId, _vm_id: Uuid) -> bp_ent_core::Result<()> {
+            if tenant_id == self.fail_tenant {
+                return Err(bp_ent_core::Error::internal(anyhow::anyhow!(
+                    "simulated provider error for tenant"
+                )));
+            }
+            Ok(())
+        }
+
+        async fn terminate_vm(&self, _tenant_id: TenantId, _vm_id: Uuid) -> bp_ent_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+
+    let tenant_fail = tdb.tenant("reap-fail-org").await;
+    let admin_fail = tdb.user(tenant_fail, Role::OrgAdmin).await;
+    let eng_fail = tdb.user(tenant_fail, Role::Engineer).await;
+    let tok_admin_fail = tdb.token(&admin_fail, AuthKind::UserToken).await;
+    let tok_eng_fail = tdb.token(&eng_fail, AuthKind::UserToken).await;
+
+    let tenant_ok = tdb.tenant("reap-ok-org").await;
+    let admin_ok = tdb.user(tenant_ok, Role::OrgAdmin).await;
+    let eng_ok = tdb.user(tenant_ok, Role::Engineer).await;
+    let tok_admin_ok = tdb.token(&admin_ok, AuthKind::UserToken).await;
+    let tok_eng_ok = tdb.token(&eng_ok, AuthKind::UserToken).await;
+
+    let (state, _sink, ca) = test_state(&tdb);
+    let client_app = client_router_with_state(state.clone());
+    let mtls_app = mtls_router_with_state(state.clone());
+
+    let create_and_wake = |name: &str, eng_id: Uuid, tok_adm: String, tok_e: String| {
+        let app = client_app.clone();
+        let name = name.to_string();
+        async move {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/vms")
+                        .header(header::AUTHORIZATION, format!("Bearer {tok_adm}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "name": name, "assignedUserId": eng_id }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
+            )
+            .unwrap();
+            let vm_id = Uuid::parse_str(json["id"].as_str().unwrap()).unwrap();
+
+            let wake = app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/v1/vms/{vm_id}/wake"))
+                        .header(header::AUTHORIZATION, format!("Bearer {tok_e}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(wake.status(), StatusCode::OK);
+            vm_id
+        }
+    };
+
+    let vm_fail = create_and_wake("fail-boat", eng_fail.user_id.0, tok_admin_fail, tok_eng_fail).await;
+    let vm_ok = create_and_wake("ok-boat", eng_ok.user_id.0, tok_admin_ok.clone(), tok_eng_ok).await;
+
+    let cert_resp = client_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/vms/{vm_ok}/cert"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_admin_ok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cert_resp.status(), StatusCode::OK);
+    let cert_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(cert_resp.into_body(), 65536).await.unwrap(),
+    )
+    .unwrap();
+
+    let mtls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mtls_addr = mtls_listener.local_addr().unwrap();
+    let mtls_server = MtlsRelayServer::new(&ca, &["localhost"], mtls_app).unwrap();
+    let mtls_task = tokio::spawn(async move {
+        let _ = mtls_server.serve(mtls_listener).await;
+    });
+
+    let mut ca_reader = std::io::BufReader::new(cert_json["caCertPem"].as_str().unwrap().as_bytes());
+    let mut roots = RootCertStore::empty();
+    for c in rustls_pemfile::certs(&mut ca_reader) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let mut crt_reader = std::io::BufReader::new(cert_json["certPem"].as_str().unwrap().as_bytes());
+    let cert_chain: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut crt_reader).map(|c| c.unwrap()).collect();
+    let mut key_reader = std::io::BufReader::new(cert_json["keyPem"].as_str().unwrap().as_bytes());
+    let priv_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
+        .unwrap()
+        .expect("boat private key");
+    let cfg = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(cert_chain, priv_key)
+        .unwrap();
+    let connector = TlsConnector::from(Arc::new(cfg));
+    let tcp_boat = TcpStream::connect(mtls_addr).await.unwrap();
+    let tls_boat = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp_boat)
+        .await
+        .unwrap();
+    let boat_req = format!("wss://localhost:{}/v1/relay/boat/connect", mtls_addr.port())
+        .into_client_request()
+        .unwrap();
+    let (mut boat_ws, _) = tokio_tungstenite::client_async(boat_req, tls_boat)
+        .await
+        .unwrap();
+
+    assert!(state.registry.is_connected(tenant_ok, vm_ok).await);
+
+    for (t, v) in [(tenant_fail, vm_fail), (tenant_ok, vm_ok)] {
+        sqlx::query(
+            "UPDATE boat_vms SET last_active_at = now() - interval '30 minutes' WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(t.0)
+        .bind(v)
+        .execute(tdb.admin_pool())
+        .await
+        .unwrap();
+    }
+
+    let failing_prov: Arc<dyn VmProvisioner> = Arc::new(FailOneTenantProvisioner {
+        fail_tenant: tenant_fail,
+    });
+    let reaped = reap_idle_vms_with_registry(
+        &state.ctx.db,
+        &failing_prov,
+        &state.meter_sink,
+        std::time::Duration::from_secs(900),
+        Some(&state.registry),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reaped, 1, "healthy tenant VM must reap despite sibling tenant failure");
+
+    let fail_state: String = sqlx::query_scalar(
+        "SELECT state FROM boat_vms WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_fail.0)
+    .bind(vm_fail)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    let ok_state: String = sqlx::query_scalar(
+        "SELECT state FROM boat_vms WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_ok.0)
+    .bind(vm_ok)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(fail_state, "running");
+    assert_eq!(ok_state, "stopped");
+    assert!(
+        !state.registry.is_connected(tenant_ok, vm_ok).await,
+        "reaped VM must be disconnected from TunnelRegistry immediately"
+    );
+
+    let _ = boat_ws.send(Message::Ping(vec![].into())).await;
+    let _ = boat_ws.close(None).await;
+    mtls_task.abort();
     tdb.cleanup().await;
 }

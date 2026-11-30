@@ -16,6 +16,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CACHE_TTL: Duration = Duration::from_secs(3600);
+/// Minimum interval before an unknown `kid` is allowed to trigger a fresh
+/// network fetch of the OIDC discovery + JWKS documents (prevents cache-busting DoS).
+const MIN_FORCE_REFRESH: Duration = Duration::from_secs(30);
+/// Hard cap on distinct cached OIDC issuers kept in memory.
+const MAX_CACHED_ISSUERS: usize = 256;
 /// Asymmetric only: `none` and the HMAC family (where the "public" key would
 /// double as the secret) are never accepted.
 const ALGS: [Algorithm; 7] = [
@@ -88,9 +93,11 @@ impl OidcClient {
 
     async fn provider_inner(&self, http: &SafeHttp, issuer: &str, force: bool) -> Result<(Discovery, Arc<JwkSet>)> {
         let issuer = issuer.trim_end_matches('/');
-        if !force {
-            if let Some((at, d, k)) = self.cache.lock().unwrap().get(issuer) {
-                if at.elapsed() < CACHE_TTL {
+        {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, d, k)) = cache.get(issuer) {
+                let elapsed = at.elapsed();
+                if (!force && elapsed < CACHE_TTL) || (force && elapsed < MIN_FORCE_REFRESH) {
                     return Ok((d.clone(), k.clone()));
                 }
             }
@@ -105,8 +112,21 @@ impl OidcClient {
         }
         let jwks: JwkSet = http.get_json(&disco.jwks_uri).await?;
         let jwks = Arc::new(jwks);
-        self.cache.lock().unwrap().insert(issuer.to_string(), (Instant::now(), disco.clone(), jwks.clone()));
+        self.insert_cached(issuer, disco.clone(), jwks.clone());
         Ok((disco, jwks))
+    }
+
+    fn insert_cached(&self, issuer: &str, disco: Discovery, jwks: Arc<JwkSet>) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.contains_key(issuer) && cache.len() >= MAX_CACHED_ISSUERS {
+            cache.retain(|_, (at, _, _)| at.elapsed() < CACHE_TTL);
+            if cache.len() >= MAX_CACHED_ISSUERS {
+                if let Some(oldest) = cache.iter().min_by_key(|(_, (at, _, _))| *at).map(|(k, _)| k.clone()) {
+                    cache.remove(&oldest);
+                }
+            }
+        }
+        cache.insert(issuer.to_string(), (Instant::now(), disco, jwks));
     }
 
     /// The URL to send the browser to.
@@ -224,4 +244,50 @@ pub fn verify_id_token(token: &str, jwks: &JwkSet, issuer: &str, client_id: &str
         return Err(VerifyError::Invalid);
     }
     Ok(claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_discovery(issuer: &str) -> Discovery {
+        Discovery {
+            issuer: issuer.to_string(),
+            authorization_endpoint: format!("{issuer}/authorize"),
+            token_endpoint: format!("{issuer}/token"),
+            jwks_uri: format!("{issuer}/jwks"),
+        }
+    }
+
+    #[tokio::test]
+    async fn force_refresh_is_throttled_within_min_interval() {
+        let client = OidcClient::default();
+        let issuer = "https://idp.example.com";
+        let disco = sample_discovery(issuer);
+        let jwks = Arc::new(JwkSet { keys: vec![] });
+        client
+            .cache
+            .lock()
+            .unwrap()
+            .insert(issuer.to_string(), (Instant::now(), disco.clone(), jwks));
+
+        // Even with an unreachable SafeHttp target and force=true, the recent entry
+        // is returned immediately without hammering the upstream JWKS endpoint.
+        let http = SafeHttp::new(false).unwrap();
+        let (got, _) = client.provider_inner(&http, issuer, true).await.unwrap();
+        assert_eq!(got.issuer, disco.issuer);
+    }
+
+    #[test]
+    fn provider_cache_eviction_bounds_capacity_under_flood() {
+        let client = OidcClient::default();
+        let jwks = Arc::new(JwkSet { keys: vec![] });
+        for i in 0..=MAX_CACHED_ISSUERS {
+            let iss = format!("https://idp-{i}.example.com");
+            client.insert_cached(&iss, sample_discovery(&iss), jwks.clone());
+        }
+        let cache = client.cache.lock().unwrap();
+        assert_eq!(cache.len(), MAX_CACHED_ISSUERS);
+        assert!(cache.contains_key(&format!("https://idp-{MAX_CACHED_ISSUERS}.example.com")));
+    }
 }

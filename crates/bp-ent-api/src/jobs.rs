@@ -8,6 +8,7 @@ use std::time::Duration;
 pub fn spawn_purge(ctx: AppCtx) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             if let Err(e) = purge_once(&ctx).await {
@@ -17,14 +18,23 @@ pub fn spawn_purge(ctx: AppCtx) {
     });
 }
 
+async fn purge_tenant(ctx: &AppCtx, tenant: bp_ent_core::TenantId) -> bp_ent_core::Result<u64> {
+    let mut tx = ctx.db.tenant_tx(tenant).await?;
+    let mut n = 0;
+    n += sqlx::query("DELETE FROM login_states WHERE tenant_id = $1 AND expires_at < now()").bind(tenant.0).execute(&mut *tx).await?.rows_affected();
+    n += sqlx::query("DELETE FROM desktop_codes WHERE tenant_id = $1 AND expires_at < now()").bind(tenant.0).execute(&mut *tx).await?.rows_affected();
+    n += bp_ent_core::auth::purge_expired(&mut tx, tenant).await?;
+    tx.commit().await?;
+    Ok(n)
+}
+
 pub async fn purge_once(ctx: &AppCtx) -> bp_ent_core::Result<u64> {
     let mut n = 0;
     for tenant in ctx.db.all_tenants().await? {
-        let mut tx = ctx.db.tenant_tx(tenant).await?;
-        n += sqlx::query("DELETE FROM login_states WHERE tenant_id = $1 AND expires_at < now()").bind(tenant.0).execute(&mut *tx).await?.rows_affected();
-        n += sqlx::query("DELETE FROM desktop_codes WHERE tenant_id = $1 AND expires_at < now()").bind(tenant.0).execute(&mut *tx).await?.rows_affected();
-        n += bp_ent_core::auth::purge_expired(&mut tx, tenant).await?;
-        tx.commit().await?;
+        match purge_tenant(ctx, tenant).await {
+            Ok(deleted) => n += deleted,
+            Err(e) => tracing::warn!(%tenant, error = %e, "tenant purge failed"),
+        }
     }
     Ok(n)
 }

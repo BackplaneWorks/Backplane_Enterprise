@@ -442,7 +442,18 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
         let reaper = state.clone();
         bp_ent_api::jobs::spawn_every("idle-vm-reaper", Duration::from_secs(60), move || {
             let r = reaper.clone();
-            async move { bp_ent_relay::reap_idle_vms(&r.ctx.db, &r.provisioner, &r.meter_sink, r.config.idle_timeout).await.map(|_| ()).map_err(|e| e.to_string()) }
+            async move {
+                bp_ent_relay::reap_idle_vms_with_registry(
+                    &r.ctx.db,
+                    &r.provisioner,
+                    &r.meter_sink,
+                    r.config.idle_timeout,
+                    Some(&r.registry),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            }
         });
         m.routers.push(client_relay_router);
     }
