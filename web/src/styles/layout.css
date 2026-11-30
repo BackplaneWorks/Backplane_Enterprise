@@ -233,7 +233,7 @@
   flex: none;
   padding: 6px 20px;
   border-bottom: 1px solid var(--warn-line);
-  background: rgba(227, 179, 65, 0.07);
+  background: var(--warn-wash);
   color: var(--warn);
   font-family: var(--mono);
   font-size: 11.5px;
@@ -600,6 +600,11 @@
     display: none;
   }
 
+  /* the sidebar's foot is gone at this width: sign-out moves to the top bar */
+  .top-meta .btn.show-narrow {
+    display: inline-flex;
+  }
+
   .login {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
@@ -630,5 +635,36 @@
 
   .span-2 {
     grid-column: auto;
+  }
+}
+
+.btn.show-narrow {
+  display: none;
+}
+
+.login-foot {
+  align-items: center;
+}
+
+.crumbs {
+  overflow: hidden;
+}
+
+.top-meta {
+  flex: none;
+}
+
+@media (max-width: 560px) {
+  .top {
+    padding: 0 12px;
+    gap: 10px;
+  }
+
+  .top-meta {
+    gap: 8px;
+  }
+
+  .top-meta .hide-phone {
+    display: none;
   }
 }

@@ -37,7 +37,19 @@ describe('Web Portal Security Hardening', () => {
       const content = fs.readFileSync(file, 'utf8');
       expect(content, `${file} uses innerHTML`).not.toMatch(/\.innerHTML\b/);
       expect(content, `${file} uses dangerouslySetInnerHTML`).not.toMatch(/dangerouslySetInnerHTML/);
-      expect(content, `${file} uses localStorage`).not.toMatch(/\blocalStorage\b/);
+      // Web storage is banned so no credential can land in it. The one exception is the
+      // theme preference (lib/theme.ts), which may only ever touch its own key.
+      if (file.endsWith(path.join('lib', 'theme.ts'))) {
+        const uses = content.match(/localStorage\.\w+\([^)]*\)/g) ?? [];
+        expect(uses.length).toBeGreaterThan(0);
+        for (const use of uses) {
+          expect(use, `${file} touches storage outside the theme key`).toMatch(
+            /^localStorage\.(getItem|setItem|removeItem)\(THEME_KEY\b/,
+          );
+        }
+      } else {
+        expect(content, `${file} uses localStorage`).not.toMatch(/\blocalStorage\b/);
+      }
       expect(content, `${file} uses sessionStorage`).not.toMatch(/\bsessionStorage\b/);
       expect(content, `${file} uses eval`).not.toMatch(/\beval\s*\(/);
       expect(content, `${file} uses new Function`).not.toMatch(/new\s+Function\s*\(/);

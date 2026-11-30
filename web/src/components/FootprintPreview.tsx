@@ -11,11 +11,11 @@ interface FootprintPreviewProps {
 }
 
 // Drawing colours: Backplane's own palette, one accent for copper.
-const INK = '#d9dde4';
-const DIM = '#8a93a3';
-const FAINT = '#5c6473';
-const COPPER = '#5fb3ff';
-const PIN1 = '#e3b341';
+const INK = 'var(--text)';
+const DIM = 'var(--dim)';
+const FAINT = 'var(--faint)';
+const COPPER = 'var(--accent)';
+const PIN1 = 'var(--warn)';
 
 export const FootprintPreview: React.FC<FootprintPreviewProps> = ({ spec, mpn, compact }) => {
   const fp = generateIpc7351Footprint(spec);
@@ -48,7 +48,7 @@ export const FootprintPreview: React.FC<FootprintPreviewProps> = ({ spec, mpn, c
             y={-fp.bodyLengthMm / 2}
             width={fp.bodyWidthMm}
             height={fp.bodyLengthMm}
-            fill="#13161b"
+            fill="var(--panel)"
             stroke={INK}
             strokeWidth={0.06}
           />
@@ -106,7 +106,7 @@ export const FootprintPreview: React.FC<FootprintPreviewProps> = ({ spec, mpn, c
               y={8}
               width={sym.width}
               height={sym.height - 16}
-              fill="#13161b"
+              fill="var(--panel)"
               stroke={COPPER}
               strokeWidth={1.2}
             />

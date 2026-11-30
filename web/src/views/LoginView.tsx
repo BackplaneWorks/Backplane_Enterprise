@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/endpoints';
-import { Mark, Tag } from '../components/ui';
+import { Mark, Tag, ThemeSwitch } from '../components/ui';
 import { useSession } from '../context/SessionContext';
 import { isSandboxEnabled } from '../lib/env';
 import { sanitizeServerRedirectUrl } from '../lib/safeUrl';
@@ -254,7 +254,7 @@ export const LoginView: React.FC = () => {
                   >
                     <span className="grow">
                       <span className="cell-main">Enter as {item.label}</span>
-                      <span className="cell-sub trunc"> · {item.desc}</span>
+                      <span className="cell-sub trunc">{item.desc}</span>
                     </span>
                     <span className="arrow">→</span>
                   </button>
@@ -264,8 +264,8 @@ export const LoginView: React.FC = () => {
           )}
 
           <div className="login-foot">
-            <span>TLS 1.3</span>
             <span>SSO only · no passwords stored</span>
+            <ThemeSwitch />
           </div>
         </div>
       </section>

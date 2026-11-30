@@ -13,21 +13,23 @@
   --dim: #8a93a3;
   --faint: #5c6473;
   --accent: #5fb3ff;
-  --accent-wash: rgba(95, 179, 255, 0.09);
-  --accent-line: rgba(95, 179, 255, 0.42);
+  --accent-hover: #7cc1ff;
+  --accent-press: #4ea5f3;
   --ok: #58c28a;
-  --ok-line: rgba(88, 194, 138, 0.4);
   --warn: #e3b341;
-  --warn-line: rgba(227, 179, 65, 0.4);
   --bad: #f06a6a;
-  --bad-line: rgba(240, 106, 106, 0.42);
   --on-accent: #06121f;
   --code: #0a0c0f;
   --view: #08090b;
+  --tick: #6b7383;
   --mark: #e6e9de;
   /* backplaneworks.com: bone on near-black, lime for the one highlight */
   --bone: #e6e9de;
+  --bone-hover: #ffffff;
+  --on-bone: #111410;
   --lime: #d6edaf;
+  --row-hover: rgba(255, 255, 255, 0.018);
+  --scrim: rgba(8, 9, 11, 0.74);
 
   /* Berkeley Mono is licensed: it is used when installed on the machine, never shipped. */
   --mono: 'Berkeley Mono', 'Berkeley Mono Variable', ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace;
@@ -37,8 +39,58 @@
   --top-h: 44px;
   --ctl-h: 28px;
   --shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.5);
 
   color-scheme: dark;
+}
+
+/* The light theme: Backplane's own (`html.light` in the app's style.css). The
+   class is set before first paint by /theme-init.js from the saved preference,
+   or from the system's when the preference is "system". */
+html.light {
+  --bg: #fafaf8;
+  --panel: #f1f0ec;
+  --raise: #e8e7e2;
+  --raise-2: #dfded8;
+  --hair: #e3e1db;
+  --line: #d3d1ca;
+  --rule: #bcbab2;
+  --text: #1b1d21;
+  --dim: #5b6068;
+  --faint: #72777f;
+  --accent: #1f6fd1;
+  --accent-hover: #185fb6;
+  --accent-press: #14519c;
+  --ok: #1c8550;
+  --warn: #9a6700;
+  --bad: #c93434;
+  --on-accent: #ffffff;
+  --code: #f5f4ef;
+  --view: #f5f4ef;
+  --tick: #8d9199;
+  --mark: #111410;
+  /* the sign-in primary turns over with the page: ink on paper */
+  --bone: #1b1d21;
+  --bone-hover: #000000;
+  --on-bone: #fafaf8;
+  --lime: #4d7a12;
+  --row-hover: rgba(0, 0, 0, 0.025);
+  --scrim: rgba(27, 29, 33, 0.38);
+  --shadow: 0 20px 60px rgba(27, 29, 33, 0.16);
+  --shadow-pop: 0 12px 32px rgba(27, 29, 33, 0.14);
+
+  color-scheme: light;
+}
+
+/* Washes and tinted borders follow whichever palette is on. */
+:root,
+html.light {
+  --accent-wash: color-mix(in srgb, var(--accent) 9%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 42%, transparent);
+  --ok-line: color-mix(in srgb, var(--ok) 40%, transparent);
+  --warn-line: color-mix(in srgb, var(--warn) 40%, transparent);
+  --warn-wash: color-mix(in srgb, var(--warn) 7%, transparent);
+  --bad-line: color-mix(in srgb, var(--bad) 42%, transparent);
 }
 
 *,
@@ -107,7 +159,7 @@ code {
 }
 
 ::selection {
-  background: rgba(95, 179, 255, 0.3);
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 :focus-visible {

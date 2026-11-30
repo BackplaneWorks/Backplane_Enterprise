@@ -40,12 +40,12 @@
 }
 
 .btn-primary:hover {
-  background: #7cc1ff;
-  border-color: #7cc1ff;
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .btn-primary:active {
-  background: #4ea5f3;
+  background: var(--accent-press);
 }
 
 .btn-primary:disabled {
@@ -57,13 +57,13 @@
 .btn-bone {
   background: var(--bone);
   border-color: var(--bone);
-  color: #111410;
+  color: var(--on-bone);
   font-weight: 500;
 }
 
 .btn-bone:hover {
-  background: #fff;
-  border-color: #fff;
+  background: var(--bone-hover);
+  border-color: var(--bone-hover);
 }
 
 .btn-bone:disabled {
@@ -125,7 +125,7 @@
 }
 
 .btn-block.btn-bone:hover {
-  background: #fff;
+  background: var(--bone-hover);
 }
 
 .btn-block .arrow {
@@ -564,7 +564,7 @@ button.stat:hover {
 }
 
 .tbl tbody tr:hover td {
-  background: rgba(255, 255, 255, 0.018);
+  background: var(--row-hover);
 }
 
 .tbl tr.click {
@@ -905,7 +905,7 @@ button.item-link:hover {
   border: 1px solid var(--rule);
   border-left: 2px solid var(--accent);
   background: var(--raise);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-pop);
   font-size: 12.5px;
 }
 
@@ -970,7 +970,7 @@ button.item-link:hover {
   display: grid;
   place-items: center;
   padding: 16px;
-  background: rgba(8, 9, 11, 0.74);
+  background: var(--scrim);
 }
 
 .modal {
@@ -1121,4 +1121,49 @@ button.item-link:hover {
 
 .step > .step-box {
   margin-top: 1px;
+}
+
+/* The theme switch: a quieter, shorter segment row for the top bar and the sign-in foot. */
+.seg-sm {
+  flex: none;
+}
+
+.seg-sm button {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 10.5px;
+}
+
+/* Sign-in sandbox rows: the role on one line, what it shows under it, the arrow held right. */
+.login .item-link .grow {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.login .item-link .cell-sub {
+  display: block;
+}
+
+/* Narrow screens: a toast spans the bottom edge instead of covering the page's corner. */
+@media (max-width: 860px) {
+  .toasts {
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+  }
+
+  .toast {
+    min-width: 0;
+    max-width: none;
+  }
+}
+
+/* A panel head with controls wraps them under the title rather than clipping it. */
+.panel-head {
+  flex-wrap: wrap;
+}
+
+.panel-title {
+  flex: none;
 }

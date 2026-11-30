@@ -3,7 +3,7 @@ import { useSession } from '../context/SessionContext';
 import { initials, personName } from '../lib/format';
 import { canAccessTab, roleLabel } from '../lib/rbac';
 import type { AdminSection, NavTab } from '../types/domain';
-import { Icon, Mark, Status, type IconName } from './ui';
+import { Icon, Mark, Status, ThemeSwitch, type IconName } from './ui';
 
 const TABS: Array<{ id: NavTab; label: string; crumb: string; icon: IconName }> = [
   { id: 'overview', label: 'Overview', crumb: 'overview', icon: 'overview' },
@@ -157,12 +157,18 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 </Status>
               )}
             </span>
-            {sandboxMode ? (
-              <Status tone="warn">sandbox preview</Status>
-            ) : (
-              <Status tone="ok">live session</Status>
-            )}
+            <span className="hide-phone">
+              {sandboxMode ? (
+                <Status tone="warn">sandbox preview</Status>
+              ) : (
+                <Status tone="ok">live session</Status>
+              )}
+            </span>
             <span className="faint hide-narrow">{principal.email}</span>
+            <ThemeSwitch />
+            <button type="button" className="btn btn-sm show-narrow" onClick={() => void signOut()}>
+              Sign out
+            </button>
           </div>
         </header>
 

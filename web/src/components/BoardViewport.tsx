@@ -4,14 +4,14 @@ import type { BoardProject, PinComment } from '../types/domain';
 export type ViewportMode = 'pcb' | 'schematic' | '3d';
 
 // Drawn in Backplane's palette. KiCad's own layer colours belong to KiCad renders only.
-const INK = '#d9dde4';
-const BONE = '#e6e9de';
-const DIM = '#8a93a3';
-const RULE = '#353c49';
-const TICK = '#6b7383';
-const ACCENT = '#5fb3ff';
-const OK = '#58c28a';
-const WARN = '#e3b341';
+const INK = 'var(--text)';
+const BONE = 'var(--bone)';
+const DIM = 'var(--dim)';
+const RULE = 'var(--rule)';
+const TICK = 'var(--tick)';
+const ACCENT = 'var(--accent)';
+const OK = 'var(--ok)';
+const WARN = 'var(--warn)';
 
 interface BoardViewportProps {
   board: BoardProject;
@@ -85,7 +85,7 @@ export const BoardViewport: React.FC<BoardViewportProps> = ({
             textAnchor="middle"
             fontSize={2.6}
             fontWeight="700"
-            fill="#0d0f12"
+            fill="var(--bg)"
           >
             {idx + 1}
           </text>
@@ -109,7 +109,7 @@ export const BoardViewport: React.FC<BoardViewportProps> = ({
               y={1}
               width={board.widthMm - 2}
               height={board.heightMm - 2}
-              fill="#0d0f12"
+              fill="var(--bg)"
               fillOpacity={0.86}
               stroke={activeLayer === 'Edge.Cuts' ? ACCENT : RULE}
               strokeWidth={activeLayer === 'Edge.Cuts' ? 0.45 : 0.3}
@@ -126,7 +126,7 @@ export const BoardViewport: React.FC<BoardViewportProps> = ({
                   y={c.yMm - c.heightMm / 2}
                   width={c.widthMm}
                   height={c.heightMm}
-                  fill="#1a1e25"
+                  fill="var(--raise)"
                   stroke={activeLayer === 'F.SilkS' ? BONE : DIM}
                   strokeWidth={0.25}
                 />
@@ -152,7 +152,7 @@ export const BoardViewport: React.FC<BoardViewportProps> = ({
               const boxY = 12 + Math.floor(idx / 3) * 26;
               return (
                 <g key={c.refdes}>
-                  <rect x={boxX} y={boxY} width={22} height={16} fill="#13161b" stroke={ACCENT} strokeWidth={0.3} />
+                  <rect x={boxX} y={boxY} width={22} height={16} fill="var(--panel)" stroke={ACCENT} strokeWidth={0.3} />
                   <text className="svg-label" x={boxX + 11} y={boxY + 7} textAnchor="middle" fontSize={2.6} fill={INK}>
                     {c.refdes}
                   </text>
@@ -169,7 +169,7 @@ export const BoardViewport: React.FC<BoardViewportProps> = ({
           <g>
             <polygon
               points={`10,${board.heightMm * 0.55} ${board.widthMm * 0.5},${board.heightMm * 0.16} ${board.widthMm - 10},${board.heightMm * 0.45} ${board.widthMm * 0.5},${board.heightMm * 0.84}`}
-              fill="#13161b"
+              fill="var(--panel)"
               stroke={RULE}
               strokeWidth={0.35}
             />
@@ -180,7 +180,7 @@ export const BoardViewport: React.FC<BoardViewportProps> = ({
                   y={c.yMm - c.heightMm * 0.45}
                   width={c.widthMm * 0.9}
                   height={c.heightMm * 0.9}
-                  fill="#20252e"
+                  fill="var(--raise-2)"
                   stroke={DIM}
                   strokeWidth={0.25}
                 />
