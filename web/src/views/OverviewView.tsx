@@ -325,10 +325,10 @@ export const OverviewView: React.FC = () => {
                       <tr key={entry.seq}>
                         <td className="num faint shrink">#{entry.seq}</td>
                         <td>
-                          <div>{entry.action}</div>
+                          <div className="break">{entry.action}</div>
                           <div className="cell-sub break">{entry.target}</div>
                         </td>
-                        <td className="dim">{entry.actorEmail ?? entry.actor ?? 'system'}</td>
+                        <td className="dim break">{entry.actorEmail ?? entry.actor ?? 'system'}</td>
                         <td className="r faint nowrap">{fmtTime(entry.timestamp)}</td>
                       </tr>
                     ))}

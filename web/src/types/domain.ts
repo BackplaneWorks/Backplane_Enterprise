@@ -145,7 +145,8 @@ export interface LibraryPart {
   datasheetUrl: string;
   description: string;
   attributes: Record<string, string>;
-  ipcSpec: Ipc7351Spec;
+  /** Absent on parts created through the API without land-pattern dimensions. */
+  ipcSpec?: Ipc7351Spec;
   whereUsed: WhereUsedEntry[];
   updatedAt: string;
 }

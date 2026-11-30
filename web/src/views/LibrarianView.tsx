@@ -521,7 +521,16 @@ export const LibrarianView: React.FC = () => {
                 </Panel>
               </div>
 
-              <FootprintPreview spec={selectedPart.ipcSpec} mpn={selectedPart.mpn} />
+              {selectedPart.ipcSpec ? (
+                <FootprintPreview spec={selectedPart.ipcSpec} mpn={selectedPart.mpn} />
+              ) : (
+                <Panel title="Footprint">
+                  <Empty title="No IPC-7351 spec on this part" variant="compact">
+                    The part was created without land-pattern dimensions, so there is no generated
+                    footprint to preview. Its KiCad footprint field is served as stored.
+                  </Empty>
+                </Panel>
+              )}
             </div>
           )}
         </div>

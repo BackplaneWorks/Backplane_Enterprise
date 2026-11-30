@@ -591,17 +591,17 @@ export const INITIAL_BOAT_VMS: BoatVm[] = [
 export const INITIAL_LLM_POLICY: LlmPolicy = {
   providers: [
     {
-      provider: 'Anthropic',
+      provider: 'anthropic',
       models: ['claude-sonnet-4', 'claude-opus-4'],
       zdr: true,
     },
     {
-      provider: 'AWS Bedrock',
+      provider: 'aws_bedrock',
       models: ['anthropic.claude-sonnet-4'],
       zdr: true,
     },
     {
-      provider: 'OpenAI',
+      provider: 'openai',
       models: ['gpt-5'],
       zdr: false,
     },

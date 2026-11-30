@@ -1167,3 +1167,9 @@ button.item-link:hover {
 .panel-title {
   flex: none;
 }
+
+/* A select sized to its content, beside a growing input. */
+.select.fit {
+  flex: none;
+  width: auto;
+}

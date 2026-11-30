@@ -18,6 +18,16 @@ const SECTIONS: Array<[AdminSection, string]> = [
   ['audit', 'KMS & Audit Log'],
 ];
 
+// The ids are the API's (`LlmProvider`, snake_case); the labels are for people.
+const LLM_PROVIDER_LABEL: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  google: 'Google',
+  aws_bedrock: 'AWS Bedrock',
+  azure_openai: 'Azure OpenAI',
+  self_hosted: 'Self-hosted',
+};
+
 const IDP_LABEL: Record<string, string> = {
   google: 'Google Workspace',
   microsoft: 'Microsoft Entra ID',
@@ -54,6 +64,7 @@ export const AdminView: React.FC = () => {
   } = useSession();
 
   const [newModel, setNewModel] = useState('');
+  const [newModelProvider, setNewModelProvider] = useState('anthropic');
   const [chain, setChain] = useState<{ state: ChainState; count?: number }>({ state: 'unchecked' });
 
   const handleRoleChange = async (userId: string, role: Role) => {
@@ -72,8 +83,17 @@ export const AdminView: React.FC = () => {
   const handleToggleVm = async (vmId: string, action: 'wake' | 'stop') => {
     try {
       if (!sandboxMode) {
-        if (action === 'wake') await api.wakeBoatVm(vmId);
-        else await api.stopBoatVm(vmId);
+        // The server's answer is the truth: a woken VM is `waking` until its tunnel dials in.
+        const updated = action === 'wake' ? await api.wakeBoatVm(vmId) : await api.stopBoatVm(vmId);
+        setBoatVms((prev) => prev.map((vm) => (vm.id === vmId ? { ...vm, ...updated } : vm)));
+        recordAudit(`vm.${action}`, vmId);
+        notify(
+          'success',
+          action === 'wake'
+            ? `Wake requested for ${updated.name ?? vmId}. It connects over outbound mTLS once booted.`
+            : `Boat VM ${updated.name ?? vmId} stopped.`,
+        );
+        return;
       }
       setBoatVms((prev) =>
         prev.map((vm) =>
@@ -116,13 +136,14 @@ export const AdminView: React.FC = () => {
     e.preventDefault();
     const trimmed = newModel.trim();
     if (!trimmed) return;
-    const baseProviders =
-      llmPolicy.providers.length > 0
-        ? llmPolicy.providers
-        : [{ provider: 'Anthropic', models: [], zdr: true }];
-    const nextProviders = baseProviders.map((p, idx) =>
-      idx === 0 ? { ...p, models: Array.from(new Set([...p.models, trimmed])) } : p,
-    );
+    const existing = llmPolicy.providers.some((p) => p.provider === newModelProvider);
+    const nextProviders = existing
+      ? llmPolicy.providers.map((p) =>
+          p.provider === newModelProvider
+            ? { ...p, models: Array.from(new Set([...p.models, trimmed])) }
+            : p,
+        )
+      : [...llmPolicy.providers, { provider: newModelProvider, models: [trimmed], zdr: false }];
     const next = {
       ...llmPolicy,
       providers: nextProviders,
@@ -133,7 +154,7 @@ export const AdminView: React.FC = () => {
       }
       setLlmPolicy(next);
       setNewModel('');
-      recordAudit('admin.llm_policy.model_added', trimmed);
+      recordAudit('admin.llm_policy.model_added', `${newModelProvider}:${trimmed}`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to update models');
     }
@@ -514,7 +535,9 @@ export const AdminView: React.FC = () => {
                       const blocked = llmPolicy.zdrRequired && !prov.zdr;
                       return (
                         <tr key={prov.provider} className={blocked ? 'off' : ''}>
-                          <td className="cell-main shrink">{prov.provider}</td>
+                          <td className="cell-main shrink">
+                            {LLM_PROVIDER_LABEL[prov.provider] ?? prov.provider}
+                          </td>
                           <td>
                             <div className="row tight">
                               {prov.models.map((mod) => (
@@ -539,6 +562,18 @@ export const AdminView: React.FC = () => {
               </div>
             )}
             <form className="panel-foot" onSubmit={(e) => void handleAddAllowedModel(e)}>
+              <select
+                className="select fit"
+                aria-label="Provider"
+                value={newModelProvider}
+                onChange={(e) => setNewModelProvider(e.target.value)}
+              >
+                {Object.entries(LLM_PROVIDER_LABEL).map(([id, label]) => (
+                  <option key={id} value={id}>
+                    {label}
+                  </option>
+                ))}
+              </select>
               <input
                 className="input mono"
                 aria-label="Model ID"

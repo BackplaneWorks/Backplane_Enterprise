@@ -22,6 +22,7 @@ import {
 import { isSandboxEnabled } from '../lib/env';
 import { canAccessTab, getDefaultTabForRole, hasPermission, normalizeRole } from '../lib/rbac';
 import type {
+  Permission,
   AdminSection,
   ApprovalGate,
   AuditEntry,
@@ -84,6 +85,27 @@ function parseHash(hash: string): { tab: NavTab | null; section: AdminSection | 
   const tab = NAV_TABS.find((t) => t === rawTab) ?? null;
   const section = ADMIN_SECTIONS.find((sec) => sec === rawSection) ?? null;
   return { tab, section };
+}
+
+/**
+ * The server sends the browser back to plain paths after an external round trip
+ * (mailbox consent, Stripe, a failed sign-in): `/purchasing?mail=connected`,
+ * `/admin/billing`, `/login?error=…`. Map those onto the hash routes the portal uses.
+ */
+export function parsePath(
+  pathname: string,
+  search: string,
+): { tab: NavTab | null; section: AdminSection | null; notice: ToastMessage | null } {
+  const [rawTab, rawSection] = pathname.replace(/^\/+|\/+$/g, '').split('/');
+  const tab = NAV_TABS.find((t) => t === rawTab) ?? null;
+  const section = ADMIN_SECTIONS.find((sec) => sec === rawSection) ?? null;
+  let notice: ToastMessage | null = null;
+  if (tab === 'purchasing') {
+    const mail = new URLSearchParams(search).get('mail');
+    if (mail === 'connected') notice = { kind: 'success', text: 'Mailbox connected. Order emails will sync shortly.' };
+    else if (mail === 'failed') notice = { kind: 'error', text: 'The mailbox was not connected. Try again, or check the provider consent.' };
+  }
+  return { tab, section, notice };
 }
 
 export interface ToastMessage {
@@ -187,8 +209,10 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   useEffect(() => {
     if (!principal || typeof window === 'undefined') return;
     const next = activeTab === 'admin' ? `#/admin/${adminSection}` : `#/${activeTab}`;
-    if (window.location.hash !== next) {
-      window.history.replaceState(null, '', next);
+    // Always land on `/#/tab`: a return path (`/purchasing?mail=…`, `/login?error=…`) is spent once read.
+    const clean = window.location.pathname === '/' && window.location.search === '';
+    if (window.location.hash !== next || !clean) {
+      window.history.replaceState(null, '', `/${next}`);
     }
   }, [principal, activeTab, adminSection]);
 
@@ -261,48 +285,35 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const loadLiveResources = useCallback(async (me: Principal) => {
-    const [boardsRes, partsRes, ordersRes, vmsRes] = await Promise.allSettled([
-      api.listBoards(),
-      api.listParts(),
-      api.listOrders(),
-      api.listBoatVms(),
-    ]);
-    if (boardsRes.status === 'fulfilled') setBoards(boardsRes.value);
-    if (partsRes.status === 'fulfilled') setParts(partsRes.value);
-    if (ordersRes.status === 'fulfilled') setOrders(ordersRes.value);
-    if (vmsRes.status === 'fulfilled') setBoatVms(vmsRes.value);
+    // Ask only for what this principal may read: a 403 is noise in the console and the audit log.
+    const can = (perm: Permission) => hasPermission(me, perm);
+    const jobs: Array<Promise<unknown>> = [];
+    const load = <T,>(allowed: boolean, fetcher: () => Promise<T>, apply: (value: T) => void) => {
+      if (!allowed) return;
+      jobs.push(fetcher().then(apply, () => undefined));
+    };
 
-    if (me.role === 'org_admin') {
-      const [uRes, iRes, lRes, gRes, aRes, audRes, kRes, bRes, brRes] = await Promise.allSettled([
-        api.listUsers(),
-        api.listIdps(),
-        api.getLlmPolicy(),
-        api.listApprovalGates(),
-        api.listPendingApprovals(),
-        api.listAuditLogs(),
-        api.getKeyInfo(),
-        api.getBillingSummary(),
-        api.listBridges(),
-      ]);
-      if (uRes.status === 'fulfilled') setUsers(uRes.value);
-      if (iRes.status === 'fulfilled') setIdps(iRes.value);
-      if (lRes.status === 'fulfilled') setLlmPolicy(lRes.value);
-      if (gRes.status === 'fulfilled') setApprovalGates(gRes.value.gates);
-      if (aRes.status === 'fulfilled') setPendingApprovals(aRes.value);
-      if (audRes.status === 'fulfilled') setAuditLogs(audRes.value);
-      if (kRes.status === 'fulfilled') setKeyInfo(kRes.value);
-      if (bRes.status === 'fulfilled') setBilling(bRes.value);
-      if (brRes.status === 'fulfilled') setBridges(brRes.value);
-    }
+    load(can('BoardsRead'), api.listBoards, setBoards);
+    load(can('PartsRead'), api.listParts, setParts);
+    load(can('OrdersRead'), api.listOrders, setOrders);
+    load(can('VmUse') || can('VmManage'), api.listBoatVms, setBoatVms);
 
-    if (me.role === 'org_admin' || me.role === 'purchasing') {
-      const [mcRes, meRes] = await Promise.allSettled([
-        api.listMailConnectors(),
-        api.listOrderEmails(),
-      ]);
-      if (mcRes.status === 'fulfilled') setMailConnectors(mcRes.value);
-      if (meRes.status === 'fulfilled') setOrderEmails(meRes.value);
-    }
+    const admin = can('AdminManage');
+    load(admin, api.listUsers, setUsers);
+    load(admin, api.listIdps, setIdps);
+    load(admin, api.getLlmPolicy, setLlmPolicy);
+    load(admin, api.listApprovalGates, (res) => setApprovalGates(res.gates));
+    load(admin, api.getKeyInfo, setKeyInfo);
+    load(admin, api.listBridges, setBridges);
+    // The queue is also open to gate approvers (by default purchasing and librarians);
+    // the server lists only the gates the caller holds.
+    load(admin || can('OrdersApprove') || can('PartsRelease'), api.listPendingApprovals, setPendingApprovals);
+    load(can('AuditRead'), api.listAuditLogs, setAuditLogs);
+    load(can('BillingManage'), api.getBillingSummary, setBilling);
+    load(can('MailManage'), api.listMailConnectors, setMailConnectors);
+    load(can('MailManage'), api.listOrderEmails, setOrderEmails);
+
+    await Promise.all(jobs);
   }, []);
 
   const refreshAll = useCallback(async () => {
@@ -322,13 +333,16 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
         setPrincipal(normalized);
         setSandboxMode(false);
-        const fromHash = typeof window === 'undefined' ? null : parseHash(window.location.hash);
-        if (fromHash?.tab && canAccessTab(normalized, fromHash.tab)) {
-          setActiveTabState(fromHash.tab);
-          if (fromHash.section) setAdminSection(fromHash.section);
+        const fromHash = parseHash(window.location.hash);
+        const fromPath = parsePath(window.location.pathname, window.location.search);
+        const target = fromHash.tab ? fromHash : fromPath;
+        if (target.tab && canAccessTab(normalized, target.tab)) {
+          setActiveTabState(target.tab);
+          if (target.section) setAdminSection(target.section);
         } else {
           setActiveTabState('overview');
         }
+        if (fromPath.notice) setToast(fromPath.notice);
         await loadLiveResources(normalized);
       } catch {
         if (!active) return;

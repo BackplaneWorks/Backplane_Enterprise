@@ -91,9 +91,13 @@ export const CoDevView: React.FC = () => {
   const handleSubmitPinComment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pendingPin || !commentBody.trim()) return;
+    if (!currentRevision) {
+      notify('error', 'This board has no revision yet. Push one from KiCad before pinning comments.');
+      return;
+    }
 
     const payload = {
-      revisionId: currentRevision?.id ?? 'rev-latest',
+      revisionId: currentRevision.id,
       layer: pendingPin.layer,
       xMm: pendingPin.xMm,
       yMm: pendingPin.yMm,
