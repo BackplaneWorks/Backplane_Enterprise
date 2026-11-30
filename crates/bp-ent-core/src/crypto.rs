@@ -39,6 +39,10 @@ const CURRENT_TTL: Duration = Duration::from_secs(60);
 /// (crypto-shredded) tenant key remains usable by a running process, and
 /// keeps KMS calls to a handful per tenant per hour.
 const DEK_TTL: Duration = Duration::from_secs(600);
+/// Maximum number of unwrapped DEKs kept in process memory across tenants/versions.
+const MAX_CACHED_DEKS: usize = 4_096;
+/// Maximum number of tenant "current DEK version" pointers kept in process memory.
+const MAX_CACHED_CURRENT: usize = 4_096;
 
 /// 256-bit key material. Zeroed on drop; deliberately not `Debug`, `Clone` or `Serialize`.
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -509,7 +513,7 @@ impl EnvelopeCipher {
         loop {
             let next = self.inner.store.latest(tenant).await?.map(|d| d.version + 1).unwrap_or(1);
             if self.create_version(tenant, next).await? {
-                self.inner.current.lock().unwrap().insert(tenant, (next, Instant::now()));
+                self.insert_current_cached(tenant, next, MAX_CACHED_CURRENT);
                 return Ok(next);
             }
         }
@@ -539,8 +543,8 @@ impl EnvelopeCipher {
     /// its key rows to crypto-shred it; other processes follow within
     /// `DEK_TTL`).
     pub fn forget(&self, tenant: TenantId) {
-        self.inner.deks.lock().unwrap().retain(|(t, _), _| *t != tenant);
-        self.inner.current.lock().unwrap().remove(&tenant);
+        self.inner.deks.lock().unwrap_or_else(|e| e.into_inner()).retain(|(t, _), _| *t != tenant);
+        self.inner.current.lock().unwrap_or_else(|e| e.into_inner()).remove(&tenant);
     }
 
     pub async fn key_info(&self, tenant: TenantId) -> Result<Vec<KeyInfo>> {
@@ -559,12 +563,12 @@ impl EnvelopeCipher {
         if !self.inner.store.insert(tenant, &row).await? {
             return Ok(false);
         }
-        self.inner.deks.lock().unwrap().insert((tenant, version), (Arc::new(dek), Instant::now()));
+        self.insert_dek_cached(tenant, version, Arc::new(dek), MAX_CACHED_DEKS);
         Ok(true)
     }
 
     async fn current_dek(&self, tenant: TenantId) -> Result<(u32, Arc<KeyBytes>)> {
-        let cached = self.inner.current.lock().unwrap().get(&tenant).copied();
+        let cached = self.inner.current.lock().unwrap_or_else(|e| e.into_inner()).get(&tenant).copied();
         let version = match cached {
             Some((v, at)) if at.elapsed() < CURRENT_TTL => v,
             _ => {
@@ -577,7 +581,7 @@ impl EnvelopeCipher {
                         1
                     }
                 };
-                self.inner.current.lock().unwrap().insert(tenant, (v, Instant::now()));
+                self.insert_current_cached(tenant, v, MAX_CACHED_CURRENT);
                 v
             }
         };
@@ -590,7 +594,7 @@ impl EnvelopeCipher {
 
     async fn dek(&self, tenant: TenantId, version: u32) -> Result<Option<Arc<KeyBytes>>> {
         {
-            let mut deks = self.inner.deks.lock().unwrap();
+            let mut deks = self.inner.deks.lock().unwrap_or_else(|e| e.into_inner());
             match deks.get(&(tenant, version)) {
                 Some((k, at)) if at.elapsed() < DEK_TTL => return Ok(Some(k.clone())),
                 Some(_) => {
@@ -603,8 +607,39 @@ impl EnvelopeCipher {
             return Ok(None);
         };
         let key = Arc::new(self.inner.provider.unwrap(tenant, version, &row.kek_id, &row.wrapped).await?);
-        self.inner.deks.lock().unwrap().insert((tenant, version), (key.clone(), Instant::now()));
+        self.insert_dek_cached(tenant, version, key.clone(), MAX_CACHED_DEKS);
         Ok(Some(key))
+    }
+
+    fn insert_dek_cached(&self, tenant: TenantId, version: u32, key: Arc<KeyBytes>, cap: usize) {
+        let mut deks = self.inner.deks.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = cap.max(1);
+        let key_id = (tenant, version);
+        if !deks.contains_key(&key_id) && deks.len() >= cap {
+            deks.retain(|_, (_, at)| at.elapsed() < DEK_TTL);
+            while deks.len() >= cap {
+                let Some(oldest) = deks.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k) else {
+                    break;
+                };
+                deks.remove(&oldest);
+            }
+        }
+        deks.insert(key_id, (key, Instant::now()));
+    }
+
+    fn insert_current_cached(&self, tenant: TenantId, version: u32, cap: usize) {
+        let mut current = self.inner.current.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = cap.max(1);
+        if !current.contains_key(&tenant) && current.len() >= cap {
+            current.retain(|_, (_, at)| at.elapsed() < CURRENT_TTL);
+            while current.len() >= cap {
+                let Some(oldest) = current.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k) else {
+                    break;
+                };
+                current.remove(&oldest);
+            }
+        }
+        current.insert(tenant, (version, Instant::now()));
     }
 }
 
@@ -784,6 +819,42 @@ mod tests {
         assert!(parse_kek(&b64).is_err());
         assert!(parse_kek("k:AAAA").is_err());
         assert!(parse_kek(&format!("bad id:{b64}")).is_err());
+    }
+
+    #[tokio::test]
+    async fn dek_cache_prunes_and_bounds_entries_while_reloading_from_store() {
+        let store = Arc::new(MemDekStore::default());
+        let c = cipher_with(store.clone(), kek("k1", 7));
+        let t1 = TenantId::new();
+        let t2 = TenantId::new();
+        let t3 = TenantId::new();
+
+        let blob1 = c.seal(t1, b"doc", b"secret-1").await.unwrap();
+        let _blob2 = c.seal(t2, b"doc", b"secret-2").await.unwrap();
+
+        // Populate bounded caches with cap = 2 and verify inserting t3 evicts the oldest (t1).
+        c.inner.deks.lock().unwrap().clear();
+        c.inner.current.lock().unwrap().clear();
+        let k = Arc::new(KeyBytes::generate());
+        c.insert_dek_cached(t1, 1, k.clone(), 2);
+        c.insert_current_cached(t1, 1, 2);
+        std::thread::sleep(Duration::from_millis(2));
+        c.insert_dek_cached(t2, 1, k.clone(), 2);
+        c.insert_current_cached(t2, 1, 2);
+        c.insert_dek_cached(t3, 1, k, 2);
+        c.insert_current_cached(t3, 1, 2);
+
+        {
+            let deks = c.inner.deks.lock().unwrap();
+            let current = c.inner.current.lock().unwrap();
+            assert_eq!(deks.len(), 2);
+            assert_eq!(current.len(), 2);
+            assert!(!deks.contains_key(&(t1, 1)));
+            assert!(!current.contains_key(&t1));
+        }
+
+        // Open transparently reloads t1's evicted DEK from the backing store.
+        assert_eq!(c.open(t1, b"doc", &blob1).await.unwrap(), b"secret-1");
     }
 
     #[test]
