@@ -645,3 +645,55 @@ async fn purge_removes_expired_login_state() {
     tx.commit().await.unwrap();
     assert_eq!(bp_ent_api::jobs::purge_once(&ctx).await.unwrap(), 1);
 }
+
+#[tokio::test]
+async fn axum_rejections_return_json_error_envelope() {
+    let h = harness!();
+    let t = h.db.tenant("acme").await;
+    let (_, admin) = h.session(t, Role::OrgAdmin).await;
+
+    // 1. Missing required JSON field -> 422 JSON envelope (not Axum plain text).
+    let (s, v, hdrs) = h.call(Method::POST, "/v1/admin/users", Cred::Cookie(&admin), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(hdrs[header::CONTENT_TYPE], "application/json");
+    assert_eq!(v["error"]["code"], "invalid");
+    assert!(v["error"]["message"].as_str().unwrap_or("").contains("email"), "unexpected message: {v}");
+
+    // 2. Malformed JSON syntax -> 400 JSON envelope.
+    let bad_json = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/users")
+        .header(header::COOKIE, format!("{COOKIE}={admin}"))
+        .header(header::ORIGIN, TEST_ORIGIN)
+        .header("x-bp-csrf", "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{not-json"))
+        .unwrap();
+    let resp = h.app.clone().oneshot(bad_json).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
+    let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"]["code"], "invalid");
+
+    // 3. Wrong Content-Type -> 415 JSON envelope.
+    let wrong_ct = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/users")
+        .header(header::COOKIE, format!("{COOKIE}={admin}"))
+        .header(header::ORIGIN, TEST_ORIGIN)
+        .header("x-bp-csrf", "1")
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from("{}"))
+        .unwrap();
+    let resp = h.app.clone().oneshot(wrong_ct).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
+    let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"]["code"], "invalid");
+
+    // 4. Method not allowed -> 405 JSON envelope.
+    let (s, v, hdrs) = h.call(Method::PUT, "/v1/me", Cred::Cookie(&admin), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(hdrs[header::CONTENT_TYPE], "application/json");
+    assert_eq!(v["error"]["code"], "method_not_allowed");
+}

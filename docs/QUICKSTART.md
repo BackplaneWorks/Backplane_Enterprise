@@ -2,6 +2,20 @@
 
 Run the Enterprise control plane, enroll a Boat container (with zero inbound ports or Tailscale), link your Desktop hub through the Enterprise relay, and enable account-based mobile push.
 
+## 0. Local Zero-AWS Full-Stack Evaluation
+
+To run and test the complete Enterprise stack 100% locally (with local HTTPS OIDC, mock APNs, and local HTTPS mock Stripe — zero AWS resources required):
+
+```bash
+./infra/docker/local/bootstrap-local.sh
+```
+
+This starts `postgres`, `minio`, `local-oidc` (`https://localhost:8444`), `mock-apns` (`http://127.0.0.1:8099`), `mock-stripe` (`https://localhost:8445`), and `app` (`http://localhost:8080`), seeds orgs `acme` (all 5 RBAC roles) and `beta`, and writes test credentials (`0600`) to `/tmp/bp-ent-local/tokens.json` and `/tmp/bp-ent-local/e2e.env` plus the local CA cert to `/tmp/bp-ent-local/local-oidc-ca.crt`. Run the Playwright + API + Security suite against it with:
+
+```bash
+./e2e/scripts/run-live.sh live
+```
+
 ## 1. Start the Control Plane
 
 ```bash

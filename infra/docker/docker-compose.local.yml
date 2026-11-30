@@ -9,6 +9,11 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
     ports:
       - "${BIND_HOST:-127.0.0.1}:${MOCK_APNS_PORT:-8099}:8099"
     networks:
@@ -29,7 +34,11 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
     environment:
+      PYTHONDONTWRITEBYTECODE: "1"
       OIDC_ISSUER: https://local-oidc:8444
       OIDC_BROWSER_ORIGIN: https://localhost:8444
       OIDC_CLIENT_ID: ${LOCAL_OIDC_CLIENT_ID:-bp-local-client}
@@ -59,7 +68,11 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
     environment:
+      PYTHONDONTWRITEBYTECODE: "1"
       MOCK_STRIPE_KEY: ${STRIPE_SECRET_KEY:-sk_test_bp_local_only}
       BP_PUBLIC_ORIGIN: http://localhost:8080
     volumes:

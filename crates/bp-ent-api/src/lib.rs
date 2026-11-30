@@ -117,11 +117,79 @@ async fn common_headers(req: Request, next: Next) -> Response {
 }
 
 /// API responses are tenant data: never cached, never rendered as a page.
+/// Any plain-text Axum extractor/routing error (4xx/5xx without JSON body)
+/// is normalized into the canonical `{error:{code,message}}` JSON envelope.
 async fn api_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
+    if resp.status().is_client_error() || resp.status().is_server_error() {
+        let is_json = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+        if !is_json {
+            resp = normalize_error_response(resp).await;
+        }
+    }
     set_default(&mut resp, header::CACHE_CONTROL, "private, no-store");
     set_default(&mut resp, header::CONTENT_SECURITY_POLICY, "default-src 'none'; frame-ancestors 'none'");
     resp
+}
+
+async fn normalize_error_response(resp: Response) -> Response {
+    let (mut parts, body) = resp.into_parts();
+    let status = parts.status;
+    let bytes = axum::body::to_bytes(body, 4096).await.unwrap_or_default();
+    let code = match status {
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+        s if s.is_server_error() => "internal",
+        _ => "invalid",
+    };
+    let message = if status.is_server_error() {
+        "internal error".to_string()
+    } else {
+        let raw = String::from_utf8_lossy(&bytes);
+        let stripped = raw
+            .trim()
+            .strip_prefix("Failed to deserialize the JSON body into the target type: ")
+            .or_else(|| raw.trim().strip_prefix("Failed to parse the request body as JSON: "))
+            .or_else(|| raw.trim().strip_prefix("Failed to buffer the request body: "))
+            .unwrap_or(raw.trim());
+        let compact: String = stripped
+            .split(|c: char| c.is_control() || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut msg = if compact.is_empty() {
+            status.canonical_reason().unwrap_or("request failed").to_string()
+        } else {
+            compact
+        };
+        if msg.len() > 240 {
+            let mut end = 240;
+            while !msg.is_char_boundary(end) {
+                end -= 1;
+            }
+            msg.truncate(end);
+        }
+        msg
+    };
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    }))
+    .unwrap_or_else(|_| br#"{"error":{"code":"internal","message":"internal error"}}"#.to_vec());
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    Response::from_parts(parts, axum::body::Body::from(payload))
 }
 
 /// The portal bundle: scripts and styles only from our own origin.
