@@ -426,6 +426,10 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
         // Cost guardrails: monthly VM-minute cap (and, with billing, the
         // subscription gate) on every create / wake.
         state.guard = bp_ent_relay::GuardConfig::from_env()?;
+        #[cfg(feature = "orders")]
+        if orders.billing_enforced() {
+            state.gate = std::sync::Arc::new(BillingComputeGate { db: ctx.db.clone() });
+        }
         let client_relay_router = bp_ent_relay::client_router_with_state(state.clone());
         let mtls_relay_router = bp_ent_relay::mtls_router_with_state(state.clone());
 
@@ -512,5 +516,27 @@ impl bp_ent_relay::UsageMeterSink for StripeUsageSink {
             idempotency_key: u.idempotency_key.clone(),
         };
         bp_ent_orders::billing::record_vm_usage_for(&self.svc, u.tenant_id, &usage).await.map(|_| ())
+    }
+}
+
+/// Boat VMs only for tenants whose subscription is paid up (or exempt);
+/// dunning grace and lapsed subscriptions also stop running VMs.
+#[cfg(all(feature = "relay", feature = "orders"))]
+struct BillingComputeGate {
+    db: bp_ent_core::Db,
+}
+
+#[cfg(all(feature = "relay", feature = "orders"))]
+#[async_trait::async_trait]
+impl bp_ent_relay::ComputeGate for BillingComputeGate {
+    async fn verdict(&self, tenant: bp_ent_core::TenantId) -> bp_ent_core::Result<bp_ent_relay::ComputeVerdict> {
+        let e = bp_ent_orders::dunning::entitlement(&self.db, tenant).await?;
+        Ok(if e.can_run_compute() {
+            bp_ent_relay::ComputeVerdict::Allow
+        } else if e.must_stop_compute() {
+            bp_ent_relay::ComputeVerdict::DenyAndStop
+        } else {
+            bp_ent_relay::ComputeVerdict::Deny
+        })
     }
 }
