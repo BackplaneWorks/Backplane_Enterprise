@@ -107,7 +107,8 @@ export const HttpLibModal: React.FC<HttpLibModalProps> = ({ open, onClose }) => 
             <h3 className="panel-title">Connect KiCad</h3>
             <span className="panel-meta">{principal.tenantSlug}.kicad_httplib</span>
           </div>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={handleClose}>
+          {/* Focus starts inside the dialog, so Escape closes it from the keyboard. */}
+          <button type="button" className="btn btn-ghost btn-sm" autoFocus onClick={handleClose}>
             Close
           </button>
         </header>

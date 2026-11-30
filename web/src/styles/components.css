@@ -1270,3 +1270,20 @@ button.item-link:hover {
 .tbl td > .cell-main {
   white-space: nowrap;
 }
+
+/* Legibility: second lines that carry data (a manufacturer under an MPN, an e-mail under a
+   name, an order's reference line, column heads, a stat's caption) are set in --dim.
+   --faint (about 3:1 on the dark panel) is kept for decoration and placeholders only. */
+.cell-sub,
+.item-meta,
+.stat-sub,
+.tbl th,
+.panel-foot {
+  color: var(--dim);
+}
+
+/* A selectable row takes keyboard focus like a control. */
+.tbl tr.click:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}

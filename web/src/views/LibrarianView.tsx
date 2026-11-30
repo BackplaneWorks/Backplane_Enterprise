@@ -440,7 +440,15 @@ export const LibrarianView: React.FC = () => {
                       <tr
                         key={part.id}
                         className={`click${part.id === selectedPart?.id ? ' sel' : ''}`}
+                        tabIndex={0}
+                        aria-selected={part.id === selectedPart?.id}
                         onClick={() => setSelectedPartId(part.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setSelectedPartId(part.id);
+                          }
+                        }}
                       >
                         <td className="dim nowrap">{part.partNumber}</td>
                         <td>

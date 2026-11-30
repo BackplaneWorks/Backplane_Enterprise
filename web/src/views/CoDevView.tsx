@@ -403,6 +403,7 @@ export const CoDevView: React.FC = () => {
                       key={id}
                       type="button"
                       className={mode === id ? 'on' : ''}
+                      aria-pressed={mode === id}
                       onClick={() => setMode(id)}
                     >
                       {label}
