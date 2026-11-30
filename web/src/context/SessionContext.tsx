@@ -1,25 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { ApiError, SESSION_ENDED_EVENT } from '../api/client';
 import { api } from '../api/endpoints';
-import {
-  INITIAL_APPROVAL_GATES,
-  INITIAL_AUDIT_LOGS,
-  INITIAL_BILLING,
-  INITIAL_BOARDS,
-  INITIAL_BOAT_VMS,
-  INITIAL_BOM_LINES,
-  INITIAL_BRIDGES,
-  INITIAL_IDPS,
-  INITIAL_KEY_INFO,
-  INITIAL_LLM_POLICY,
-  INITIAL_MAIL_CONNECTORS,
-  INITIAL_ORDERS,
-  INITIAL_ORDER_EMAILS,
-  INITIAL_PARTS,
-  INITIAL_PENDING_APPROVALS,
-  INITIAL_USERS,
-  buildSandboxPrincipal,
-} from '../data/sandboxData';
 import { isSandboxEnabled } from '../lib/env';
 import { canAccessTab, getDefaultTabForRole, hasPermission, normalizeRole } from '../lib/rbac';
 import type {
@@ -167,6 +148,8 @@ interface SessionContextValue {
   recordAudit: (action: string, target: string) => void;
 }
 
+type SandboxData = typeof import('../data/sandboxData');
+
 const SessionContext = createContext<SessionContextValue | null>(null);
 
 export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -237,24 +220,24 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return () => window.removeEventListener('hashchange', onHashChange);
   }, [principal]);
 
-  const applyStores = useCallback((seed: 'sandbox' | 'empty') => {
-    const demo = seed === 'sandbox';
-    setBoards(demo ? INITIAL_BOARDS : []);
-    setParts(demo ? INITIAL_PARTS : []);
-    setBomLines(demo ? INITIAL_BOM_LINES : []);
-    setOrders(demo ? INITIAL_ORDERS : []);
-    setMailConnectors(demo ? INITIAL_MAIL_CONNECTORS : []);
-    setOrderEmails(demo ? INITIAL_ORDER_EMAILS : []);
-    setBoatVms(demo ? INITIAL_BOAT_VMS : []);
-    setLlmPolicy(demo ? INITIAL_LLM_POLICY : EMPTY_LLM_POLICY);
-    setApprovalGates(demo ? INITIAL_APPROVAL_GATES : []);
-    setPendingApprovals(demo ? INITIAL_PENDING_APPROVALS : []);
-    setAuditLogs(demo ? INITIAL_AUDIT_LOGS : []);
-    setKeyInfo(demo ? INITIAL_KEY_INFO : EMPTY_KEY_INFO);
-    setBilling(demo ? INITIAL_BILLING : EMPTY_BILLING);
-    setIdps(demo ? INITIAL_IDPS : []);
-    setUsers(demo ? INITIAL_USERS : []);
-    setBridges(demo ? INITIAL_BRIDGES : []);
+  // The demo organization is a separate chunk: a production page never downloads it.
+  const applyStores = useCallback((demo: SandboxData | null) => {
+    setBoards(demo ? demo.INITIAL_BOARDS : []);
+    setParts(demo ? demo.INITIAL_PARTS : []);
+    setBomLines(demo ? demo.INITIAL_BOM_LINES : []);
+    setOrders(demo ? demo.INITIAL_ORDERS : []);
+    setMailConnectors(demo ? demo.INITIAL_MAIL_CONNECTORS : []);
+    setOrderEmails(demo ? demo.INITIAL_ORDER_EMAILS : []);
+    setBoatVms(demo ? demo.INITIAL_BOAT_VMS : []);
+    setLlmPolicy(demo ? demo.INITIAL_LLM_POLICY : EMPTY_LLM_POLICY);
+    setApprovalGates(demo ? demo.INITIAL_APPROVAL_GATES : []);
+    setPendingApprovals(demo ? demo.INITIAL_PENDING_APPROVALS : []);
+    setAuditLogs(demo ? demo.INITIAL_AUDIT_LOGS : []);
+    setKeyInfo(demo ? demo.INITIAL_KEY_INFO : EMPTY_KEY_INFO);
+    setBilling(demo ? demo.INITIAL_BILLING : EMPTY_BILLING);
+    setIdps(demo ? demo.INITIAL_IDPS : []);
+    setUsers(demo ? demo.INITIAL_USERS : []);
+    setBridges(demo ? demo.INITIAL_BRIDGES : []);
   }, []);
 
   const recordAudit = useCallback(
@@ -357,7 +340,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (sandboxMode || !principal) return;
     const onEnded = () => {
       setPrincipal(null);
-      applyStores('empty');
+      applyStores(null);
       setLoadErrors([]);
       setSessionEnded(true);
       setToast(null);
@@ -421,15 +404,17 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const enterSandboxAsRole = useCallback((role: Role) => {
     if (!isSandboxEnabled()) return;
-    const nextPrincipal = buildSandboxPrincipal(role);
+    void import('../data/sandboxData').then((demo) => {
+    const nextPrincipal = demo.buildSandboxPrincipal(role);
     // Seed once; switching preview role keeps edits made in the sandbox.
-    if (!sandboxMode) applyStores('sandbox');
+    if (!sandboxMode) applyStores(demo);
     setPrincipal(nextPrincipal);
     setSandboxMode(true);
     setActiveTabState(getDefaultTabForRole(role));
     setAdminSection('llm');
     // The banner and the top bar already say this is the sandbox: no toast over the page.
     setToast(null);
+    });
   }, [applyStores, sandboxMode]);
 
   const signOut = useCallback(async () => {
@@ -443,7 +428,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setPrincipal(null);
     setSandboxMode(false);
     setToast(null);
-    applyStores('empty');
+    applyStores(null);
     if (typeof window !== 'undefined' && window.location.hash) {
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
     }
