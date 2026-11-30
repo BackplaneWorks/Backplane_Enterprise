@@ -3,6 +3,7 @@ import { useSession } from '../context/SessionContext';
 import { initials, personName } from '../lib/format';
 import { canAccessTab, roleLabel } from '../lib/rbac';
 import type { AdminSection, NavTab } from '../types/domain';
+import { BillingBanner } from './BillingBanner';
 import { Icon, Mark, Status, ThemeSwitch, type IconName } from './ui';
 
 const TABS: Array<{ id: NavTab; label: string; crumb: string; icon: IconName }> = [
@@ -191,6 +192,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             </strong>
           </div>
         )}
+
+        {/* External reviewers see only boards: no billing request for them. */}
+        <BillingBanner enabled={Boolean(principal) && principal?.role !== 'external_reviewer' && !sandboxMode} />
 
         {loadErrors.length > 0 && (
           <div className="banner bad" role="alert">
