@@ -328,7 +328,11 @@ export const OverviewView: React.FC = () => {
                           <div className="break">{entry.action}</div>
                           <div className="cell-sub break">{entry.target}</div>
                         </td>
-                        <td className="dim break">{entry.actorEmail ?? entry.actor ?? 'system'}</td>
+                        <td className="dim">
+                          <div className="clip" title={entry.actorEmail ?? entry.actor ?? 'system'}>
+                            {entry.actorEmail ?? entry.actor ?? 'system'}
+                          </div>
+                        </td>
                         <td className="r faint nowrap">{fmtTime(entry.timestamp)}</td>
                       </tr>
                     ))}

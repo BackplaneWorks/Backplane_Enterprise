@@ -1220,3 +1220,11 @@ button.item-link:hover {
 .tbl-wrap {
   position: relative;
 }
+
+/* One line in a table cell, cut with an ellipsis (the full text is in its title). */
+.tbl .clip {
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

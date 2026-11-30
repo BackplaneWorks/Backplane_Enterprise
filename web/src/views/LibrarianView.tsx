@@ -34,7 +34,11 @@ export const LibrarianView: React.FC = () => {
   const [newFamily, setNewFamily] = useState<IpcPackageFamily>('QFN');
   const [newPins, setNewPins] = useState(16);
   const [newPitch, setNewPitch] = useState(0.5);
-  const [newDatasheet, setNewDatasheet] = useState('https://www.ti.com/lit/ds/symlink/tps54302.pdf');
+  const [newDatasheet, setNewDatasheet] = useState('');
+  const [newPartNumber, setNewPartNumber] = useState('');
+  const [newPrice, setNewPrice] = useState('');
+  const [newBodyW, setNewBodyW] = useState(4);
+  const [newBodyL, setNewBodyL] = useState(4);
 
   if (!principal) return null;
 
@@ -73,13 +77,24 @@ export const LibrarianView: React.FC = () => {
     }
   };
 
+  // Offer the next number in the library's own series (highest trailing number + 1); editable.
+  const suggestedPartNumber = (() => {
+    let best: { prefix: string; n: number; width: number } | null = null;
+    for (const p of parts) {
+      const m = /^(.*?)(\d+)$/.exec(p.partNumber);
+      if (m && (!best || Number(m[2]) > best.n)) best = { prefix: m[1], n: Number(m[2]), width: m[2].length };
+    }
+    return best ? `${best.prefix}${String(best.n + 1).padStart(best.width, '0')}` : 'PN-0001';
+  })();
+  const partNumber = (newPartNumber.trim() || suggestedPartNumber).trim();
+
   // One spec feeds both the live preview and the saved part.
   const draftSpec: Ipc7351Spec = {
     family: newFamily,
     pinCount: newPins,
     pitchMm: newPitch,
-    bodyWidthMm: newFamily === 'CHIP' ? 1.6 : 4.0,
-    bodyLengthMm: newFamily === 'CHIP' ? 3.2 : 4.0,
+    bodyWidthMm: newBodyW,
+    bodyLengthMm: newBodyL,
     padWidthMm: newFamily === 'CHIP' ? 0.9 : 0.3,
     padLengthMm: newFamily === 'CHIP' ? 1.2 : 0.85,
     thermalPadMm: newFamily === 'QFN' ? 2.1 : undefined,
@@ -87,7 +102,12 @@ export const LibrarianView: React.FC = () => {
 
   const handleCreatePart = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newMpn.trim() || !newMfr.trim()) return;
+    if (!newMpn.trim() || !newMfr.trim() || !partNumber) return;
+    const price = newPrice.trim() === '' ? 0 : Number(newPrice);
+    if (!Number.isFinite(price) || price < 0) {
+      notify('error', 'Unit price must be a positive number, or left empty.');
+      return;
+    }
     const safeDs = sanitizeExternalUrl(newDatasheet);
     if (newDatasheet.trim() && !safeDs) {
       notify('error', 'Datasheet URL must be a valid public https:// URL.');
@@ -95,18 +115,19 @@ export const LibrarianView: React.FC = () => {
     }
 
     const payload: Omit<LibraryPart, 'id' | 'whereUsed' | 'updatedAt'> = {
-      partNumber: `BP-NEW-${Math.floor(1000 + Math.random() * 8999)}`,
+      partNumber,
       mpn: newMpn.trim(),
       manufacturer: newMfr.trim(),
       category: newCategory,
       value: newValue.trim() || newMpn.trim(),
       packageName: `${newFamily}-${newPins}`,
       lifecycle: 'Draft',
-      preferredByFab: true,
-      fabStockQty: 1250,
-      unitPriceUsd: 1.45,
+      // Stock and fab preference come from sourcing, never from this form.
+      preferredByFab: false,
+      fabStockQty: 0,
+      unitPriceUsd: price,
       datasheetUrl: safeDs ?? '',
-      description: `Created in Web Librarian (${newFamily}-${newPins} IPC-7351)`,
+      description: newValue.trim(),
       attributes: {
         Package: `${newFamily}-${newPins}`,
         Pitch: `${newPitch} mm`,
@@ -130,6 +151,9 @@ export const LibrarianView: React.FC = () => {
       setNewMpn('');
       setNewMfr('');
       setNewValue('');
+      setNewPartNumber('');
+      setNewPrice('');
+      setNewDatasheet('');
       recordAudit('librarian.part.created', created.mpn);
       notify('success', `Created ${created.mpn} (${created.partNumber}) in Draft state.`);
     } catch (err) {
@@ -184,6 +208,30 @@ export const LibrarianView: React.FC = () => {
           <div className="split">
             <form className="panel-body stack" onSubmit={(e) => void handleCreatePart(e)}>
               <div className="form-grid two">
+                <label className="field">
+                  <span className="field-cap">Internal part # *</span>
+                  <input
+                    className="input mono"
+                    maxLength={64}
+                    value={newPartNumber}
+                    onChange={(e) => setNewPartNumber(e.target.value)}
+                    placeholder={suggestedPartNumber}
+                  />
+                  <span className="field-hint">
+                    Your organization&apos;s own number, unique in the library. Empty takes the next one:{' '}
+                    {suggestedPartNumber}.
+                  </span>
+                </label>
+                <label className="field">
+                  <span className="field-cap">Unit price (USD)</span>
+                  <input
+                    className="input mono"
+                    inputMode="decimal"
+                    value={newPrice}
+                    onChange={(e) => setNewPrice(e.target.value)}
+                    placeholder="optional"
+                  />
+                </label>
                 <label className="field">
                   <span className="field-cap">MPN *</span>
                   <input
@@ -259,11 +307,37 @@ export const LibrarianView: React.FC = () => {
                     onChange={(e) => setNewPitch(Number(e.target.value) || 0.5)}
                   />
                 </label>
+                <label className="field">
+                  <span className="field-cap">Body width (mm)</span>
+                  <input
+                    className="input mono"
+                    type="number"
+                    step="0.05"
+                    min={0.2}
+                    max={100}
+                    value={newBodyW}
+                    onChange={(e) => setNewBodyW(Number(e.target.value) || 0.2)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-cap">Body length (mm)</span>
+                  <input
+                    className="input mono"
+                    type="number"
+                    step="0.05"
+                    min={0.2}
+                    max={100}
+                    value={newBodyL}
+                    onChange={(e) => setNewBodyL(Number(e.target.value) || 0.2)}
+                  />
+                </label>
               </div>
               <label className="field">
                 <span className="field-cap">Datasheet URL (https only)</span>
                 <input
                   className="input"
+                  type="url"
+                  placeholder="https://"
                   value={newDatasheet}
                   onChange={(e) => setNewDatasheet(e.target.value)}
                 />

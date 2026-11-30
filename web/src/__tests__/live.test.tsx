@@ -221,4 +221,28 @@ describe('live session', () => {
     await waitFor(() => expect(screen.getByText(/Motor controller created/)).toBeInTheDocument());
     expect(writes[1].body).toEqual({ name: 'Motor controller', slug: 'motor-controller', description: '', widthMm: 100, heightMm: 80, layerCount: 4 });
   });
+
+  it('creates a part with only what the librarian entered: no invented stock, price or number', async () => {
+    const writes: Write[] = [];
+    serve(
+      { ...base, role: 'librarian', permissions: ['parts:read', 'parts:write', 'parts:release'] },
+      { '/v1/librarian/parts': [] },
+      writes,
+      (w) => ({ ...(w.body as object), id: 'p-9', whereUsed: [], updatedAt: '2026-11-30T00:00:00Z' }),
+    );
+    window.history.replaceState(null, '', '/#/librarian');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('The library is empty')).toBeInTheDocument());
+    fireEvent.click(screen.getAllByText('+ New Library Part')[0]);
+    fireEvent.change(screen.getByPlaceholderText('RP2350A'), { target: { value: 'STM32G431CBT6' } });
+    fireEvent.change(screen.getByPlaceholderText('Raspberry Pi'), { target: { value: 'STMicroelectronics' } });
+    fireEvent.click(screen.getByText('Save Part to Tenant Library'));
+    await waitFor(() => expect(writes.length).toBe(1));
+    const body = writes[0].body as Record<string, unknown>;
+    expect(body.partNumber).toBe('PN-0001');
+    expect(body.preferredByFab).toBe(false);
+    expect(body.fabStockQty).toBe(0);
+    expect(body.unitPriceUsd).toBe(0);
+    expect(body.datasheetUrl).toBe('');
+  });
 });
