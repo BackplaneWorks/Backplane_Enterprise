@@ -452,10 +452,31 @@ async fn desktop_sign_in_needs_the_code_and_the_verifier_once() {
 
     // A code minted for acme does nothing when relabelled as another tenant.
     let other = h.db.tenant("globex").await;
-    let code = code_of(login(desktop).await);
+    let code = code_of(login(desktop.clone()).await);
     let forged = code.replacen(&t.0.simple().to_string(), &other.0.simple().to_string(), 1);
     let (s, _, _) = h.call(Method::POST, "/v1/auth/desktop/token", Cred::None, Some(json!({ "code": forged, "codeVerifier": verifier }))).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // A suspended user is denied AND their single-use code is burned so later reactivation cannot replay it.
+    let susp_code = code_of(login(desktop).await);
+    let mut adm = ctx.db.tenant_tx(t).await.unwrap();
+    sqlx::query("UPDATE users SET status = 'suspended' WHERE tenant_id = $1 AND email = 'dev@acme.test'")
+        .bind(t.0)
+        .execute(&mut *adm)
+        .await
+        .unwrap();
+    adm.commit().await.unwrap();
+    let (s, _, _) = h.call(Method::POST, "/v1/auth/desktop/token", Cred::None, Some(json!({ "code": susp_code, "codeVerifier": verifier }))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let mut adm = ctx.db.tenant_tx(t).await.unwrap();
+    sqlx::query("UPDATE users SET status = 'active' WHERE tenant_id = $1 AND email = 'dev@acme.test'")
+        .bind(t.0)
+        .execute(&mut *adm)
+        .await
+        .unwrap();
+    adm.commit().await.unwrap();
+    let (s, _, _) = h.call(Method::POST, "/v1/auth/desktop/token", Cred::None, Some(json!({ "code": susp_code, "codeVerifier": verifier }))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "suspended-user desktop code must be burned on first attempt");
 }
 
 #[tokio::test]

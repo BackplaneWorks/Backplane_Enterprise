@@ -6,15 +6,12 @@ metadata:
   labels:
     {{- include "bp-ent.labels" . | nindent 4 }}
   annotations:
+    # bp-ent-api sets strict per-route CSP (default-src 'none' on /v1/* vs portal CSP),
+    # HSTS, Referrer-Policy: no-referrer, Permissions-Policy, and COOP directly,
+    # avoiding ingress-nginx configuration-snippet (blocked by default per CVE-2021-25742).
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
-    nginx.ingress.kubernetes.io/configuration-snippet: |
-      more_set_headers "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
-      more_set_headers "X-Content-Type-Options: nosniff";
-      more_set_headers "X-Frame-Options: DENY";
-      more_set_headers "Referrer-Policy: strict-origin-when-cross-origin";
-      more_set_headers "Strict-Transport-Security: max-age=31536000; includeSubDomains";
     {{- with .Values.ingress.annotations }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

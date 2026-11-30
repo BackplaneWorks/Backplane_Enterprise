@@ -33,10 +33,71 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.api.port }}
+    {{- if .Values.web.standalone.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: web
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+    {{- end }}
     {{- if .Values.relay.enabled }}
     # Boat VM outbound mTLS listener (port 8443): verified by TLS 1.3 WebPkiClientVerifier.
     - ports:
         - protocol: TCP
           port: {{ .Values.api.mtlsPort }}
     {{- end }}
+{{- if .Values.web.standalone.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "bp-ent.fullname" . }}-allow-web
+  labels:
+    {{- include "bp-ent.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: web
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressNamespace | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.web.standalone.port }}
+{{- end }}
+{{- if .Values.relay.standalone.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "bp-ent.fullname" . }}-allow-relay
+  labels:
+    {{- include "bp-ent.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: relay
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressNamespace | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.relay.standalone.clientPort }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.relay.standalone.mtlsPort }}
+{{- end }}
 {{- end }}

@@ -647,6 +647,9 @@ async fn desktop_token(State(st): State<ApiState>, ConnectInfo(peer): ConnectInf
         .await?
         .unwrap_or(false);
     if !active {
+        // Burn the single-use code even for a suspended user so it cannot be
+        // replayed if the account is later re-activated.
+        tx.commit().await?;
         return Err(Error::Unauthorized);
     }
     let name: String = req.device_name.as_deref().unwrap_or("Backplane desktop").chars().filter(|c| !c.is_control()).take(100).collect();

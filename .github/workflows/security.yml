@@ -57,9 +57,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --all-features --locked
       - name: security regression suite
         run: cargo test -p bp-ent-sectest --locked -- --include-ignored
 

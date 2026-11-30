@@ -53,27 +53,40 @@ impl ApiState {
     }
 }
 
+const DEFAULT_RATE_LIMIT_MAX_KEYS: usize = 50_000;
+
 /// Fixed-window counter per key. In-process: a backstop for self-host and a
 /// second layer behind the WAF rate rule on AWS.
 #[derive(Clone)]
 pub struct RateLimiter {
     max: u32,
     window: Duration,
+    max_keys: usize,
     hits: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
 }
 
 impl RateLimiter {
     pub fn new(max: u32, window: Duration) -> Self {
-        Self { max, window, hits: Arc::new(Mutex::new(HashMap::new())) }
+        Self::with_max_keys(max, window, DEFAULT_RATE_LIMIT_MAX_KEYS)
     }
 
-    /// Count one hit; false when the key is over its limit.
+    pub fn with_max_keys(max: u32, window: Duration, max_keys: usize) -> Self {
+        Self { max, window, max_keys: max_keys.max(1), hits: Arc::new(Mutex::new(HashMap::new())) }
+    }
+
+    /// Count one hit; false when the key is over its limit or when the table
+    /// is full of active keys from a flood.
     pub fn allow(&self, key: &str) -> bool {
         let now = Instant::now();
-        let mut hits = self.hits.lock().unwrap();
-        if hits.len() > 50_000 {
+        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        if hits.len() >= self.max_keys {
             let window = self.window;
             hits.retain(|_, (start, _)| now.duration_since(*start) < window);
+        }
+        if !hits.contains_key(key) && hits.len() >= self.max_keys {
+            // Fail closed under distributed distinct-key floods rather than
+            // growing the map unboundedly or evicting active rate-limit state.
+            return false;
         }
         let entry = hits.entry(key.to_string()).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
@@ -128,6 +141,19 @@ mod tests {
         assert!(l.allow("a"));
         std::thread::sleep(Duration::from_millis(5));
         assert!(l.allow("a"));
+    }
+
+    #[test]
+    fn rate_limiter_caps_tracked_keys_under_flood() {
+        let l = RateLimiter::with_max_keys(3, Duration::from_millis(20), 2);
+        assert!(l.allow("ip-1"));
+        assert!(l.allow("ip-2"));
+        // New distinct keys beyond capacity fail closed while existing keys still increment.
+        assert!(!l.allow("ip-3"));
+        assert!(l.allow("ip-1"));
+        // After the window expires, stale entries are pruned so capacity recovers.
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(l.allow("ip-3"));
     }
 
     #[test]
