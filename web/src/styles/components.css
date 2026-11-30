@@ -1353,3 +1353,16 @@ button.item-link:hover {
   border-bottom: 0;
   border-top: 1px solid var(--line);
 }
+
+/* On a phone a panel head's controls take their own lines rather than run off the edge. */
+@media (max-width: 560px) {
+  .panel-head > .row.nowrap:last-child {
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .seg {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}
