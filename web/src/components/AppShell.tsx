@@ -92,7 +92,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         </div>
 
         <nav className="nav">
-          <div className="nav-cap">Workspace</div>
+          <div className="nav-cap">Organization</div>
           {TABS.filter((t) => canAccessTab(principal, t.id)).map((tab) => {
             const count = counts[tab.id];
             return (
