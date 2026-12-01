@@ -178,4 +178,40 @@ describe('credentials on a remote hub', () => {
     expect(code).not.toMatch(/token|desktop-bridge|vm-id/);
     expect(connectCommands('https://ent.example', 'acme').split('\n')).toHaveLength(2);
   });
+
+  it('shows a linked desktop hub with nothing to wake, enroll or copy, and unlinks it', async () => {
+    const { writes } = serve({ kind: 'desktop', name: 'pat-desk', kicadVersion: '', region: '' });
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-desk')).toBeInTheDocument());
+    expect(screen.getByText('Desktop hub')).toBeInTheDocument();
+    expect(screen.getByText('connected')).toBeInTheDocument();
+    for (const name of ['Wake', 'Stop', 'Connect', 'Enroll', 'Credentials']) {
+      expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink pat-desk' }));
+    expect(writes).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink desktop hub' }));
+    await waitFor(() => expect(writes).toEqual([{ method: 'POST', path: `/v1/machines/desktop/${VM}/unlink` }]));
+    await waitFor(() => expect(screen.queryByText('pat-desk')).not.toBeInTheDocument());
+    expect(document.body.textContent ?? '').not.toMatch(/boat/i);
+  });
+
+  it('says a desktop hub whose computer is off is away, not stopped', async () => {
+    serve({ kind: 'desktop', name: 'pat-desk', tunnelState: 'stopped' });
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-desk')).toBeInTheDocument());
+    expect(screen.getByText('away')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Wake' })).not.toBeInTheDocument();
+  });
+
+  it('shows no desktop hub wording for a server that sends no kind', async () => {
+    serve();
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
+    expect(screen.queryByText('Desktop hub')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Unlink/ })).not.toBeInTheDocument();
+  });
 });
