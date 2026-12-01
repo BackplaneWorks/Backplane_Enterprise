@@ -328,7 +328,8 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     # ------------------------------------------- connect: the desktop reaches its remote hub
     # A stand-in for the hub on the VM (the other suites run real hubs; this
     # checks `connect` finds the VM and carries a request there and back).
-    hub_port, peer_port = free_port(), free_port()
+    # No --peer-listen below: connect gives each remote hub its own local port, derived from the VM's id.
+    hub_port, peer_port = free_port(), 41000 + uuid.UUID(vm["id"]).int % 9000
     stub = os.path.join(TMP, "stub_hub.py")
     with open(stub, "w") as f:
         f.write("import http.server,sys\n"
@@ -345,7 +346,7 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
                                    "--peer-listen", f"127.0.0.1:{free_port()}"], env=CLIENT_ENV, stdout=agent_log, stderr=subprocess.STDOUT)
     procs.append(stub_agent)
     conn_log = open(os.path.join(TMP, "connect.log"), "w")
-    conn = subprocess.Popen([RELAY, "connect", "--home", desk, "--peer-listen", f"127.0.0.1:{peer_port}", "--local-hub", f"http://127.0.0.1:{free_port()}"],
+    conn = subprocess.Popen([RELAY, "connect", "--home", desk, "--local-hub", f"http://127.0.0.1:{free_port()}"],
                             env=CLIENT_ENV, stdout=conn_log, stderr=subprocess.STDOUT)
     procs.append(conn)
     reached = None
@@ -359,8 +360,8 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     conn_log.flush()
     said = open(os.path.join(TMP, "connect.log")).read()
     OUTPUTS.append(said)
-    check(reached == {"ok": True, "hub": "ann-hub"} and "Connecting to remote hub ann-hub" in said,
-          "connect (no flags but the home) finds ann's remote hub and a request reaches it through the relay and back")
+    check(reached == {"ok": True, "hub": "ann-hub"} and "Connecting to remote hub ann-hub" in said and f"http://127.0.0.1:{peer_port} " in said,
+          "connect (no flags but the home) finds ann's remote hub on that hub's own local port, and a request reaches it through the relay and back")
     st, vms_now = api("GET", "/v1/vms", desk_tok_early)
     check(any(v["id"] == vm["id"] and v["tunnelState"] == "connected_mtls" for v in vms_now), "the server shows the remote hub online")
     r = run([RELAY, "status", "--home", desk])
