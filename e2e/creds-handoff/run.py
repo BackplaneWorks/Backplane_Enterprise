@@ -469,7 +469,7 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
 
         if over_link:
             # A second remote hub of the same person, paired from the same desktop. Each gets its own local
-            # port from connect; on one shared port the desktop's hub refused the second as already linked.
+            # port from connect; forced onto the first one's port, this second pairing does not complete.
             st, vm2 = api("POST", "/v1/vms", tok["admin"], {"name": "ann-hub-2", "assignedUserId": ann_id})
             assert st in (200, 201), f"create second vm {st} {vm2}"
             certs2 = enroll(vm2["id"], tok["admin"], "vm-c")
@@ -479,15 +479,17 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
             two = [start_hub("vmhub2", vm2_hub_home, p_vm2, door_of(vm2), "vm2-hub.log")]
             vm2_side = dict(CLIENT_ENV, HOME=os.path.join(TMP, "vm-c"))
             mtls2 = ["--ca-cert", f"{certs2}/ca.pem", "--client-cert", f"{certs2}/device.crt", "--client-key", f"{certs2}/device.key"]
-            two.append(subprocess.Popen([RELAY, "boat-agent", "--relay-url", f"wss://127.0.0.1:{MTLS_PORT}/v1/relay/boat/connect", *mtls2, "--local-hub", f"http://127.0.0.1:{p_vm2}",
+            def started(pr):   # registered at once, so the cleanup at the end of the run has it whatever happens next
+                procs.append(pr)
+                two.append(pr)
+                return pr
+            started(subprocess.Popen([RELAY, "boat-agent", "--relay-url", f"wss://127.0.0.1:{MTLS_PORT}/v1/relay/boat/connect", *mtls2, "--local-hub", f"http://127.0.0.1:{p_vm2}",
                                          "--peer-listen", f"127.0.0.1:{free_port()}"], env=vm2_side, stdout=open(os.path.join(TMP, "agent3.log"), "w"), stderr=subprocess.STDOUT))
-            two.append(subprocess.Popen([RELAY, "vm-pairing", "--api-url", MTLS_API, *mtls2, "--home", vm2_hub_home, "--backplane-bin", cli_bin, "--watch", "2"],
+            started(subprocess.Popen([RELAY, "vm-pairing", "--api-url", MTLS_API, *mtls2, "--home", vm2_hub_home, "--backplane-bin", cli_bin, "--watch", "2"],
                                         env=vm2_side, stdout=open(os.path.join(TMP, "vm2-pairing.log"), "w"), stderr=subprocess.STDOUT))
             pair2_log = os.path.join(TMP, "connect-pair2.log")
-            cp2 = subprocess.Popen([RELAY, "connect", "--home", desk, "--vm", "ann-hub-2", "--pair", "--backplane-bin", cli_bin, "--local-hub", f"http://127.0.0.1:{p_desk}"],
-                                   env=dict(CLIENT_ENV, HOME=TMP), stdout=open(pair2_log, "w"), stderr=subprocess.STDOUT)
-            two.append(cp2)
-            procs.extend(two)
+            cp2 = started(subprocess.Popen([RELAY, "connect", "--home", desk, "--vm", "ann-hub-2", "--pair", "--backplane-bin", cli_bin, "--local-hub", f"http://127.0.0.1:{p_desk}"],
+                                   env=dict(CLIENT_ENV, HOME=TMP), stdout=open(pair2_log, "w"), stderr=subprocess.STDOUT))
             said2 = ""
             for _ in range(240):
                 said2 = open(pair2_log).read()
