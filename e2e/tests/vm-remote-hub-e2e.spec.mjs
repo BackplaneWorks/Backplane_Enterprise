@@ -10,6 +10,7 @@ import { apiFetch, BASE_URL } from '../lib/api-client.mjs';
 const ADMIN_TOKEN = process.env.BP_ADMIN_TOKEN;
 const ENG_TOKEN = process.env.BP_ENGINEER_TOKEN;
 const BETA_TOKEN = process.env.BP_TENANT_B_TOKEN;
+const SESSION_COOKIE = process.env.BP_SESSION_COOKIE;
 const ADMIN_TOKEN_FILE = process.env.BP_ADMIN_TOKEN_FILE;
 const MTLS_URL = process.env.BP_MTLS_URL;
 const MTLS_API_URL = process.env.BP_MTLS_API_URL;
@@ -365,37 +366,96 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
       expect((await apiFetch(`/v1/vault/secrets/${secId}`, { token: ENG_TOKEN })).status).toBe(404);
       expect((await apiFetch(`/v1/vault/secrets/${secId}`, { token: BETA_TOKEN })).status).toBe(404);
 
-      // Feature-detect per-VM secret grant routes (/v1/vms/{id}/secrets).
+      // Per-VM vault grant API: test full grant -> mTLS pull -> cross-VM isolation -> revoke!
       const vmSecretsProbe = await apiFetch(`/v1/vms/${vmAId}/secrets`, { token: ADMIN_TOKEN });
-      if (vmSecretsProbe.status !== 404) {
-        // Per-VM vault grant API is present: test full grant -> mTLS pull -> revoke!
-        expect(vmSecretsProbe.status).toBe(200);
-        const putGrant = await apiFetch(`/v1/vms/${vmAId}/secrets`, {
-          token: ADMIN_TOKEN,
-          method: 'PUT',
-          body: { names: [secName] },
-        });
-        expect([200, 204]).toContain(putGrant.status);
+      expect(vmSecretsProbe.status).toBe(200);
+      const putGrant = await apiFetch(`/v1/vms/${vmAId}/secrets/${secId}`, {
+        token: ADMIN_TOKEN,
+        method: 'PUT',
+      });
+      expect([200, 204]).toContain(putGrant.status);
 
-        const caPem = fs.readFileSync(path.join(certDirA, 'ca.pem'));
-        const certPem = fs.readFileSync(path.join(certDirA, 'device.crt'));
-        const keyPem = fs.readFileSync(path.join(certDirA, 'device.key'));
-        const pullRes = await mtlsJsonPost(`${MTLS_API_URL}/v1/relay/vm/secrets`, {
-          caPem,
-          certPem,
-          keyPem,
-          body: { names: [secName] },
-        });
-        expect(pullRes.status).toBe(200);
-        expect(JSON.stringify(pullRes.json)).toContain(secVal);
+      const listPending = await apiFetch(`/v1/vms/${vmAId}/secrets`, { token: ADMIN_TOKEN });
+      expect(listPending.status).toBe(200);
+      expect(listPending.json.some((g) => g.secretId === secId && g.status === 'pending')).toBe(true);
 
-        const delGrant = await apiFetch(`/v1/vms/${vmAId}/secrets`, {
-          token: ADMIN_TOKEN,
-          method: 'DELETE',
-          body: { names: [secName] },
-        });
-        expect([200, 204]).toContain(delGrant.status);
-      }
+      const caPem = fs.readFileSync(path.join(certDirA, 'ca.pem'));
+      const certPem = fs.readFileSync(path.join(certDirA, 'device.crt'));
+      const keyPem = fs.readFileSync(path.join(certDirA, 'device.key'));
+      const pullRes = await mtlsJsonPost(`${MTLS_API_URL}/v1/relay/vm/secrets`, {
+        caPem,
+        certPem,
+        keyPem,
+        body: { have: {} },
+      });
+      expect(pullRes.status).toBe(200);
+      const pulledItem = pullRes.json.secrets.find((s) => s.id === secId);
+      expect(pulledItem).toBeTruthy();
+      expect(pulledItem.value).toBe(secVal);
+
+      // Second sync reporting we already hold version 1 omits plaintext value.
+      const pullHave = await mtlsJsonPost(`${MTLS_API_URL}/v1/relay/vm/secrets`, {
+        caPem,
+        certPem,
+        keyPem,
+        body: { have: { [secId]: 1 } },
+      });
+      expect(pullHave.status).toBe(200);
+      const haveItem = pullHave.json.secrets.find((s) => s.id === secId);
+      expect(haveItem).toBeTruthy();
+      expect(haveItem.value).toBeUndefined();
+
+      const listDelivered = await apiFetch(`/v1/vms/${vmAId}/secrets`, { token: ADMIN_TOKEN });
+      expect(listDelivered.status).toBe(200);
+      expect(listDelivered.json.some((g) => g.secretId === secId && g.status === 'delivered')).toBe(true);
+
+      // Cross-VM isolation: another running VM in the same tenant cannot see VM A's secret.
+      const otherVmRes = await apiFetch('/v1/vms', {
+        token: ADMIN_TOKEN,
+        method: 'POST',
+        body: { name: `vm-iso-${Date.now()}`, region: 'local' },
+      });
+      expect(otherVmRes.status).toBe(200);
+      const otherVmId = otherVmRes.json.id;
+      expect((await apiFetch(`/v1/vms/${otherVmId}/wake`, { token: ADMIN_TOKEN, method: 'POST' })).status).toBe(200);
+      const otherEnroll = await apiFetch(`/v1/vms/${otherVmId}/enroll`, { token: ADMIN_TOKEN, method: 'POST' });
+      expect(otherEnroll.status).toBe(200);
+      const otherCertDir = path.join(runDir, 'vm-iso-certs');
+      execFileSync('bash', [AGENT_SCRIPT, 'enroll'], {
+        env: childEnv(agentHomeA, {
+          CERT_DIR: otherCertDir,
+          VM_ID: otherVmId,
+          ENROLLMENT_TOKEN: otherEnroll.json.enrollmentToken,
+          RELAY_API_URL: BASE_URL,
+          RELAY_MTLS_URL: MTLS_URL,
+        }),
+        stdio: 'pipe',
+      });
+      const isoPull = await mtlsJsonPost(`${MTLS_API_URL}/v1/relay/vm/secrets`, {
+        caPem: fs.readFileSync(path.join(otherCertDir, 'ca.pem')),
+        certPem: fs.readFileSync(path.join(otherCertDir, 'device.crt')),
+        keyPem: fs.readFileSync(path.join(otherCertDir, 'device.key')),
+        body: { have: {} },
+      });
+      expect(isoPull.status).toBe(200);
+      expect(isoPull.json.secrets).toEqual([]);
+      expect(JSON.stringify(isoPull.json)).not.toContain(secVal);
+      expect((await apiFetch(`/v1/vms/${otherVmId}`, { token: ADMIN_TOKEN, method: 'DELETE' })).status).toBe(200);
+
+      const delGrant = await apiFetch(`/v1/vms/${vmAId}/secrets/${secId}`, {
+        token: ADMIN_TOKEN,
+        method: 'DELETE',
+      });
+      expect([200, 204]).toContain(delGrant.status);
+
+      const afterRevoke = await mtlsJsonPost(`${MTLS_API_URL}/v1/relay/vm/secrets`, {
+        caPem,
+        certPem,
+        keyPem,
+        body: { have: {} },
+      });
+      expect(afterRevoke.status).toBe(200);
+      expect(afterRevoke.json.secrets.some((s) => s.id === secId)).toBe(false);
 
       // ------------------------------------------------------------------
       // Pillar 3: Tunnel drop/reconnect + remote hub restart resilience
@@ -565,5 +625,147 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
     expect(pageErrors).toEqual([]);
     expect(httpFailures).toEqual([]);
     expect(consoleErrors).toEqual([]);
+  });
+
+  test('Authenticated Web Portal (Remote VMs, Machines, Credentials UI) in headless Chromium', async ({ browser }) => {
+    expect(SESSION_COOKIE, 'BP_SESSION_COOKIE must be set').toBeTruthy();
+
+    const vmName = `ui-vm-${Date.now()}`;
+    const secName = `ui_cred_${Date.now()}`;
+    const secVal = `sk-ui-never-leak-${Date.now()}`;
+
+    const createVm = await apiFetch('/v1/vms', {
+      token: ADMIN_TOKEN,
+      method: 'POST',
+      body: { name: vmName, region: 'local', kicadVersion: '10.99' },
+    });
+    expect(createVm.status).toBe(200);
+    const vmId = createVm.json.id;
+
+    const createSec = await apiFetch('/v1/vault/secrets', {
+      token: ADMIN_TOKEN,
+      method: 'POST',
+      body: { scope: 'user', name: secName, value: secVal, description: 'Browser E2E credential' },
+    });
+    expect(createSec.status).toBe(201);
+    const secId = createSec.json.id;
+
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const tmpDir = fs.mkdtempSync(path.join(E2E_TMP, 'ui-e2e-'));
+    try {
+      const u = new URL(BASE_URL);
+      await ctx.addCookies([
+        {
+          name: u.protocol === 'https:' ? '__Host-bpe_session' : 'bpe_session',
+          value: SESSION_COOKIE,
+          url: BASE_URL,
+          httpOnly: true,
+          sameSite: 'Lax',
+        },
+      ]);
+
+      const page = await ctx.newPage();
+      const pageErrors = [];
+      const consoleErrors = [];
+      const httpFailures = [];
+      page.on('pageerror', (err) => pageErrors.push(String(err)));
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text());
+      });
+      page.on('response', (res) => {
+        if (res.status() >= 400) {
+          httpFailures.push(`${res.status()} ${res.request().method()} ${res.url()}`);
+        }
+      });
+
+      // 1. Admin -> Remote VMs tab (zero "Boat" copy, zero overflow)
+      await page.goto(`${BASE_URL}/#/admin`, { waitUntil: 'networkidle' });
+      await expect(page.getByRole('heading', { name: 'Admin' })).toBeVisible();
+      await page.getByRole('tab', { name: 'Remote VMs', exact: true }).click();
+      await expect(page.getByRole('heading', { name: 'Managed VM fleet' })).toBeVisible();
+      await expect(page.getByText(vmName)).toBeVisible();
+      const adminText = await page.locator('body').innerText();
+      expect(adminText).not.toMatch(/\bBoat\b/);
+      const adminScroll = await page.evaluate(() => ({
+        sw: document.documentElement.scrollWidth,
+        iw: window.innerWidth,
+      }));
+      expect(adminScroll.sw).toBeLessThanOrEqual(adminScroll.iw + 2);
+
+      // 2. Workspace -> Machines (Credentials panel + zero "Boat" copy)
+      await page.goto(`${BASE_URL}/#/workspace/machines`, { waitUntil: 'networkidle' });
+      await expect(page.getByText(vmName)).toBeVisible();
+      const wsText = await page.locator('body').innerText();
+      expect(wsText).not.toMatch(/\bBoats?\b/i);
+      const wsScroll = await page.evaluate(() => ({
+        sw: document.documentElement.scrollWidth,
+        iw: window.innerWidth,
+      }));
+      expect(wsScroll.sw).toBeLessThanOrEqual(wsScroll.iw + 2);
+
+      const vmRow = page.locator('tr', { hasText: vmName }).first();
+      const credBtn = vmRow.getByRole('button', { name: 'Credentials' });
+      await expect(credBtn).toBeVisible();
+      await credBtn.click();
+      const selectEl = page.getByLabel(`Secret to give ${vmName}`);
+      await expect(selectEl).toBeVisible();
+      await selectEl.selectOption(secId);
+      const giveBtn = page.getByRole('button', { name: 'Give', exact: true });
+      await giveBtn.click();
+
+      const credList = page.getByRole('list', { name: `Credentials on ${vmName}` });
+      await expect(credList.getByText('pending')).toBeVisible();
+
+      // Check detail-row layout fits inside 1280px viewport (never off-screen!).
+      const takeBackBtn = credList.getByRole('button', { name: `Take back ${secName}` });
+      await expect(takeBackBtn).toBeVisible();
+      const box = await takeBackBtn.boundingBox();
+      expect(box).toBeTruthy();
+      expect(box.x + box.width).toBeLessThanOrEqual(1280);
+
+      // Plaintext secret MUST NEVER appear anywhere in the DOM!
+      expect(await page.content()).not.toContain(secVal);
+
+      // Wake + enroll VM and sync via mTLS so UI transitions to "delivered".
+      expect((await apiFetch(`/v1/vms/${vmId}/wake`, { token: ADMIN_TOKEN, method: 'POST' })).status).toBe(200);
+      const enr = await apiFetch(`/v1/vms/${vmId}/enroll`, { token: ADMIN_TOKEN, method: 'POST' });
+      expect(enr.status).toBe(200);
+      const certDir = path.join(tmpDir, 'certs');
+      const agentHome = path.join(tmpDir, 'home');
+      fs.mkdirSync(agentHome, { recursive: true, mode: 0o700 });
+      execFileSync('bash', [AGENT_SCRIPT, 'enroll'], {
+        env: childEnv(agentHome, {
+          CERT_DIR: certDir,
+          VM_ID: vmId,
+          ENROLLMENT_TOKEN: enr.json.enrollmentToken,
+          RELAY_API_URL: BASE_URL,
+          RELAY_MTLS_URL: MTLS_URL,
+        }),
+        stdio: 'pipe',
+      });
+      const pull = await mtlsJsonPost(`${MTLS_API_URL}/v1/relay/vm/secrets`, {
+        caPem: fs.readFileSync(path.join(certDir, 'ca.pem')),
+        certPem: fs.readFileSync(path.join(certDir, 'device.crt')),
+        keyPem: fs.readFileSync(path.join(certDir, 'device.key')),
+        body: { have: {} },
+      });
+      expect(pull.status).toBe(200);
+      expect(pull.json.secrets.some((s) => s.id === secId && s.value === secVal)).toBe(true);
+
+      await page.reload({ waitUntil: 'networkidle' });
+      await page.locator('tr', { hasText: vmName }).first().getByRole('button', { name: 'Credentials' }).click();
+      await expect(page.getByRole('list', { name: `Credentials on ${vmName}` }).getByText('delivered')).toBeVisible();
+      await page.getByRole('list', { name: `Credentials on ${vmName}` }).getByRole('button', { name: `Take back ${secName}` }).click();
+      await expect(page.getByRole('list', { name: `Credentials on ${vmName}` }).getByRole('button', { name: `Take back ${secName}` })).toHaveCount(0);
+
+      expect(pageErrors).toEqual([]);
+      expect(httpFailures).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      await apiFetch(`/v1/vms/${vmId}`, { token: ADMIN_TOKEN, method: 'DELETE' });
+      await apiFetch(`/v1/vault/secrets/${secId}`, { token: ADMIN_TOKEN, method: 'DELETE' });
+    }
   });
 });

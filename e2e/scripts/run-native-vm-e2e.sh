@@ -195,6 +195,46 @@ BETA_TOK="$("${BP_API_BIN}" token issue --slug beta --email admin@beta.test --na
 printf '%s\n' "${ADMIN_TOK}" > "${TMP_DIR}/admin.token"
 chmod 0600 "${TMP_DIR}/admin.token"
 
+# Mint a real interactive browser session cookie (`bpe_s_...`) in the throwaway DB
+# without exposing tokens on CLI argv or stdout.
+BP_E2E_SESSION_OUT="${TMP_DIR}/admin.session" \
+PGDATABASE="${DB_NAME}" \
+python3 - "${PSQL_BIN}" <<'PY'
+import base64, hashlib, os, secrets, subprocess, uuid
+
+psql_bin = os.sys.argv[1]
+tenant_id = subprocess.check_output(
+    [psql_bin, "-At", "-v", "ON_ERROR_STOP=1"],
+    input="SELECT id FROM tenants WHERE slug = 'acme';\n",
+    text=True,
+).strip()
+user_id = subprocess.check_output(
+    [psql_bin, "-At", "-v", "ON_ERROR_STOP=1"],
+    input="SELECT id FROM users WHERE tenant_id = (SELECT id FROM tenants WHERE slug = 'acme') AND email = 'admin@acme.test';\n",
+    text=True,
+).strip()
+
+tenant_hex = uuid.UUID(tenant_id).hex
+secret = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
+session_tok = f"bpe_s_{tenant_hex}_{secret}"
+tok_hash_hex = hashlib.sha256(session_tok.encode("utf-8")).hexdigest()
+tok_id = str(uuid.uuid4())
+
+sql = (
+    f"INSERT INTO auth_tokens (id, tenant_id, user_id, kind, name, token_hash, scopes, expires_at) "
+    f"VALUES ('{tok_id}', '{tenant_id}', '{user_id}', 's', 'e2e-browser-session', "
+    f"decode('{tok_hash_hex}', 'hex'), '{{*}}', now() + interval '12 hours');\n"
+)
+subprocess.run([psql_bin, "-v", "ON_ERROR_STOP=1", "-q"], input=sql, text=True, check=True)
+
+out_path = os.environ["BP_E2E_SESSION_OUT"]
+fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write(session_tok + "\n")
+PY
+chmod 0600 "${TMP_DIR}/admin.session"
+SESSION_TOK="$(<"${TMP_DIR}/admin.session")"
+
 "${BP_API_BIN}" serve >"${TMP_DIR}/bp-ent-api.log" 2>&1 &
 API_PID=$!
 
@@ -218,6 +258,7 @@ export BP_MTLS_API_URL="https://127.0.0.1:${MTLS_PORT}"
 export BP_ADMIN_TOKEN="${ADMIN_TOK}"
 export BP_ENGINEER_TOKEN="${ENG_TOK}"
 export BP_TENANT_B_TOKEN="${BETA_TOK}"
+export BP_SESSION_COOKIE="${SESSION_TOK}"
 export BP_ADMIN_TOKEN_FILE="${TMP_DIR}/admin.token"
 export BP_RELAY_BIN
 export BP_HUB_BIN
