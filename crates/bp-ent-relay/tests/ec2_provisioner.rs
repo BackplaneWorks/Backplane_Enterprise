@@ -492,23 +492,47 @@ async fn ec2_retry_across_provisioner_restart_reuses_client_token_and_userdata()
     .unwrap();
     assert_eq!(tok_count, 1, "failover retry must not mint a duplicate enrollment token");
 
-    let remaining_attempts: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2",
+    // Accepted instance_id must stay persisted until durable reconciliation (so a crash
+    // before wake_vm commits running cannot trigger a duplicate RunInstances).
+    let stored_instance_id: Option<String> = sqlx::query_scalar(
+        "SELECT instance_id FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2",
     )
     .bind(tenant.0)
     .bind(vm_id)
-    .fetch_one(tdb.admin_pool())
+    .fetch_optional(tdb.admin_pool())
     .await
-    .unwrap();
-    assert_eq!(remaining_attempts, 0, "persisted launch attempt must be cleared after RunInstances succeeds");
+    .unwrap()
+    .flatten();
+    assert_eq!(
+        stored_instance_id.as_deref(),
+        Some("i-0failover"),
+        "accepted instance_id must stay persisted until durable state reconciliation"
+    );
+    drop(prov2);
 
-    // If a leftover launch attempt exists when DescribeInstances finds an active instance,
-    // reconciliation clears the stale attempt row.
-    transport2.push_ok(describe_xml(&[], None));
-    transport2.push_err(Error::upstream(anyhow::anyhow!("timeout")));
-    let _ = prov2.start_vm(tenant, vm_id).await;
-    transport2.push_ok(describe_xml(&[("i-0failover", "running", tenant, vm_id)], None));
-    prov2.start_vm(tenant, vm_id).await.unwrap();
+    // Simulated wake_vm crash/rollback after RunInstances succeeded, with tag-filtered
+    // DescribeInstances still empty: prov3 reconciles by InstanceId and MUST NOT relaunch.
+    let transport3 = Arc::new(MockTransport::default());
+    transport3.push_ok(describe_xml(&[], None));
+    transport3.push_ok(describe_xml(&[("i-0failover", "pending", tenant, vm_id)], None));
+    let prov3 = Ec2VmProvisioner::with_transport(
+        tdb.app_ctx().db.clone(),
+        tdb.app_ctx().cipher.clone(),
+        test_cfg(),
+        transport3.clone(),
+    )
+    .unwrap();
+    prov3.start_vm(tenant, vm_id).await.unwrap();
+    let calls3 = transport3.take_calls();
+    assert_eq!(calls3.len(), 2);
+    assert_eq!(param_val(&calls3[0], "Action"), Some("DescribeInstances"));
+    assert_eq!(param_val(&calls3[1], "Action"), Some("DescribeInstances"));
+    assert_eq!(param_val(&calls3[1], "InstanceId.1"), Some("i-0failover"));
+
+    // Once tag-filtered DescribeInstances converges on running, the attempt row is cleared.
+    transport3.push_ok(describe_xml(&[("i-0failover", "running", tenant, vm_id)], None));
+    prov3.start_vm(tenant, vm_id).await.unwrap();
+    let _ = transport3.take_calls();
     let after_reconcile: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2",
     )
@@ -518,4 +542,85 @@ async fn ec2_retry_across_provisioner_restart_reuses_client_token_and_userdata()
     .await
     .unwrap();
     assert_eq!(after_reconcile, 0, "reconciling against existing EC2 instance must clear pending attempt");
+
+    // Terminated outcome on a persisted instance_id clears it and allows a fresh launch.
+    transport3.push_ok(describe_xml(&[], None));
+    transport3.push_ok("<RunInstancesResponse><instancesSet><item><instanceId>i-0dead99</instanceId></item></instancesSet></RunInstancesResponse>");
+    prov3.start_vm(tenant, vm_id).await.unwrap();
+    let _ = transport3.take_calls();
+    transport3.push_ok(describe_xml(&[], None));
+    transport3.push_ok(describe_xml(&[("i-0dead99", "terminated", tenant, vm_id)], None));
+    transport3.push_ok("<RunInstancesResponse><instancesSet><item><instanceId>i-0reborn</instanceId></item></instancesSet></RunInstancesResponse>");
+    prov3.start_vm(tenant, vm_id).await.unwrap();
+    let calls_reborn = transport3.take_calls();
+    assert_eq!(calls_reborn.len(), 3);
+    assert_eq!(param_val(&calls_reborn[2], "Action"), Some("RunInstances"));
+
+    // Clean up attempt cleanly on stop, then test fail-closed behavior when an unconfirmed
+    // attempt's enrollment token has expired OR already been consumed.
+    transport3.push_ok(describe_xml(&[], None));
+    transport3.push_ok(describe_xml(&[("i-0reborn", "running", tenant, vm_id)], None));
+    transport3.push_ok("<StopInstancesResponse/>");
+    prov3.stop_vm(tenant, vm_id).await.unwrap();
+    let _ = transport3.take_calls();
+
+    // Unconfirmed expired token must refuse relaunch instead of minting a fresh token.
+    let vm_expired = Uuid::new_v4();
+    {
+        let mut tx = tdb.app_ctx().db.tenant_tx(tenant).await.unwrap();
+        sqlx::query("INSERT INTO boat_vms (id, tenant_id, name, state) VALUES ($1, $2, 'remote-hub-exp', 'stopped')")
+            .bind(vm_expired)
+            .bind(tenant.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    transport3.push_ok(describe_xml(&[], None));
+    transport3.push_err(Error::upstream(anyhow::anyhow!("lost reply")));
+    let _ = prov3.start_vm(tenant, vm_expired).await.unwrap_err();
+    let _ = transport3.take_calls();
+
+    sqlx::query(
+        "UPDATE boat_vm_launch_attempts SET token_expires_at = now() - interval '1 minute' WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_expired)
+    .execute(tdb.admin_pool())
+    .await
+    .unwrap();
+    transport3.push_ok(describe_xml(&[], None));
+    let expired_err = prov3.start_vm(tenant, vm_expired).await.unwrap_err();
+    assert!(matches!(expired_err, Error::Conflict(_)), "expired unconfirmed attempt must fail closed, got {expired_err:?}");
+    assert_eq!(transport3.take_calls().len(), 1, "expired unconfirmed attempt must not call RunInstances");
+
+    // Unconfirmed already-consumed enrollment token must also refuse relaunch.
+    let vm_used = Uuid::new_v4();
+    {
+        let mut tx = tdb.app_ctx().db.tenant_tx(tenant).await.unwrap();
+        sqlx::query("INSERT INTO boat_vms (id, tenant_id, name, state) VALUES ($1, $2, 'remote-hub-used', 'stopped')")
+            .bind(vm_used)
+            .bind(tenant.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    transport3.push_ok(describe_xml(&[], None));
+    transport3.push_err(Error::upstream(anyhow::anyhow!("lost reply")));
+    let _ = prov3.start_vm(tenant, vm_used).await.unwrap_err();
+    let _ = transport3.take_calls();
+
+    sqlx::query(
+        "UPDATE boat_enrollment_tokens SET used_at = now() WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_used)
+    .execute(tdb.admin_pool())
+    .await
+    .unwrap();
+    transport3.push_ok(describe_xml(&[], None));
+    let used_err = prov3.start_vm(tenant, vm_used).await.unwrap_err();
+    assert!(matches!(used_err, Error::Conflict(_)), "consumed unconfirmed attempt must fail closed, got {used_err:?}");
+    assert_eq!(transport3.take_calls().len(), 1, "consumed unconfirmed attempt must not call RunInstances");
 }

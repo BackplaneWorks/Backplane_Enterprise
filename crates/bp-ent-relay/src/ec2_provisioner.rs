@@ -609,6 +609,34 @@ fn parse_describe_instances(xml: &str) -> Result<(Vec<Ec2InstanceInfo>, Option<S
     Ok((out, next_token))
 }
 
+fn parse_run_instances_id(xml: &str) -> Result<String> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| Error::upstream(anyhow::anyhow!("invalid EC2 RunInstances XML response: {e}")))?;
+    let root = doc.root_element();
+    if root.tag_name().name() == "Response" {
+        if let Some(detail) = parse_ec2_error(xml) {
+            return Err(Error::upstream(anyhow::anyhow!("EC2 API error: {detail}")));
+        }
+    }
+    let inst_id = root
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "instancesSet")
+        .flat_map(|s| s.children().filter(|n| n.is_element() && n.tag_name().name() == "item"))
+        .find_map(|item| child_text(item, "instanceId"))
+        .map(str::trim)
+        .filter(|id| id.starts_with("i-") && (3..=64).contains(&id.len()))
+        .ok_or_else(|| Error::upstream(anyhow::anyhow!("EC2 RunInstances response missing valid instanceId")))?;
+    Ok(inst_id.to_string())
+}
+
+struct PersistedAttempt {
+    client_token: Uuid,
+    enrollment_token_enc: Vec<u8>,
+    token_expires_at: OffsetDateTime,
+    used_at: Option<OffsetDateTime>,
+    instance_id: Option<String>,
+}
+
 fn launch_attempt_aad(vm_id: Uuid, client_token: Uuid) -> Vec<u8> {
     format!("boat_vm_launch_attempts|{vm_id}|{client_token}|enrollment_token_enc").into_bytes()
 }
@@ -670,17 +698,42 @@ impl Ec2VmProvisioner {
         Ok(all)
     }
 
-    async fn fetch_existing_attempt(
+    async fn describe_instance_by_id(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        instance_id: &str,
+    ) -> Result<Option<Ec2InstanceInfo>> {
+        let params = vec![
+            ("Action".into(), "DescribeInstances".into()),
+            ("InstanceId.1".into(), instance_id.to_string()),
+        ];
+        let xml = match self.transport.call(params).await {
+            Ok(xml) => xml,
+            Err(Error::Upstream(e)) if e.to_string().contains("InvalidInstanceID.NotFound") => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let (items, _) = parse_describe_instances(&xml)?;
+        let matched = items.into_iter().find(|inst| {
+            inst.instance_id == instance_id
+                && !inst.tenant_id.is_some_and(|t| t != tenant_id)
+                && !inst.vm_id.is_some_and(|v| v != vm_id)
+        });
+        Ok(matched)
+    }
+
+    async fn fetch_attempt_row(
         &self,
         tx: &mut sqlx::PgConnection,
         tenant_id: TenantId,
         vm_id: Uuid,
-        min_valid: OffsetDateTime,
         for_update: bool,
-    ) -> Result<Option<(Uuid, Vec<u8>)>> {
+    ) -> Result<Option<PersistedAttempt>> {
         let lock_clause = if for_update { " FOR UPDATE OF a" } else { "" };
         let sql = format!(
-            "SELECT a.client_token, a.enrollment_token_enc, a.expires_at, t.used_at \
+            "SELECT a.client_token, a.enrollment_token_enc, a.token_expires_at, a.instance_id, t.used_at \
                FROM boat_vm_launch_attempts a \
                LEFT JOIN boat_enrollment_tokens t \
                  ON t.token_hash = a.token_hash \
@@ -693,18 +746,41 @@ impl Ec2VmProvisioner {
             .bind(vm_id)
             .fetch_optional(tx)
             .await?;
-        let Some(r) = row else {
-            return Ok(None);
-        };
-        let expires_at: OffsetDateTime = r.get("expires_at");
-        let used_at: Option<OffsetDateTime> = r.get("used_at");
-        if expires_at > min_valid && used_at.is_none() {
-            let client_token: Uuid = r.get("client_token");
-            let enc: Vec<u8> = r.get("enrollment_token_enc");
-            Ok(Some((client_token, enc)))
-        } else {
-            Ok(None)
+        Ok(row.map(|r| PersistedAttempt {
+            client_token: r.get("client_token"),
+            enrollment_token_enc: r.get("enrollment_token_enc"),
+            token_expires_at: r.get("token_expires_at"),
+            used_at: r.get("used_at"),
+            instance_id: r.get("instance_id"),
+        }))
+    }
+
+    async fn load_persisted_attempt(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<Option<PersistedAttempt>> {
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+        let row = self
+            .fetch_attempt_row(&mut tx, tenant_id, vm_id, false)
+            .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    fn validate_reusable_attempt(attempt: &PersistedAttempt, min_valid: OffsetDateTime) -> Result<()> {
+        if attempt.instance_id.is_some() {
+            return Err(Error::conflict(
+                "managed VM launch already produced an instance; reconciling status",
+            ));
         }
+        if attempt.used_at.is_some() {
+            return Err(Error::conflict(
+                "previous VM launch already enrolled; awaiting reconciliation",
+            ));
+        }
+        if attempt.token_expires_at <= min_valid {
+            return Err(Error::conflict(
+                "previous VM launch attempt expired before confirmation; reconcile or stop/terminate VM before relaunching",
+            ));
+        }
+        Ok(())
     }
 
     async fn get_or_prepare_launch(
@@ -715,29 +791,26 @@ impl Ec2VmProvisioner {
         let min_valid = OffsetDateTime::now_utc() + time::Duration::seconds(60);
 
         // 1. Check persisted launch attempt without holding any transaction during unwrap.
-        let existing = {
-            let mut tx = self.db.tenant_tx(tenant_id).await?;
-            let found = self
-                .fetch_existing_attempt(&mut tx, tenant_id, vm_id, min_valid, false)
+        if let Some(attempt) = self.load_persisted_attempt(tenant_id, vm_id).await? {
+            Self::validate_reusable_attempt(&attempt, min_valid)?;
+            let aad = launch_attempt_aad(vm_id, attempt.client_token);
+            let token = self
+                .cipher
+                .open_str(tenant_id, &aad, &attempt.enrollment_token_enc)
                 .await?;
-            tx.commit().await?;
-            found
-        };
-        if let Some((client_token, enc)) = existing {
-            let aad = launch_attempt_aad(vm_id, client_token);
-            let token = self.cipher.open_str(tenant_id, &aad, &enc).await?;
-            return Ok((client_token, Secret::new(token)));
+            return Ok((attempt.client_token, Secret::new(token)));
         }
 
         // 2. Seal candidate outside DB transaction so PgDekStore never contends for a pool conn.
         let client_token = Uuid::new_v4();
         let token = format!("bpe_enroll_{}_{}", tenant_id.0.simple(), random_token(32));
         let token_hash = sha256(token.as_bytes());
-        let expires_at = OffsetDateTime::now_utc() + time::Duration::seconds(ENROLL_TOKEN_TTL_SECS);
+        let token_expires_at =
+            OffsetDateTime::now_utc() + time::Duration::seconds(ENROLL_TOKEN_TTL_SECS);
         let aad = launch_attempt_aad(vm_id, client_token);
         let enc = self.cipher.seal_str(tenant_id, &aad, &token).await?;
 
-        // 3. Persist atomically; if a concurrent caller committed first, return the winner.
+        // 3. Persist atomically only when no unconfirmed launch attempt exists.
         let mut tx = self.db.tenant_tx(tenant_id).await?;
         let vm_state: Option<String> =
             sqlx::query_scalar("SELECT state FROM boat_vms WHERE tenant_id = $1 AND id = $2")
@@ -749,21 +822,19 @@ impl Ec2VmProvisioner {
             return Err(Error::NotFound);
         }
 
-        if let Some((winner_ct, winner_enc)) = self
-            .fetch_existing_attempt(&mut tx, tenant_id, vm_id, min_valid, true)
+        if let Some(winner) = self
+            .fetch_attempt_row(&mut tx, tenant_id, vm_id, true)
             .await?
         {
             tx.commit().await?;
-            let winner_aad = launch_attempt_aad(vm_id, winner_ct);
-            let winner_tok = self.cipher.open_str(tenant_id, &winner_aad, &winner_enc).await?;
-            return Ok((winner_ct, Secret::new(winner_tok)));
+            Self::validate_reusable_attempt(&winner, min_valid)?;
+            let winner_aad = launch_attempt_aad(vm_id, winner.client_token);
+            let winner_tok = self
+                .cipher
+                .open_str(tenant_id, &winner_aad, &winner.enrollment_token_enc)
+                .await?;
+            return Ok((winner.client_token, Secret::new(winner_tok)));
         }
-
-        sqlx::query("DELETE FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2")
-            .bind(tenant_id.0)
-            .bind(vm_id)
-            .execute(&mut *tx)
-            .await?;
 
         sqlx::query(
             "INSERT INTO boat_enrollment_tokens (token_hash, tenant_id, vm_id, expires_at) \
@@ -772,13 +843,13 @@ impl Ec2VmProvisioner {
         .bind(token_hash.as_slice())
         .bind(tenant_id.0)
         .bind(vm_id)
-        .bind(expires_at)
+        .bind(token_expires_at)
         .execute(&mut *tx)
         .await?;
 
         sqlx::query(
             "INSERT INTO boat_vm_launch_attempts \
-             (tenant_id, vm_id, client_token, enrollment_token_enc, token_hash, expires_at) \
+             (tenant_id, vm_id, client_token, enrollment_token_enc, token_hash, token_expires_at) \
              VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(tenant_id.0)
@@ -786,7 +857,7 @@ impl Ec2VmProvisioner {
         .bind(client_token)
         .bind(&enc)
         .bind(token_hash.as_slice())
-        .bind(expires_at)
+        .bind(token_expires_at)
         .execute(&mut *tx)
         .await?;
 
@@ -801,6 +872,27 @@ impl Ec2VmProvisioner {
         .await?;
         tx.commit().await?;
         Ok((client_token, Secret::new(token)))
+    }
+
+    async fn record_launch_instance_id(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        instance_id: &str,
+    ) -> Result<()> {
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+        sqlx::query(
+            "UPDATE boat_vm_launch_attempts \
+                SET instance_id = $3 \
+              WHERE tenant_id = $1 AND vm_id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .bind(instance_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn clear_pending_launch(&self, tenant_id: TenantId, vm_id: Uuid) {
@@ -868,9 +960,12 @@ impl Ec2VmProvisioner {
             }
         }
 
-        let _ = self.transport.call(params).await?;
-        self.clear_pending_launch(tenant_id, vm_id).await;
-        tracing::info!(%tenant_id, %vm_id, region = %self.cfg.aws_region, "launched dedicated EC2 remote hub VM");
+        let xml = self.transport.call(params).await?;
+        let instance_id = parse_run_instances_id(&xml)?;
+        // Keep the attempt row (now carrying instance_id) until tag-filtered
+        // DescribeInstances converges after wake_vm commits running.
+        self.record_launch_instance_id(tenant_id, vm_id, &instance_id).await?;
+        tracing::info!(%tenant_id, %vm_id, %instance_id, region = %self.cfg.aws_region, "launched dedicated EC2 remote hub VM");
         Ok(())
     }
 }
@@ -881,65 +976,120 @@ impl VmProvisioner for Ec2VmProvisioner {
         let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
         if !existing.is_empty() {
             self.clear_pending_launch(tenant_id, vm_id).await;
+            if existing
+                .iter()
+                .any(|i| matches!(i.state.as_str(), "pending" | "running"))
+            {
+                return Ok(());
+            }
+            if existing.iter().any(|i| i.state == "stopping") {
+                return Err(Error::conflict("managed VM is stopping; retry shortly"));
+            }
+            if let Some(stopped) = existing.iter().find(|i| i.state == "stopped") {
+                let params = vec![
+                    ("Action".into(), "StartInstances".into()),
+                    ("InstanceId.1".into(), stopped.instance_id.clone()),
+                ];
+                let _ = self.transport.call(params).await?;
+                tracing::info!(%tenant_id, %vm_id, instance_id = %stopped.instance_id, "started stopped EC2 remote hub VM");
+                return Ok(());
+            }
         }
-        if existing
-            .iter()
-            .any(|i| matches!(i.state.as_str(), "pending" | "running"))
-        {
-            return Ok(());
+
+        if let Some(attempt) = self.load_persisted_attempt(tenant_id, vm_id).await? {
+            if let Some(inst_id) = attempt.instance_id.as_deref() {
+                match self.describe_instance_by_id(tenant_id, vm_id, inst_id).await? {
+                    Some(info) if matches!(info.state.as_str(), "pending" | "running") => {
+                        // Do not clear the attempt yet so a second rollback before durable
+                        // wake_vm commit can still reconcile this instance ID.
+                        return Ok(());
+                    }
+                    Some(info) if info.state == "stopped" => {
+                        let params = vec![
+                            ("Action".into(), "StartInstances".into()),
+                            ("InstanceId.1".into(), info.instance_id),
+                        ];
+                        let _ = self.transport.call(params).await?;
+                        return Ok(());
+                    }
+                    Some(info) if info.state == "stopping" => {
+                        return Err(Error::conflict("managed VM is stopping; retry shortly"));
+                    }
+                    Some(info) if matches!(info.state.as_str(), "terminated" | "shutting-down") => {
+                        self.clear_pending_launch(tenant_id, vm_id).await;
+                    }
+                    Some(_) | None => {
+                        return Err(Error::conflict(
+                            "managed VM launch is still reconciling; retry shortly",
+                        ));
+                    }
+                }
+            } else {
+                let min_valid = OffsetDateTime::now_utc() + time::Duration::seconds(60);
+                Self::validate_reusable_attempt(&attempt, min_valid)?;
+            }
         }
-        if existing.iter().any(|i| i.state == "stopping") {
-            return Err(Error::conflict("managed VM is stopping; retry shortly"));
-        }
-        if let Some(stopped) = existing.iter().find(|i| i.state == "stopped") {
-            let params = vec![
-                ("Action".into(), "StartInstances".into()),
-                ("InstanceId.1".into(), stopped.instance_id.clone()),
-            ];
-            let _ = self.transport.call(params).await?;
-            tracing::info!(%tenant_id, %vm_id, instance_id = %stopped.instance_id, "started stopped EC2 remote hub VM");
-            return Ok(());
-        }
+
         self.launch_instance(tenant_id, vm_id).await
     }
 
     async fn stop_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
-        self.clear_pending_launch(tenant_id, vm_id).await;
         let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
-        let ids: Vec<String> = existing
+        let mut ids: Vec<String> = existing
             .into_iter()
             .filter(|i| matches!(i.state.as_str(), "pending" | "running"))
             .map(|i| i.instance_id)
             .collect();
-        if ids.is_empty() {
-            return Ok(());
+        if let Some(attempt) = self.load_persisted_attempt(tenant_id, vm_id).await? {
+            if let Some(inst_id) = attempt.instance_id {
+                if !ids.contains(&inst_id) {
+                    if let Some(info) = self.describe_instance_by_id(tenant_id, vm_id, &inst_id).await? {
+                        if matches!(info.state.as_str(), "pending" | "running") {
+                            ids.push(info.instance_id);
+                        }
+                    }
+                }
+            }
         }
-        let mut params = vec![("Action".into(), "StopInstances".into())];
-        for (idx, id) in ids.iter().enumerate() {
-            params.push((format!("InstanceId.{}", idx + 1), id.clone()));
+        if !ids.is_empty() {
+            let mut params = vec![("Action".into(), "StopInstances".into())];
+            for (idx, id) in ids.iter().enumerate() {
+                params.push((format!("InstanceId.{}", idx + 1), id.clone()));
+            }
+            let _ = self.transport.call(params).await?;
+            tracing::info!(%tenant_id, %vm_id, count = ids.len(), "stopped EC2 remote hub VM(s)");
         }
-        let _ = self.transport.call(params).await?;
-        tracing::info!(%tenant_id, %vm_id, count = ids.len(), "stopped EC2 remote hub VM(s)");
+        self.clear_pending_launch(tenant_id, vm_id).await;
         Ok(())
     }
 
     async fn terminate_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
-        self.clear_pending_launch(tenant_id, vm_id).await;
         let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
-        let ids: Vec<String> = existing
+        let mut ids: Vec<String> = existing
             .into_iter()
             .filter(|i| !matches!(i.state.as_str(), "terminated" | "shutting-down"))
             .map(|i| i.instance_id)
             .collect();
-        if ids.is_empty() {
-            return Ok(());
+        if let Some(attempt) = self.load_persisted_attempt(tenant_id, vm_id).await? {
+            if let Some(inst_id) = attempt.instance_id {
+                if !ids.contains(&inst_id) {
+                    if let Some(info) = self.describe_instance_by_id(tenant_id, vm_id, &inst_id).await? {
+                        if !matches!(info.state.as_str(), "terminated" | "shutting-down") {
+                            ids.push(info.instance_id);
+                        }
+                    }
+                }
+            }
         }
-        let mut params = vec![("Action".into(), "TerminateInstances".into())];
-        for (idx, id) in ids.iter().enumerate() {
-            params.push((format!("InstanceId.{}", idx + 1), id.clone()));
+        if !ids.is_empty() {
+            let mut params = vec![("Action".into(), "TerminateInstances".into())];
+            for (idx, id) in ids.iter().enumerate() {
+                params.push((format!("InstanceId.{}", idx + 1), id.clone()));
+            }
+            let _ = self.transport.call(params).await?;
+            tracing::info!(%tenant_id, %vm_id, count = ids.len(), "terminated EC2 remote hub VM(s)");
         }
-        let _ = self.transport.call(params).await?;
-        tracing::info!(%tenant_id, %vm_id, count = ids.len(), "terminated EC2 remote hub VM(s)");
+        self.clear_pending_launch(tenant_id, vm_id).await;
         Ok(())
     }
 
