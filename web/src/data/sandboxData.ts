@@ -566,7 +566,7 @@ export const INITIAL_ORDER_EMAILS: OrderEmailEvent[] = [
 export const INITIAL_BOAT_VMS: BoatVm[] = [
   {
     id: 'vm-boat-01',
-    name: 'boat-liam-us-east',
+    name: 'vm-liam-us-east',
     assignedUserEmail: 'liam.ortiz@aeroworks.example',
     region: 'us-east-1',
     kicadVersion: '10.99.0-bp.13.5',
@@ -577,7 +577,7 @@ export const INITIAL_BOAT_VMS: BoatVm[] = [
   },
   {
     id: 'vm-boat-02',
-    name: 'boat-priya-us-east',
+    name: 'vm-priya-us-east',
     assignedUserEmail: 'priya.nair@aeroworks.example',
     region: 'us-east-1',
     kicadVersion: '10.99.0-bp.13.5',

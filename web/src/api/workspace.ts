@@ -1,5 +1,5 @@
 // Workspace API: settings backup/restore sync, the vault, shared bots,
-// personal access tokens, push devices and Boat enrollment.
+// personal access tokens, push devices and remote VM enrollment.
 // Mirrors crates/bp-ent-workspace (and the me / push / relay routes it sits beside).
 import { apiRequest } from './client';
 import type { BoatVm, Role } from '../types/domain';
@@ -138,7 +138,7 @@ export const BOT_TOOLS: Array<{ id: string; label: string; hint: string }> = [
   { id: 'codev', label: 'Boards & review', hint: 'Revisions, comments, ECOs' },
   { id: 'orders', label: 'Orders', hint: 'BOM, quotes, order drafts' },
   { id: 'files', label: 'Files', hint: 'Project files' },
-  { id: 'shell', label: 'Shell', hint: 'Commands on the Boat' },
+  { id: 'shell', label: 'Shell', hint: 'Commands on the remote VM' },
   { id: 'web', label: 'Web', hint: 'Datasheets and distributor pages' },
 ];
 
@@ -269,7 +269,7 @@ export const workspaceApi = {
   revokeVmCredential: (vmId: string, secretId: string) =>
     apiRequest<void>(`/v1/vms/${enc(vmId)}/secrets/${enc(secretId)}`, { method: 'DELETE' }),
 
-  // Boats
+  // Remote VMs
   createBoat: (name: string) => apiRequest<BoatVm>('/v1/vms', { method: 'POST', body: { name } }),
   enrollBoat: (id: string) =>
     apiRequest<BoatEnrollment>(`/v1/vms/${enc(id)}/enroll`, { method: 'POST' }),

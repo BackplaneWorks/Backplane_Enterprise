@@ -93,7 +93,7 @@ const state: {
     }),
     snapshot({
       settings: { ...BASE_SETTINGS, kicad: { runtime: '10.99.0-bp.12', autosaveMinutes: 10, ercOnSave: false } },
-      deviceLabel: 'bp-boat-1',
+      deviceLabel: 'bp-vm-1',
       clientVersion: '1.41.3',
       note: 'Before the KiCad runtime upgrade',
       pinned: true,
@@ -531,7 +531,7 @@ export const sandboxWorkspaceApi: WorkspaceApi = {
     vmCredentials.set(vmId, (vmCredentials.get(vmId) ?? []).filter((c) => c.secretId !== secretId));
   },
 
-  // Boats
+  // Remote VMs
   createBoat: async (name) =>
     ({
       id: nextId('vm'),
