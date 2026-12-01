@@ -463,10 +463,13 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     check(f"DIGIKEY_API_KEY='{v_dk2}'" in api_env and v_dk1 not in api_env and "1 updated" in out.stdout, "a rotated value reaches the VM (no hub restart asked: not a sign-in variable)")
 
     # For joining this run to e2e/relay-loop (`--vm-hub-env-file`): keep a copy of
-    # exactly what the sync wrote for the hub's environment. Owner-only; the caller removes it.
+    # exactly what the sync wrote for the hub's environment. The path must not exist yet
+    # (put it in a private folder); it is created owner-only and the caller removes it.
     keep = os.environ.get("BP_E2E_KEEP_PROVIDER_ENV", "")
     if keep and agent_token:
-        fd = os.open(keep, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # A new file only, never through a link: an existing path would keep its
+        # own (maybe wider) permissions, so it is refused rather than reused.
+        fd = os.open(keep, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(open(prov).read())
 
