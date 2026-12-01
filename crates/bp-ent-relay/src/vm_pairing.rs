@@ -102,11 +102,13 @@ async fn vm_post(client: &reqwest::Client, base: &str, body: Value) -> anyhow::R
 pub async fn vm_step(cfg: &VmPairConfig) -> anyhow::Result<&'static str> {
     let (base, client) = crate::vm_secrets::mtls_client(&cfg.api_url, &cfg.ca_cert, &cfg.client_cert, &cfg.client_key)?;
     let want = vm_post(&client, &base, json!({})).await?;
+    // Every answer names the exchange it was asked in.
+    let exchange = want["id"].clone();
     match want["want"].as_str() {
         Some("code") => {
             let (ok, out) = backplane(&cfg.backplane_bin, &cfg.home, &["pair", "--machine"]).await?;
             let code = parse_machine_code(&out).filter(|_| ok).context("the hub did not make a pairing code (is it running?)")?;
-            vm_post(&client, &base, json!({ "code": code })).await?;
+            vm_post(&client, &base, json!({ "id": exchange, "code": code })).await?;
             Ok("gave the control plane a pairing code")
         }
         Some("approve") => {
@@ -120,7 +122,7 @@ pub async fn vm_step(cfg: &VmPairConfig) -> anyhow::Result<&'static str> {
                     if !ok {
                         bail!("the hub did not approve the request");
                     }
-                    vm_post(&client, &base, json!({ "approved": check })).await?;
+                    vm_post(&client, &base, json!({ "id": exchange, "approved": check })).await?;
                     Ok("approved the desktop's pairing request")
                 }
                 _ => bail!("more than one waiting request shows that check code: approving none"),
@@ -192,12 +194,15 @@ async fn person(client: &reqwest::Client, method: reqwest::Method, url: &str, to
 pub async fn pair_desktop(p: DesktopPair<'_>) -> anyhow::Result<String> {
     let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build()?;
     let url = format!("{}/v1/vms/{}/pairing", p.base, p.vm_id);
-    person(&client, reqwest::Method::POST, &url, p.token, None, "asking to pair").await?;
+    let asked = person(&client, reqwest::Method::POST, &url, p.token, None, "asking to pair").await?;
+    // This ask's id: every later step names it, so nothing left over from an earlier attempt can interfere.
+    let exchange = asked["id"].as_str().context("the server did not start a pairing")?.to_string();
+    let status_url = format!("{url}?id={exchange}");
 
     // The remote hub makes a code; it is handed to us once.
     let mut code = None;
     for _ in 0..90 {
-        let st = person(&client, reqwest::Method::GET, &url, p.token, None, "waiting for the remote hub").await?;
+        let st = person(&client, reqwest::Method::GET, &status_url, p.token, None, "waiting for the remote hub").await?;
         match st["state"].as_str() {
             Some("code") => {
                 code = st["code"].as_str().map(|c| Secret::new(c.to_string()));
@@ -245,7 +250,7 @@ pub async fn pair_desktop(p: DesktopPair<'_>) -> anyhow::Result<String> {
             if !deposited {
                 if let Some(check) = parse_join_check(&line) {
                     // The remote hub will approve the one request showing this check code.
-                    person(&client, reqwest::Method::PUT, &format!("{url}/check"), p.token, Some(json!({ "check": check })), "sending the check code").await?;
+                    person(&client, reqwest::Method::PUT, &format!("{url}/check"), p.token, Some(json!({ "id": exchange, "check": check })), "sending the check code").await?;
                     deposited = true;
                     continue;
                 }

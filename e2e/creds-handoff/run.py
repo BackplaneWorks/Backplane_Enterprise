@@ -449,7 +449,8 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
             vm_events = open(os.path.join(vm_hub_home, "events.jsonl"), errors="replace").read()
             check("over-its-reverse-link" in vm_events and f"127.0.0.1:{p_desk}" not in vm_events,
                   "over the reverse link: the remote hub holds no address for the desktop")
-        st, r = api("GET", f"/v1/vms/{vm['id']}/pairing", desk_tok_early)
+        exchange = psql(ADMIN_DB, "SELECT id FROM vm_pairings;")
+        st, r = api("GET", f"/v1/vms/{vm['id']}/pairing?id={exchange}", desk_tok_early)
         check(st == 200 and r["state"] == "done" and "code" not in r, "the control plane's exchange is finished and holds no code")
         pairing_rows = psql(ADMIN_DB, "SELECT coalesce(string_agg(state || ':' || (code_enc IS NULL)::text || ':' || (check_code IS NULL)::text, ','), '') FROM vm_pairings;")
         check(pairing_rows == "done:true:true", "nothing of the pairing is left in the database but its outcome")

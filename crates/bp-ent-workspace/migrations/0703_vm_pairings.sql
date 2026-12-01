@@ -17,6 +17,9 @@
 CREATE TABLE vm_pairings (
   tenant_id       uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   vm_id           uuid NOT NULL,
+  -- A fresh id per ask: every later step names it, so a late answer to an
+  -- earlier ask can never advance the one that replaced it.
+  id              uuid NOT NULL,
   requested_by    uuid NOT NULL,
   assignment_gen  bigint NOT NULL,
   vm_started_at   timestamptz NOT NULL,

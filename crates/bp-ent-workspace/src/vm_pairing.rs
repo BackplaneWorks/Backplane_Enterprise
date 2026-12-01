@@ -20,14 +20,17 @@
 //! - The code proves the request reached this VM's hub; the check code binds
 //!   the approval to the one request the person's desktop made. The VM
 //!   approves a waiting request only if its check code is the deposited one.
-//! - The code is stored sealed, handed out once and erased; the exchange
+//! - Every ask gets a fresh id that each later step must name: a delayed
+//!   answer to an earlier ask cannot advance the one that replaced it.
+//! - The code is stored sealed (bound to that id), handed out once and erased; the exchange
 //!   lives three minutes and is bound to the VM's assignment generation and
 //!   start time, so a reassignment or a stop and wake ends it.
 //! - The control plane never holds a pairing secret of lasting value: both
 //!   values are single use inside the hubs' own pairing protocol.
 
 use crate::common::RateLimiter;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
+use axum::response::IntoResponse;
 use axum::http::StatusCode;
 use axum::routing::{post, put};
 use axum::{Extension, Json, Router};
@@ -73,8 +76,13 @@ pub fn vm_mtls_router_with_rate(ctx: AppCtx, per_min: u32) -> Router {
         .with_state(VmPairState { ctx, polls: RateLimiter::new(per_min, Duration::from_secs(60)) })
 }
 
-fn aad(vm: Uuid) -> Vec<u8> {
-    format!("vm_pairings|{vm}|code").into_bytes()
+fn aad(vm: Uuid, exchange: Uuid) -> Vec<u8> {
+    format!("vm_pairings|{vm}|{exchange}|code").into_bytes()
+}
+
+/// Nothing here may be kept by a cache: a response can hold the pairing code.
+fn no_store<T>(body: T) -> ([(axum::http::HeaderName, &'static str); 1], T) {
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], body)
 }
 
 /// A pairing code as the hub makes it: short, upper-case letters and digits.
@@ -121,7 +129,11 @@ async fn own_vm(tx: &mut Tx, p: &Principal, vm: Uuid) -> Result<(i64, time::Offs
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StatusOut {
-    /// `none` | `wanted` | `code` | `taken` | `check` | `done`
+    /// This ask's id: name it in every later step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<Uuid>,
+    /// `none` (no exchange, or not this one any more) | `wanted` | `code` |
+    /// `taken` | `check` | `done`
     state: String,
     /// The VM hub's pairing code. Present once, when `state` is `code`; the
     /// next read says `taken`.
@@ -131,14 +143,16 @@ struct StatusOut {
     expires_in_secs: Option<i64>,
 }
 
-async fn ask(State(st): State<PairState>, p: Principal, Path(vm): Path<Uuid>) -> Result<(StatusCode, Json<StatusOut>)> {
+async fn ask(State(st): State<PairState>, p: Principal, Path(vm): Path<Uuid>) -> Result<impl IntoResponse> {
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
     let (generation, started) = own_vm(&mut tx, &p, vm).await?;
-    // A new ask replaces whatever exchange was under way.
+    // A new ask replaces whatever exchange was under way, under a new id:
+    // steps still arriving for the old one no longer match anything.
+    let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO vm_pairings (tenant_id, vm_id, requested_by, assignment_gen, vm_started_at, state, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, 'wanted', now() + make_interval(secs => $6)) \
-         ON CONFLICT (tenant_id, vm_id) DO UPDATE SET requested_by = EXCLUDED.requested_by, assignment_gen = EXCLUDED.assignment_gen, \
+        "INSERT INTO vm_pairings (tenant_id, vm_id, id, requested_by, assignment_gen, vm_started_at, state, expires_at) \
+         VALUES ($1, $2, $7, $3, $4, $5, 'wanted', now() + make_interval(secs => $6)) \
+         ON CONFLICT (tenant_id, vm_id) DO UPDATE SET id = EXCLUDED.id, requested_by = EXCLUDED.requested_by, assignment_gen = EXCLUDED.assignment_gen, \
            vm_started_at = EXCLUDED.vm_started_at, state = 'wanted', code_enc = NULL, check_code = NULL, created_at = now(), expires_at = EXCLUDED.expires_at",
     )
     .bind(p.tenant_id.0)
@@ -147,55 +161,62 @@ async fn ask(State(st): State<PairState>, p: Principal, Path(vm): Path<Uuid>) ->
     .bind(generation)
     .bind(started)
     .bind(PAIRING_TTL_SECS as f64)
+    .bind(id)
     .execute(&mut *tx)
     .await?;
     audit::append(&mut tx, &p, "vm.pairing_requested", &format!("vm:{vm}"), serde_json::json!({})).await?;
     tx.commit().await?;
-    Ok((StatusCode::ACCEPTED, Json(StatusOut { state: "wanted".into(), code: None, expires_in_secs: Some(PAIRING_TTL_SECS) })))
+    Ok((StatusCode::ACCEPTED, no_store(Json(StatusOut { id: Some(id), state: "wanted".into(), code: None, expires_in_secs: Some(PAIRING_TTL_SECS) }))))
 }
 
-async fn status(State(st): State<PairState>, p: Principal, Path(vm): Path<Uuid>) -> Result<Json<StatusOut>> {
+#[derive(Deserialize)]
+struct ExchangeQuery {
+    id: Uuid,
+}
+
+async fn status(State(st): State<PairState>, p: Principal, Path(vm): Path<Uuid>, Query(q): Query<ExchangeQuery>) -> Result<impl IntoResponse> {
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
     own_vm(&mut tx, &p, vm).await?;
+    // This ask, by this person, still current. Anything else is "none".
     let row = sqlx::query(&format!(
-        "SELECT p.state, p.code_enc, p.requested_by, extract(epoch FROM p.expires_at - now())::bigint AS left_secs \
+        "SELECT p.state, p.code_enc, extract(epoch FROM p.expires_at - now())::bigint AS left_secs \
          FROM vm_pairings p JOIN boat_vms b ON b.tenant_id = p.tenant_id AND b.id = p.vm_id \
-         WHERE p.tenant_id = $1 AND p.vm_id = $2 AND {LIVE} FOR UPDATE OF p"
+         WHERE p.tenant_id = $1 AND p.vm_id = $2 AND p.id = $3 AND p.requested_by = $4 AND {LIVE} FOR UPDATE OF p"
     ))
     .bind(p.tenant_id.0)
     .bind(vm)
+    .bind(q.id)
+    .bind(p.user_id.0)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {
-        return Ok(Json(StatusOut { state: "none".into(), code: None, expires_in_secs: None }));
+        return Ok(no_store(Json(StatusOut { id: None, state: "none".into(), code: None, expires_in_secs: None })));
     };
-    // Only whoever asked reads the code (for an unassigned VM, another manager does not).
-    if row.get::<Uuid, _>("requested_by") != p.user_id.0 {
-        return Err(Error::NotFound);
-    }
     let state: String = row.get("state");
     let left: i64 = row.get("left_secs");
     if state != "code" {
-        return Ok(Json(StatusOut { state, code: None, expires_in_secs: Some(left) }));
+        return Ok(no_store(Json(StatusOut { id: Some(q.id), state, code: None, expires_in_secs: Some(left) })));
     }
     // Hand the code out once, then forget it.
     let enc: Vec<u8> = row.get("code_enc");
-    let code = st.ctx.cipher.open_str(p.tenant_id, &aad(vm), &enc).await?;
-    sqlx::query("UPDATE vm_pairings SET state = 'taken', code_enc = NULL WHERE tenant_id = $1 AND vm_id = $2")
+    let code = st.ctx.cipher.open_str(p.tenant_id, &aad(vm, q.id), &enc).await?;
+    sqlx::query("UPDATE vm_pairings SET state = 'taken', code_enc = NULL WHERE tenant_id = $1 AND vm_id = $2 AND id = $3")
         .bind(p.tenant_id.0)
         .bind(vm)
+        .bind(q.id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Json(StatusOut { state: "code".into(), code: Some(code), expires_in_secs: Some(left) }))
+    Ok(no_store(Json(StatusOut { id: Some(q.id), state: "code".into(), code: Some(code), expires_in_secs: Some(left) })))
 }
 
 #[derive(Deserialize)]
 struct CheckReq {
+    id: Uuid,
     check: String,
 }
 
-async fn deposit_check(State(st): State<PairState>, p: Principal, Path(vm): Path<Uuid>, Json(req): Json<CheckReq>) -> Result<StatusCode> {
+async fn deposit_check(State(st): State<PairState>, p: Principal, Path(vm): Path<Uuid>, Json(req): Json<CheckReq>) -> Result<impl IntoResponse> {
     let check = req.check.trim();
     if !valid_check(check) {
         return Err(Error::invalid("the check code is the digits your hub showed"));
@@ -205,12 +226,13 @@ async fn deposit_check(State(st): State<PairState>, p: Principal, Path(vm): Path
     // Only after this person took the code, and only once.
     let n = sqlx::query(&format!(
         "UPDATE vm_pairings p SET state = 'check', check_code = $3 FROM boat_vms b \
-         WHERE b.tenant_id = p.tenant_id AND b.id = p.vm_id AND p.tenant_id = $1 AND p.vm_id = $2 AND p.requested_by = $4 AND p.state = 'taken' AND {LIVE}"
+         WHERE b.tenant_id = p.tenant_id AND b.id = p.vm_id AND p.tenant_id = $1 AND p.vm_id = $2 AND p.requested_by = $4 AND p.id = $5 AND p.state = 'taken' AND {LIVE}"
     ))
     .bind(p.tenant_id.0)
     .bind(vm)
     .bind(check)
     .bind(p.user_id.0)
+    .bind(req.id)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -218,7 +240,7 @@ async fn deposit_check(State(st): State<PairState>, p: Principal, Path(vm): Path
         return Err(Error::conflict("no pairing is waiting for a check code: ask to pair again"));
     }
     tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(no_store(StatusCode::NO_CONTENT))
 }
 
 // ----------------------------------------------------------------- the VM
@@ -226,6 +248,10 @@ async fn deposit_check(State(st): State<PairState>, p: Principal, Path(vm): Path
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct VmStepReq {
+    /// The exchange an answer belongs to (as told in `id`). An answer for
+    /// any other exchange is ignored.
+    #[serde(default)]
+    id: Option<Uuid>,
     /// The pairing code the VM's hub just made (answering `want: "code"`).
     #[serde(default)]
     code: Option<Secret<String>>,
@@ -237,6 +263,9 @@ struct VmStepReq {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct VmStepOut {
+    /// The exchange this is about: send it back with the answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<Uuid>,
     /// `code`: make a pairing code and send it. `approve`: approve the one
     /// waiting request whose check code is `check`. Absent: nothing to do.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -245,7 +274,7 @@ struct VmStepOut {
     check: Option<String>,
 }
 
-async fn vm_step(State(st): State<VmPairState>, identity: Option<Extension<VerifiedBoatIdentity>>, body: Option<Json<VmStepReq>>) -> Result<Json<VmStepOut>> {
+async fn vm_step(State(st): State<VmPairState>, identity: Option<Extension<VerifiedBoatIdentity>>, body: Option<Json<VmStepReq>>) -> Result<impl IntoResponse> {
     let Extension(identity) = identity.ok_or(Error::Unauthorized)?;
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let (tenant, vm): (TenantId, Uuid) = (identity.tenant_id, identity.vm_id);
@@ -257,10 +286,11 @@ async fn vm_step(State(st): State<VmPairState>, identity: Option<Extension<Verif
             return Err(Error::invalid("not a pairing code"));
         }
     }
-    // Seal outside the transaction (the key store has its own).
-    let sealed = match &body.code {
-        Some(code) => Some(st.ctx.cipher.seal_str(tenant, &aad(vm), code.expose()).await?),
-        None => None,
+    // Seal outside the transaction (the key store has its own), bound to the
+    // exchange the VM says it answers.
+    let sealed = match (&body.code, body.id) {
+        (Some(code), Some(id)) => Some(st.ctx.cipher.seal_str(tenant, &aad(vm, id), code.expose()).await?),
+        _ => None,
     };
     let mut tx = st.ctx.db.tenant_tx(tenant).await?;
     // TLS proves the certificate was issued; this proves it was not revoked.
@@ -276,7 +306,7 @@ async fn vm_step(State(st): State<VmPairState>, identity: Option<Extension<Verif
         return Err(Error::Unauthorized);
     }
     let row = sqlx::query(&format!(
-        "SELECT p.state, p.check_code, p.requested_by FROM vm_pairings p JOIN boat_vms b ON b.tenant_id = p.tenant_id AND b.id = p.vm_id \
+        "SELECT p.id, p.state, p.check_code, p.requested_by FROM vm_pairings p JOIN boat_vms b ON b.tenant_id = p.tenant_id AND b.id = p.vm_id \
          JOIN users u ON u.tenant_id = p.tenant_id AND u.id = p.requested_by \
          WHERE p.tenant_id = $1 AND p.vm_id = $2 AND u.status = 'active' AND {LIVE} FOR UPDATE OF p"
     ))
@@ -285,25 +315,38 @@ async fn vm_step(State(st): State<VmPairState>, identity: Option<Extension<Verif
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {
-        // Nothing live: clear what is left over (expired, or from an earlier assignment or run).
-        sqlx::query("DELETE FROM vm_pairings WHERE tenant_id = $1 AND vm_id = $2").bind(tenant.0).bind(vm).execute(&mut *tx).await?;
+        // Clear a leftover that is over (expired, or from an earlier
+        // assignment or run) and only such a one: an ask that arrives while
+        // we look is live, does not satisfy this condition, and stays.
+        sqlx::query(&format!(
+            "DELETE FROM vm_pairings p USING boat_vms b WHERE b.tenant_id = p.tenant_id AND b.id = p.vm_id AND p.tenant_id = $1 AND p.vm_id = $2 AND NOT ({LIVE})"
+        ))
+        .bind(tenant.0)
+        .bind(vm)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
-        return Ok(Json(VmStepOut { want: None, check: None }));
+        return Ok(no_store(Json(VmStepOut { id: None, want: None, check: None })));
     };
+    let id: Uuid = row.get("id");
     let state: String = row.get("state");
-    let out = match (state.as_str(), sealed, body.approved.as_deref()) {
+    let nothing = VmStepOut { id: None, want: None, check: None };
+    // An answer counts only for the exchange it names.
+    let answers_this = body.id == Some(id);
+    let out = match (state.as_str(), sealed.filter(|_| answers_this), body.approved.as_deref().filter(|_| answers_this)) {
         ("wanted", Some(sealed), _) => {
-            sqlx::query("UPDATE vm_pairings SET state = 'code', code_enc = $3 WHERE tenant_id = $1 AND vm_id = $2")
+            sqlx::query("UPDATE vm_pairings SET state = 'code', code_enc = $4 WHERE tenant_id = $1 AND vm_id = $2 AND id = $3")
                 .bind(tenant.0)
                 .bind(vm)
+                .bind(id)
                 .bind(sealed)
                 .execute(&mut *tx)
                 .await?;
-            VmStepOut { want: None, check: None }
+            nothing
         }
-        ("wanted", None, _) => VmStepOut { want: Some("code"), check: None },
+        ("wanted", None, _) => VmStepOut { id: Some(id), want: Some("code"), check: None },
         ("check", _, Some(approved)) if Some(approved) == row.get::<Option<String>, _>("check_code").as_deref() => {
-            sqlx::query("UPDATE vm_pairings SET state = 'done', check_code = NULL WHERE tenant_id = $1 AND vm_id = $2").bind(tenant.0).bind(vm).execute(&mut *tx).await?;
+            sqlx::query("UPDATE vm_pairings SET state = 'done', check_code = NULL WHERE tenant_id = $1 AND vm_id = $2 AND id = $3").bind(tenant.0).bind(vm).bind(id).execute(&mut *tx).await?;
             audit::append_system(
                 &mut tx,
                 tenant,
@@ -313,13 +356,13 @@ async fn vm_step(State(st): State<VmPairState>, identity: Option<Extension<Verif
                 serde_json::json!({ "requestedBy": row.get::<Uuid, _>("requested_by"), "certSerial": identity.serial_hex }),
             )
             .await?;
-            VmStepOut { want: None, check: None }
+            nothing
         }
-        ("check", _, _) => VmStepOut { want: Some("approve"), check: row.get("check_code") },
-        _ => VmStepOut { want: None, check: None },
+        ("check", _, _) => VmStepOut { id: Some(id), want: Some("approve"), check: row.get("check_code") },
+        _ => nothing,
     };
     tx.commit().await?;
-    Ok(Json(out))
+    Ok(no_store(Json(out)))
 }
 
 #[cfg(test)]
