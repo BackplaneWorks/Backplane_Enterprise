@@ -155,6 +155,15 @@ describe('credentials on a remote hub', () => {
     expect(screen.getByRole('note')).toHaveTextContent('pat-hub is stopped: pending credentials arrive when it next runs.');
   });
 
+  it('offers Credentials only on a remote hub that is yours', async () => {
+    serve({ assignedUserId: '22222222-0000-4000-8000-000000000002', assignedUserEmail: 'sam@aeroworks.example' });
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Connect' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Credentials' })).not.toBeInTheDocument();
+  });
+
   it('tells a desktop how to connect without copying a token or editing a file', async () => {
     serve();
     window.history.replaceState(null, '', '/#/workspace/machines');

@@ -395,14 +395,20 @@ export const MachinesSection: React.FC = () => {
                             >
                               Connect
                             </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              aria-expanded={credsFor === vm.id}
-                              onClick={() => setCredsFor(credsFor === vm.id ? null : vm.id)}
-                            >
-                              Credentials
-                            </button>
+                            {/* Only its own person can hand a remote hub credentials (an unassigned
+                                one: whoever manages them). The server refuses everyone else. */}
+                            {(vm.assignedUserEmail
+                              ? vm.assignedUserEmail.toLowerCase() === (principal?.email ?? '').toLowerCase()
+                              : canManage) && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                aria-expanded={credsFor === vm.id}
+                                onClick={() => setCredsFor(credsFor === vm.id ? null : vm.id)}
+                              >
+                                Credentials
+                              </button>
+                            )}
                             {canManage && (
                               <button
                                 type="button"
