@@ -25,6 +25,9 @@
 //!   A value leaves only inside the mTLS response, and only when the remote hub
 //!   does not already hold that version, so every disclosure is one audit
 //!   entry (`vault.secret_revealed`, `via: vm_sync`) with no value in it.
+//! - The same sync hands the remote hub a push-only credential
+//!   (`bp_ent_push::vm_token`), so it can alert its person's phones without
+//!   ever holding the person's API token.
 //! - Rotating the secret in the vault reaches the remote hub at its next sync;
 //!   revoking the grant, deleting the secret, or revoking the remote hub's
 //!   certificates stops delivery at once.
@@ -137,6 +140,9 @@ struct SyncReq {
     /// sent again.
     #[serde(default)]
     have: HashMap<Uuid, i32>,
+    /// The push credential the remote hub holds, if any.
+    #[serde(default)]
+    have_push: Option<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -157,6 +163,22 @@ struct SyncOut {
     /// Everything this remote hub may hold right now. Anything else it holds from
     /// an earlier sync must be removed.
     secrets: Vec<SyncSecret>,
+    /// The remote hub's push credential: it can alert its person's phones
+    /// and do nothing else (never the person's API token). Absent when it
+    /// is entitled to none; the hub must then forget the one it held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    push: Option<SyncPush>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncPush {
+    id: Uuid,
+    /// Where the hub sends pushes (this control plane's API address).
+    url: String,
+    /// Absent when the remote hub said it already holds this credential.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
 }
 
 // ------------------------------------------------------------- shared SQL
@@ -351,7 +373,8 @@ async fn revoke(State(st): State<GrantState>, p: Principal, Path((vm, secret)): 
 /// The remote hub asks what it may hold. Identity comes only from the certificate.
 async fn vm_sync(State(st): State<SyncState>, identity: Option<Extension<VerifiedBoatIdentity>>, body: Option<Json<SyncReq>>) -> Result<Json<SyncOut>> {
     let Extension(identity) = identity.ok_or(Error::Unauthorized)?;
-    let have = body.map(|Json(b)| b.have).unwrap_or_default();
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let (have, have_push) = (body.have, body.have_push);
     if !st.syncs.allow_n(&format!("{}:{}", identity.tenant_id, identity.vm_id), 1) {
         return Err(Error::TooManyRequests);
     }
@@ -416,8 +439,11 @@ async fn vm_sync(State(st): State<SyncState>, identity: Option<Extension<Verifie
             .await?;
         secrets.push(SyncSecret { id, env_name: env_name(&name), name, version, value });
     }
+    let push = bp_ent_push::vm_token::ensure(&mut tx, identity.tenant_id, identity.vm_id, &identity.serial_hex, have_push)
+        .await?
+        .map(|p| SyncPush { id: p.id, url: st.ctx.config.api_base_url.clone(), token: p.token.map(|t| t.expose().clone()) });
     tx.commit().await?;
-    Ok(Json(SyncOut { secrets }))
+    Ok(Json(SyncOut { secrets, push }))
 }
 
 #[cfg(test)]

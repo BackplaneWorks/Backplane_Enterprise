@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 bp-ent-core.workspace = true
+bp-ent-push = { path = "../bp-ent-push" }
 bp-ent-relay = { path = "../bp-ent-relay" }
 anyhow.workspace = true
 axum.workspace = true
@@ -24,6 +25,7 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 bp-ent-core = { workspace = true, features = ["testkit"] }
 http-body-util = "0.1"
 tower.workspace = true

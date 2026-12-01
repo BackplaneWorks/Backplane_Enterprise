@@ -144,13 +144,14 @@ On the VM each secret becomes an environment variable named after it (`anthropic
 
 Any authenticated Enterprise account (no subscription required) can send pushes to its own registered devices:
 
-1. **On your desktop hub** nothing more is needed after `bp-ent-relay login` (section 4). **On the remote hub**, which has no browser, create `<vm-home>/secrets/enterprise.json` (`0600`) containing `{"url":"https://enterprise.example.com","token":"<your-user-token>"}`. When no local APNs `.p8` key is configured, the hub automatically delivers alerts through `POST /v1/push/send`.
+1. **Nothing to set up on either hub.** Your desktop hub uses the sign-in from `bp-ent-relay login` (section 4). Your remote hub gets its own credential from the same sync that brings its other credentials: `<vm-home>/secrets/enterprise.json` is written for it with a push-only credential (`bpe_v_…`). That credential can alert the phones of the person the VM is assigned to and nothing else: it is not an API token, and it ends when the VM is stopped, reassigned, its certificate is revoked, or you are suspended. Never put your own API token on the remote hub: it could read your whole vault. When no local APNs `.p8` key is configured, the hub delivers alerts through `POST /v1/push/send`.
 2. **On iPhone:** open **Settings → Notifications**, enter your Enterprise URL and user token under **Enterprise Push**, and tap **Sign in**. Your APNs device token is registered under your Enterprise account only (`GET /v1/push/devices`, strictly isolated per user).
 
 ## 6. Shared Settings Backup
 
-With the same `<home>/secrets/enterprise.json` on any of your hubs (desktop or remote hub), the hub backs up its **shared settings** to your Enterprise account automatically: theme, language, quiet hours, notifications, default and favorite models, and project pins, icons, colors and groups. Folders/paths, ports, KiCad/SolidCraft pane state, builds, accounts and secrets never leave the machine; the server refuses any other key.
+With `<home>/secrets/enterprise.json` on your desktop hub (written by `bp-ent-relay login`), the hub backs up its **shared settings** to your Enterprise account automatically: theme, language, quiet hours, notifications, default and favorite models, and project pins, icons, colors and groups. Folders/paths, ports, KiCad/SolidCraft pane state, builds, accounts and secrets never leave the machine; the server refuses any other key.
 
 - The hub sends a backup a few seconds after you change a shared setting, at start, and every six hours (`PUT /v1/me/settings-backup`, merged per key, last write wins).
 - A new or reinstalled machine restores from it at start: a newer setting on the machine is never overwritten.
+- A remote hub does not back settings up: its credential is push-only, by design (see section 5).
 - `GET /v1/me/settings-backup` shows the stored copy; `DELETE` forgets it. Needs a full-scope user token (a device token is refused).

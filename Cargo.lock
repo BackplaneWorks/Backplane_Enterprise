@@ -901,8 +901,10 @@ name = "bp-ent-workspace"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "bp-ent-core",
+ "bp-ent-push",
  "bp-ent-relay",
  "hex",
  "http 1.5.0",

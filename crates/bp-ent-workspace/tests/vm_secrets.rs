@@ -54,7 +54,7 @@ async fn bearer(db: &TestDb, p: &Principal) -> Cred {
 /// mTLS listener would derive from that certificate.
 async fn vm(db: &TestDb, tenant: TenantId, owner: Option<&Principal>, state: &str) -> (Uuid, VerifiedBoatIdentity) {
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, state) VALUES ($1, $2, 'hub', $3, $4)")
+    sqlx::query("INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, state, started_at) VALUES ($1, $2, 'hub', $3, $4, CASE WHEN $4 IN ('provisioning', 'running') THEN now() END)")
         .bind(id)
         .bind(tenant.0)
         .bind(owner.map(|p| p.user_id.0))
@@ -118,7 +118,7 @@ async fn audit(db: &TestDb, tenant: TenantId) -> Vec<(String, String, String)> {
 
 #[tokio::test]
 async fn a_person_hands_their_vm_a_credential_and_can_rotate_and_revoke_it() {
-    let Some(db) = TestDb::new([bp_ent_relay::migrator(), migrator()]).await else { return };
+    let Some(db) = TestDb::new([bp_ent_relay::migrator(), bp_ent_push::migrator(), migrator()]).await else { return };
     let app = router_with_limits(db.app_ctx(), 1000);
     let mtls = vm_mtls_router_with_rate(db.app_ctx(), 1000);
     let t = db.tenant("acme").await;
@@ -190,7 +190,7 @@ async fn a_person_hands_their_vm_a_credential_and_can_rotate_and_revoke_it() {
 
 #[tokio::test]
 async fn a_vm_only_ever_gets_what_its_own_person_could_reveal() {
-    let Some(db) = TestDb::new([bp_ent_relay::migrator(), migrator()]).await else { return };
+    let Some(db) = TestDb::new([bp_ent_relay::migrator(), bp_ent_push::migrator(), migrator()]).await else { return };
     let app = router_with_limits(db.app_ctx(), 1000);
     let mtls = vm_mtls_router_with_rate(db.app_ctx(), 1000);
     let t = db.tenant("acme").await;
@@ -305,7 +305,7 @@ async fn a_vm_only_ever_gets_what_its_own_person_could_reveal() {
 
 #[tokio::test]
 async fn personal_wins_over_org_and_limits_hold() {
-    let Some(db) = TestDb::new([bp_ent_relay::migrator(), migrator()]).await else { return };
+    let Some(db) = TestDb::new([bp_ent_relay::migrator(), bp_ent_push::migrator(), migrator()]).await else { return };
     let app = router_with_limits(db.app_ctx(), 1000);
     let mtls = vm_mtls_router_with_rate(db.app_ctx(), 3);
     let t = db.tenant("acme").await;
@@ -342,4 +342,167 @@ async fn personal_wins_over_org_and_limits_hold() {
     let id = secret(&app, &admin_s, "user", "one-too-many", "v", &[]).await;
     let (st, _) = call(&app, Method::PUT, &format!("/v1/vms/{vm_id}/secrets/{id}"), &admin_s, None).await;
     assert_eq!(st, StatusCode::CONFLICT);
+}
+
+// ============================================================ push credential
+
+#[derive(Default)]
+struct MockApns {
+    sent_to: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl bp_ent_push::apns::ApnsSender for MockApns {
+    fn mode(&self) -> &'static str {
+        "mock"
+    }
+
+    async fn send(&self, req: bp_ent_push::apns::ApnsRequest) -> bp_ent_push::apns::ApnsDelivery {
+        self.sent_to.lock().unwrap().push(req.token.expose().clone());
+        bp_ent_push::apns::ApnsDelivery { status: 200, apns_id: Some("id".into()), reason: None, dead: false }
+    }
+}
+
+const ALERT: &str = r#"{"pushType":"alert","payload":{"aps":{"alert":"done"}}}"#;
+
+async fn push_send(push: &Router, token: &str) -> (StatusCode, Value) {
+    call(push, Method::POST, "/v1/push/send", &Cred::Bearer(token.to_string()), Some(serde_json::from_str(ALERT).unwrap())).await
+}
+
+#[tokio::test]
+async fn a_vm_can_alert_its_persons_phones_and_do_nothing_else() {
+    let Some(db) = TestDb::new([bp_ent_relay::migrator(), bp_ent_push::migrator(), migrator()]).await else { return };
+    let app = router_with_limits(db.app_ctx(), 1000);
+    let mtls = vm_mtls_router_with_rate(db.app_ctx(), 1000);
+    let apns = std::sync::Arc::new(MockApns::default());
+    let push = bp_ent_push::router_with_sender(db.app_ctx(), apns.clone(), 1000);
+    let t = db.tenant("acme").await;
+    let other_t = db.tenant("other").await;
+    let ann = db.user(t, Role::Engineer).await;
+    let bob = db.user(t, Role::Engineer).await;
+    let (ann_tok, bob_tok) = (bearer(&db, &ann).await, bearer(&db, &bob).await);
+    let (ann_phone, bob_phone) = ("a".repeat(64), "b".repeat(64));
+    for (tok, phone) in [(&ann_tok, &ann_phone), (&bob_tok, &bob_phone)] {
+        let (s, r) = call(&push, Method::POST, "/v1/push/devices", tok, Some(json!({ "token": phone, "platform": "ios", "bundle": "works.backplane.ios" }))).await;
+        assert!(s.is_success(), "{s} {r}");
+    }
+    let (vm_id, cert1) = vm(&db, t, Some(&ann), "running").await;
+    let sent = |apns: &MockApns| std::mem::take(&mut *apns.sent_to.lock().unwrap());
+
+    // The sync hands the VM its credential: its own kind, once.
+    let (s, r) = sync(&mtls, Some(&cert1), json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let id1 = r["push"]["id"].as_str().unwrap().to_string();
+    let tok1 = r["push"]["token"].as_str().unwrap().to_string();
+    assert!(tok1.starts_with("bpe_v_") && r["push"]["url"].as_str().is_some());
+    let resync = |have: Option<&str>| {
+        let body = json!({ "have": {}, "havePush": have });
+        let app = mtls.clone();
+        async move {
+            let req = Request::builder().method(Method::POST).uri("/v1/relay/vm/secrets").header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap();
+            (app, req)
+        }
+    };
+    let pull = |cert: &VerifiedBoatIdentity, have: Option<&str>| {
+        let cert = cert.clone();
+        let fut = resync(have);
+        async move {
+            let (app, req) = fut.await;
+            let resp = app.layer(Extension(cert)).oneshot(req).await.unwrap();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null)
+        }
+    };
+    let r = pull(&cert1, Some(&id1)).await;
+    assert_eq!(r["push"]["id"], id1.as_str());
+    assert!(r["push"].get("token").is_none(), "held: not sent again");
+
+    // It alerts ann's phone, and only ann's.
+    let (s, r) = push_send(&push, &tok1).await;
+    assert_eq!((s, r["sent"].as_u64()), (StatusCode::OK, Some(1)), "{r}");
+    assert_eq!(sent(&apns), vec![ann_phone.clone()]);
+
+    // It is not an API token: nothing else answers to it.
+    for (router, method, path) in [
+        (&push, Method::GET, "/v1/push/devices"),
+        (&push, Method::GET, "/v1/push/status"),
+        (&push, Method::POST, "/v1/push/devices"),
+        (&app, Method::GET, "/v1/vault/secrets"),
+        (&app, Method::POST, "/v1/vault/resolve"),
+        (&app, Method::GET, "/v1/settings/sync"),
+        (&app, Method::GET, "/v1/bots"),
+    ] {
+        let (s, _) = call(router, method.clone(), path, &Cred::Bearer(tok1.clone()), Some(json!({ "names": ["x"] }))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    assert!(bp_ent_core::auth::verify_bearer(&db.app_ctx(), &tok1).await.is_err(), "the generic authentication does not know it");
+    // Nor does a person's narrow or device token reach send through the new path.
+    let mut tx = db.app_ctx().db.tenant_tx(t).await.unwrap();
+    let (_, narrow) = auth::issue_token(&mut tx, t, ann.user_id, AuthKind::UserToken, "narrow", &Scopes::Only(vec![Permission::VmUse]), Duration::from_secs(600)).await.unwrap();
+    let (_, device) = auth::issue_token(&mut tx, t, ann.user_id, AuthKind::DeviceToken, "kicad", &Scopes::All, Duration::from_secs(600)).await.unwrap();
+    tx.commit().await.unwrap();
+    for tok in [narrow, device] {
+        assert_eq!(push_send(&push, tok.expose()).await.0, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(push_send(&push, "bpe_v_nonsense").await.0, StatusCode::UNAUTHORIZED);
+    let forged = tok1.replacen(&t.0.simple().to_string(), &other_t.0.simple().to_string(), 1);
+    assert_eq!(push_send(&push, &forged).await.0, StatusCode::UNAUTHORIZED, "another tenant's prefix");
+    let (s, _) = call(&push, Method::POST, "/v1/push/send", &Cred::Session("nope".into()), Some(serde_json::from_str(ALERT).unwrap())).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(push_send(&push, match &ann_tok { Cred::Bearer(t) => t, _ => unreachable!() }).await.0, StatusCode::OK, "a person's own token still sends");
+    sent(&apns);
+
+    // Asking again without holding it makes a new one and ends the old.
+    let r = pull(&cert1, None).await;
+    let (id2, tok2) = (r["push"]["id"].as_str().unwrap().to_string(), r["push"]["token"].as_str().unwrap().to_string());
+    assert_ne!(id1, id2);
+    assert_eq!(push_send(&push, &tok1).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(push_send(&push, &tok2).await.0, StatusCode::OK);
+
+    // The certificate it was issued to is revoked: dead. A new certificate gets a new one.
+    sqlx::query("UPDATE boat_device_certs SET revoked_at = now() WHERE serial_hex = $1").bind(&cert1.serial_hex).execute(db.admin_pool()).await.unwrap();
+    assert_eq!(push_send(&push, &tok2).await.0, StatusCode::UNAUTHORIZED);
+    let cert2 = cert(&db, t, vm_id).await;
+    let r = pull(&cert2, Some(&id2)).await;
+    let tok3 = r["push"]["token"].as_str().expect("the old id is not accepted for a new certificate").to_string();
+    assert_eq!(push_send(&push, &tok3).await.0, StatusCode::OK);
+
+    // Stopped: dead. Woken again: still dead (no revival); the next sync issues a fresh one.
+    sqlx::query("UPDATE boat_vms SET state = 'stopped', started_at = NULL WHERE id = $1").bind(vm_id).execute(db.admin_pool()).await.unwrap();
+    assert_eq!(push_send(&push, &tok3).await.0, StatusCode::UNAUTHORIZED);
+    sqlx::query("UPDATE boat_vms SET state = 'running', started_at = now() + interval '1 second' WHERE id = $1").bind(vm_id).execute(db.admin_pool()).await.unwrap();
+    assert_eq!(push_send(&push, &tok3).await.0, StatusCode::UNAUTHORIZED, "a wake does not revive it");
+    let r = pull(&cert2, None).await;
+    let tok4 = r["push"]["token"].as_str().unwrap().to_string();
+    assert_eq!(push_send(&push, &tok4).await.0, StatusCode::OK);
+    sent(&apns);
+
+    // Given to bob: ann's credential is dead at once; bob's reaches bob's phone only.
+    sqlx::query("UPDATE boat_vms SET assigned_user_id = $2 WHERE id = $1").bind(vm_id).bind(bob.user_id.0).execute(db.admin_pool()).await.unwrap();
+    assert_eq!(push_send(&push, &tok4).await.0, StatusCode::UNAUTHORIZED);
+    assert!(sent(&apns).is_empty());
+    let r = pull(&cert2, None).await;
+    let tok5 = r["push"]["token"].as_str().unwrap().to_string();
+    assert_eq!(push_send(&push, &tok5).await.0, StatusCode::OK);
+    assert_eq!(sent(&apns), vec![bob_phone.clone()]);
+
+    // Bob is suspended: dead, and the sync hands out none. Unassigned: none.
+    sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1").bind(bob.user_id.0).execute(db.admin_pool()).await.unwrap();
+    assert_eq!(push_send(&push, &tok5).await.0, StatusCode::UNAUTHORIZED);
+    let r = pull(&cert2, None).await;
+    assert!(r.get("push").is_none(), "{r}");
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1").bind(bob.user_id.0).execute(db.admin_pool()).await.unwrap();
+    assert_eq!(push_send(&push, &tok5).await.0, StatusCode::UNAUTHORIZED, "reactivation does not revive it");
+    sqlx::query("UPDATE boat_vms SET assigned_user_id = NULL WHERE id = $1").bind(vm_id).execute(db.admin_pool()).await.unwrap();
+    let r = pull(&cert2, None).await;
+    assert!(r.get("push").is_none());
+
+    // Only a hash is stored; issuing and sending are audited, without the credential.
+    let all = [&tok1, &tok2, &tok3, &tok4, &tok5];
+    let stored: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT token_hash FROM vm_push_tokens").fetch_all(db.admin_pool()).await.unwrap();
+    assert_eq!(stored.len(), 5);
+    let log = audit(&db, t).await;
+    assert_eq!(log.iter().filter(|(a, k, _)| a == "push.vm_credential_issued" && k == "system").count(), 5);
+    assert!(log.iter().any(|(a, k, d)| a == "push.sent" && k == "system" && d.contains(&vm_id.to_string())));
+    assert!(!log.iter().any(|(_, _, d)| all.iter().any(|t| d.contains(t.as_str()))));
 }

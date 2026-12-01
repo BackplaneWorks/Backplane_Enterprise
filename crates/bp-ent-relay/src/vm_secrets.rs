@@ -14,6 +14,10 @@
 //!   the hub's own environment (`EnvironmentFile=` / `source`). A change
 //!   there needs a hub restart, which is why the command can report it
 //!   (`--exit-on-provider-change`, exit code [`EXIT_PROVIDER_CHANGED`]).
+//! - `<home>/secrets/enterprise.json`: the server address and the hub's
+//!   push-only credential (`bpe_v_…`), so the hub can alert its person's
+//!   phones. It replaces any token found there: a person's own API token
+//!   does not belong on a machine that runs agents.
 //! - `<home>/secrets/enterprise-vm-secrets.json`: which names this command
 //!   manages and at which version. No values.
 //!
@@ -84,6 +88,8 @@ pub struct SyncReport {
     pub updated: usize,
     pub removed: usize,
     pub provider_changed: bool,
+    /// The hub's push credential (phone alerts) was set up, renewed or removed.
+    pub push_changed: bool,
     /// Names granted but not usable as an environment variable (see [`unsupported`]).
     pub skipped: Vec<String>,
 }
@@ -93,6 +99,9 @@ impl std::fmt::Display for SyncReport {
         write!(f, "{} credential(s) on this remote hub ({} new, {} updated, {} removed)", self.total, self.added, self.updated, self.removed)?;
         if self.provider_changed {
             write!(f, "; agent sign-in changed: restart the hub to apply it")?;
+        }
+        if self.push_changed {
+            write!(f, "; phone alerts updated")?;
         }
         for n in &self.skipped {
             write!(f, "\n{n} was not loaded: its value has a line break or starts or ends with a space, which an environment file cannot hold. Store it without them")?;
@@ -137,7 +146,22 @@ struct WireSecret {
 #[derive(Deserialize)]
 struct WireOut {
     secrets: Vec<WireSecret>,
+    #[serde(default)]
+    push: Option<WirePush>,
 }
+
+/// The remote hub's push-only credential (it can alert its person's phones;
+/// it is not an API token).
+#[derive(Deserialize)]
+struct WirePush {
+    id: Uuid,
+    url: String,
+    #[serde(default)]
+    token: Option<Secret<String>>,
+}
+
+const PUSH_STATE_FILE: &str = "enterprise-vm-push.json";
+const PUSH_PREFIX: &str = "bpe_v_";
 
 // ------------------------------------------------------------ file helpers
 
@@ -285,7 +309,7 @@ fn restart_needed(provider_env: &Path, stamp: &Path) -> anyhow::Result<bool> {
 // ---------------------------------------------------------------- the sync
 
 /// What the control plane says this VM may hold, given what it holds.
-async fn fetch(cfg: &SyncConfig, have: &BTreeMap<Uuid, i32>) -> anyhow::Result<Vec<WireSecret>> {
+async fn fetch(cfg: &SyncConfig, have: &BTreeMap<Uuid, i32>, have_push: Option<Uuid>) -> anyhow::Result<(Vec<WireSecret>, Option<WirePush>)> {
     let base = cfg.api_url.trim().trim_end_matches('/');
     if !base.starts_with("https://") {
         bail!("--api-url must be https:// (the control plane's mTLS listener)");
@@ -310,7 +334,7 @@ async fn fetch(cfg: &SyncConfig, have: &BTreeMap<Uuid, i32>) -> anyhow::Result<V
         .build()?;
     let resp = client
         .post(format!("{base}/v1/relay/vm/secrets"))
-        .json(&serde_json::json!({ "have": have }))
+        .json(&serde_json::json!({ "have": have, "havePush": have_push }))
         .send()
         .await
         .map_err(|e| anyhow::anyhow!("could not reach the control plane: {}", e.without_url()))?;
@@ -326,7 +350,7 @@ async fn fetch(cfg: &SyncConfig, have: &BTreeMap<Uuid, i32>) -> anyhow::Result<V
     }
     // The body holds values: parse it straight into `Secret`s, never to text.
     let out: WireOut = resp.json().await.map_err(|_| anyhow::anyhow!("the control plane sent an answer this version does not understand"))?;
-    Ok(out.secrets)
+    Ok((out.secrets, out.push))
 }
 
 /// Apply `wire` to the files. `Ok(None)` means the VM's record did not match
@@ -443,6 +467,46 @@ fn apply(cfg: &SyncConfig, state: &State, wire: Vec<WireSecret>) -> anyhow::Resu
     Ok(Some(report))
 }
 
+/// The push credential this command put in `<home>/secrets/enterprise.json`,
+/// if it is really there: (its id). A record without the token in the file
+/// (a killed run) does not count as held.
+fn held_push(home: &Path) -> Option<Uuid> {
+    let id = std::fs::read_to_string(home.join("secrets").join(PUSH_STATE_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()))?;
+    let in_file = matches!(crate::login::read_sign_in(home), Ok(Some((_, t))) if t.expose().starts_with(PUSH_PREFIX));
+    in_file.then_some(id)
+}
+
+/// Put the push credential where the hub reads it (`enterprise.json`), or
+/// take it away. `Ok(None)`: the answer assumed we hold something we do not;
+/// sync again saying so. Otherwise whether anything changed.
+///
+/// Whatever token was in `enterprise.json` is replaced: a person's own API
+/// token must not stay on a machine that runs agents.
+fn apply_push(home: &Path, wire: Option<WirePush>) -> anyhow::Result<Option<bool>> {
+    let dir = secrets_dir(home)?;
+    let record = dir.join(PUSH_STATE_FILE);
+    match wire {
+        Some(WirePush { id, url, token: Some(token) }) => {
+            // The record first: a killed run then leaves a credential that is known to be ours.
+            write_private(&record, &format!("{}\n", serde_json::json!({ "v": 1, "id": id })))?;
+            crate::login::write_sign_in(home, Some((&crate::login::check_url(&url)?, &token)))?;
+            Ok(Some(true))
+        }
+        Some(WirePush { id, token: None, .. }) => Ok((held_push(home) == Some(id)).then_some(false)),
+        None => {
+            let ours = record.exists() || matches!(crate::login::read_sign_in(home), Ok(Some((_, t))) if t.expose().starts_with(PUSH_PREFIX));
+            if ours {
+                crate::login::write_sign_in(home, None)?;
+                write_private(&record, "")?;
+            }
+            Ok(Some(ours))
+        }
+    }
+}
+
 fn load_state(home: &Path) -> State {
     std::fs::read_to_string(home.join("secrets").join(STATE_FILE))
         .ok()
@@ -457,13 +521,17 @@ pub async fn sync_once(cfg: &SyncConfig) -> anyhow::Result<SyncReport> {
     let state = load_state(&cfg.home);
     // Only what is known to be written counts as held.
     let have: BTreeMap<Uuid, i32> = state.secrets.values().filter(|h| h.version != UNKNOWN_VERSION).map(|h| (h.id, h.version)).collect();
-    let wire = fetch(cfg, &have).await?;
-    if let Some(r) = apply(cfg, &state, wire)? {
+    let (wire, push) = fetch(cfg, &have, held_push(&cfg.home)).await?;
+    if let (Some(mut r), Some(push_changed)) = (apply(cfg, &state, wire)?, apply_push(&cfg.home, push)?) {
+        r.push_changed = push_changed;
         return Ok(r);
     }
     // Our record said we hold something the files no longer have: start over.
-    let wire = fetch(cfg, &BTreeMap::new()).await?;
-    apply(cfg, &state, wire)?.context("the control plane did not send a value it listed")
+    let state = load_state(&cfg.home);
+    let (wire, push) = fetch(cfg, &BTreeMap::new(), None).await?;
+    let mut r = apply(cfg, &state, wire)?.context("the control plane did not send a value it listed")?;
+    r.push_changed = apply_push(&cfg.home, push)?.context("the control plane did not send the push credential it listed")?;
+    Ok(r)
 }
 
 /// Sync every `every`, forever (or until a provider change, when asked to
@@ -474,7 +542,7 @@ pub async fn run(cfg: SyncConfig, every: Option<Duration>, exit_on_provider_chan
         match sync_once(&cfg).await {
             Ok(r) => {
                 failures = 0;
-                if r.added + r.updated + r.removed > 0 || r.provider_changed || every.is_none() {
+                if r.added + r.updated + r.removed > 0 || r.provider_changed || r.push_changed || every.is_none() {
                     tracing::info!(total = r.total, added = r.added, updated = r.updated, removed = r.removed, skipped = r.skipped.len(), provider_changed = r.provider_changed, "vm-secrets-sync");
                     println!("{r}");
                 }
@@ -700,6 +768,46 @@ mod tests {
         c.applied_stamp = None;
         assert!(step(&c, vec![w(a, "ANTHROPIC_API_KEY", 2, Some("sk-ant-2"))]).unwrap().provider_changed);
         assert!(!step(&c, vec![w(a, "ANTHROPIC_API_KEY", 2, None)]).unwrap().provider_changed);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_push_credential_replaces_any_token_and_leaves_when_withdrawn() {
+        let home = tmp("push");
+        let ent = crate::login::secret_file(&home);
+        std::fs::create_dir_all(home.join("secrets")).unwrap();
+        // The old documented step: the person's full API token, typed by hand.
+        std::fs::write(&ent, r#"{"url":"https://old.example","token":"bpe_u_full-api-token","keep":1}"#).unwrap();
+        assert_eq!(held_push(&home), None);
+        let id = Uuid::new_v4();
+        let push = |token: Option<&str>| Some(WirePush { id, url: "https://ent.example".into(), token: token.map(|t| Secret::new(t.to_string())) });
+
+        assert_eq!(apply_push(&home, push(Some("bpe_v_t_narrow"))).unwrap(), Some(true));
+        let text = std::fs::read_to_string(&ent).unwrap();
+        assert!(text.contains("bpe_v_t_narrow") && text.contains("https://ent.example") && !text.contains("bpe_u_full-api-token") && text.contains("\"keep\""), "{text}");
+        assert_eq!(held_push(&home), Some(id));
+        assert!(!std::fs::read_to_string(home.join("secrets").join(PUSH_STATE_FILE)).unwrap().contains("narrow"), "the record holds no token");
+
+        // Held: nothing to do. A different id without a token is not trusted.
+        assert_eq!(apply_push(&home, push(None)).unwrap(), Some(false));
+        assert_eq!(apply_push(&home, Some(WirePush { id: Uuid::new_v4(), url: "https://ent.example".into(), token: None })).unwrap(), None);
+        // The file lost the token (edited, or a killed run): not held, ask again.
+        crate::login::write_sign_in(&home, None).unwrap();
+        assert_eq!(held_push(&home), None);
+        assert_eq!(apply_push(&home, push(None)).unwrap(), None);
+        assert_eq!(apply_push(&home, push(Some("bpe_v_t_narrow2"))).unwrap(), Some(true));
+
+        // Withdrawn (reassigned, stopped, suspended): the token goes.
+        assert_eq!(apply_push(&home, None).unwrap(), Some(true));
+        assert!(!std::fs::read_to_string(&ent).unwrap().contains("bpe_v_"));
+        assert!(!home.join("secrets").join(PUSH_STATE_FILE).exists());
+        assert_eq!(apply_push(&home, None).unwrap(), Some(false));
+        // A token the person put there themselves, with no record of ours, is not touched by a withdrawal.
+        std::fs::write(&ent, r#"{"url":"https://ent.example","token":"bpe_u_mine"}"#).unwrap();
+        assert_eq!(apply_push(&home, None).unwrap(), Some(false));
+        assert!(std::fs::read_to_string(&ent).unwrap().contains("bpe_u_mine"));
+        // A non-https address from the server is refused.
+        assert!(apply_push(&home, Some(WirePush { id, url: "http://evil.example".into(), token: Some(Secret::new("bpe_v_x".into())) })).is_err());
         let _ = std::fs::remove_dir_all(&home);
     }
 

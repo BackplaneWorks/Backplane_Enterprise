@@ -9,6 +9,7 @@
 
 pub mod apns;
 pub mod routes;
+pub mod vm_token;
 
 use axum::Router;
 use bp_ent_core::AppCtx;

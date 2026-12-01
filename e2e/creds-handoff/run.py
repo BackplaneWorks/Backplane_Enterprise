@@ -359,6 +359,19 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     out = sync(home, certs, prov)
     check("0 new, 0 updated, 0 removed" in out.stdout, "a second sync changes nothing")
 
+    # ------------------------------------------- the VM's own push credential
+    vm_ent = json.load(open(os.path.join(home, "secrets", "enterprise.json")))
+    vm_tok = vm_ent["token"]
+    CANARIES.append(vm_tok)
+    check(vm_tok.startswith("bpe_v_") and vm_ent["url"] == ORIGIN and mode(os.path.join(home, "secrets", "enterprise.json")) == 0o600,
+          "the same sync wrote the VM's enterprise.json with a push-only credential (not the person's token), owner-only")
+    alert = {"pushType": "alert", "payload": {"aps": {"alert": "build finished"}}}
+    st, r = api("POST", "/v1/push/send", vm_tok, alert)
+    check(st == 200 and r["sent"] == 0 and r["failed"] == 0, "the hub's push call is accepted with it (ann has no phone registered here, so nothing is sent)")
+    refused = [api(m, path, vm_tok, body)[0] for m, path, body in (("GET", "/v1/me", None), ("POST", "/v1/vault/resolve", {"names": ["digikey-api-key"]}), ("GET", "/v1/vault/secrets", None),
+                                                                    ("GET", "/v1/vms", None), ("GET", "/v1/push/devices", None), ("GET", "/v1/me/settings-backup", None), ("GET", "/v1/me/tokens", None))]
+    check(refused == [401] * 7, "that credential opens nothing else: not the account, the vault, the VMs, the devices or the settings backup")
+
     out = sync(home_b, certs_b)
     b_env = open(os.path.join(home_b, "secrets", "api.env")).read()
     check(b_env == f"GH_TOKEN='{v_bob}'\n", "bob's VM gets bob's credential and none of ann's")
@@ -416,6 +429,8 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     out = sync(home, certs, prov, expect=1)
     check("certificate" in out.stderr and "DIGIKEY_API_KEY" in open(os.path.join(home, "secrets", "api.env")).read(),
           "a VM whose certificate was revoked is refused, and says why")
+    st, _ = api("POST", "/v1/push/send", vm_tok, alert)
+    check(st == 401, "and its push credential died with the certificate")
 
     # ---------------------------------------------------------------- logout
     r = run([RELAY, "logout", "--home", desk])

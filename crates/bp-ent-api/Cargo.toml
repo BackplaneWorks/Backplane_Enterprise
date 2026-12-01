@@ -16,7 +16,8 @@ relay = ["dep:bp-ent-relay"]
 bridges = ["dep:bp-ent-bridges"]
 codev = ["dep:bp-ent-codev"]
 push = ["dep:bp-ent-push"]
-workspace = ["dep:bp-ent-workspace"]
+# Credential handoff to a remote hub reads the VM tables (relay) and issues its push credential (push).
+workspace = ["dep:bp-ent-workspace", "relay", "push"]
 
 [dependencies]
 bp-ent-core.workspace = true

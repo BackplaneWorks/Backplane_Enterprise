@@ -3,6 +3,9 @@
 //! Security & tenancy properties:
 //! - Every route requires an authenticated `Principal` (`Session` or `UserToken`).
 //! - `AuthKind::DeviceToken` (e.g. KiCad httplib tokens) is forbidden.
+//! - `POST /v1/push/send` alone also takes a remote hub's push-only
+//!   credential ([`crate::vm_token`]): it reaches the devices of the person
+//!   the VM is assigned to and nothing else.
 //! - Zero subscription or billing seat checks: free accounts can push.
 //! - Rate limited per `(tenant_id, user_id)` rather than gated on Stripe.
 //! - Every query is strictly scoped to `(principal.tenant_id, principal.user_id)`:
@@ -10,9 +13,9 @@
 
 use crate::apns::{ApnsRequest, ApnsSender};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use bp_ent_core::crypto::sha256;
 use bp_ent_core::{audit, AppCtx, AuthKind, Error, Principal, Result, Secret};
 use serde::{Deserialize, Serialize};
@@ -94,9 +97,10 @@ pub fn router(ctx: AppCtx, sender: Arc<dyn ApnsSender>, rate_limit_per_min: u32)
         .route("/v1/push/devices", get(list_devices).post(register_device))
         .route("/v1/push/devices/unregister", post(unregister_device))
         .route("/v1/push/devices/{id}", delete(delete_device))
-        .route("/v1/push/send", post(send_push))
-        .with_state(state);
-    bp_ent_core::http::with_auth(routes, &ctx)
+        .with_state(state.clone());
+    // Authenticates in the handler: see `caller`.
+    let send = Router::new().route("/v1/push/send", post(send_push)).with_state(state);
+    bp_ent_core::http::with_auth(routes, &ctx).merge(send)
 }
 
 fn require_user_auth(p: &Principal) -> Result<()> {
@@ -484,13 +488,46 @@ async fn unregister_device(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Who is sending: a person (their session or full-scope token), or their
+/// remote hub with its push-only credential.
+enum Caller {
+    Person(Box<Principal>),
+    Vm(crate::vm_token::VmSender),
+}
+
+/// `/v1/push/send` authenticates by itself (it is not behind the shared
+/// authentication layer) because it is the one route that also takes a VM
+/// push credential. That credential is recognised here and nowhere else.
+async fn caller(st: &PushState, known: Option<Principal>, headers: &HeaderMap) -> Result<Caller> {
+    if let Some(token) = bp_ent_core::http::bearer_token(headers) {
+        if crate::vm_token::looks_like(token) {
+            return Ok(Caller::Vm(crate::vm_token::verify(&st.ctx, token).await?));
+        }
+    }
+    let p = match known {
+        Some(p) => p,
+        None => bp_ent_core::http::authenticate(&st.ctx, &Method::POST, headers).await?,
+    };
+    require_user_auth(&p)?;
+    Ok(Caller::Person(Box::new(p)))
+}
+
 async fn send_push(
     State(st): State<PushState>,
-    p: Principal,
+    known: Option<Extension<Principal>>,
+    headers: HeaderMap,
     Json(req): Json<SendPushReq>,
 ) -> Result<Json<SendPushResp>> {
-    require_user_auth(&p)?;
-    let rate_key = format!("{}:{}", p.tenant_id, p.user_id);
+    let caller = caller(&st, known.map(|Extension(p)| p), &headers).await?;
+    let (tenant, user) = match &caller {
+        Caller::Person(p) => (p.tenant_id, p.user_id),
+        Caller::Vm(v) => (v.tenant_id, v.user_id),
+    };
+    // A remote hub has its own budget: it cannot use up its person's.
+    let rate_key = match &caller {
+        Caller::Person(_) => format!("{tenant}:{user}"),
+        Caller::Vm(v) => format!("vm:{tenant}:{}", v.vm_id),
+    };
     if !st.limiter.allow(&rate_key) {
         return Err(Error::TooManyRequests);
     }
@@ -522,15 +559,15 @@ async fn send_push(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    let mut tx = st.ctx.db.tenant_tx(tenant).await?;
     let rows = if let Some(handle) = target_handle {
         sqlx::query(
             "SELECT id, handle, bundle, env, token_enc, muted \
              FROM push_devices \
              WHERE tenant_id = $1 AND user_id = $2 AND platform = 'ios' AND kind = 'alert' AND handle = $3",
         )
-        .bind(p.tenant_id.0)
-        .bind(p.user_id.0)
+        .bind(tenant.0)
+        .bind(user.0)
         .bind(handle)
         .fetch_all(&mut *tx)
         .await?
@@ -541,8 +578,8 @@ async fn send_push(
              WHERE tenant_id = $1 AND user_id = $2 AND platform = 'ios' AND kind = 'alert' \
              ORDER BY updated_at DESC LIMIT 20",
         )
-        .bind(p.tenant_id.0)
-        .bind(p.user_id.0)
+        .bind(tenant.0)
+        .bind(user.0)
         .fetch_all(&mut *tx)
         .await?
     };
@@ -584,7 +621,7 @@ async fn send_push(
         let raw = match st
             .ctx
             .cipher
-            .open_str(p.tenant_id, &device_aad(id), &enc)
+            .open_str(tenant, &device_aad(id), &enc)
             .await
         {
             Ok(s) => s,
@@ -641,30 +678,40 @@ async fn send_push(
     }
 
     if !dead_ids.is_empty() || sent > 0 || failed > 0 {
-        let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+        let mut tx = st.ctx.db.tenant_tx(tenant).await?;
         for dead_id in &dead_ids {
             sqlx::query(
                 "DELETE FROM push_devices WHERE tenant_id = $1 AND user_id = $2 AND id = $3",
             )
-            .bind(p.tenant_id.0)
-            .bind(p.user_id.0)
+            .bind(tenant.0)
+            .bind(user.0)
             .bind(dead_id)
             .execute(&mut *tx)
             .await?;
         }
-        audit::append(
-            &mut tx,
-            &p,
-            "push.sent",
-            &format!("user:{}", p.user_id),
-            serde_json::json!({
-                "pushType": req.push_type,
-                "sent": sent,
-                "retired": retired,
-                "failed": failed
-            }),
-        )
-        .await?;
+        match &caller {
+            Caller::Person(p) => {
+                audit::append(
+                    &mut tx,
+                    p,
+                    "push.sent",
+                    &format!("user:{user}"),
+                    serde_json::json!({ "pushType": req.push_type, "sent": sent, "retired": retired, "failed": failed }),
+                )
+                .await?;
+            }
+            Caller::Vm(v) => {
+                audit::append_system(
+                    &mut tx,
+                    tenant,
+                    "vm",
+                    "push.sent",
+                    &format!("user:{user}"),
+                    serde_json::json!({ "pushType": req.push_type, "sent": sent, "retired": retired, "failed": failed, "vm": v.vm_id, "credential": v.token_id }),
+                )
+                .await?;
+            }
+        }
         tx.commit().await?;
     }
 
