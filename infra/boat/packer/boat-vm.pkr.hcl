@@ -144,6 +144,11 @@ build {
     destination = "/tmp/bp-boat-cert-renew.timer"
   }
 
+  provisioner "file" {
+    source      = "${path.root}/../systemd/bp-vm-secrets-sync.service"
+    destination = "/tmp/bp-vm-secrets-sync.service"
+  }
+
   provisioner "shell" {
     inline_shebang = "/bin/bash -e"
     environment_vars = [
@@ -191,7 +196,8 @@ build {
       "sudo install -o root -g root -m 0644 /tmp/bp-boat-relay-agent.service /etc/systemd/system/bp-boat-relay-agent.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-boat-cert-renew.service /etc/systemd/system/bp-boat-cert-renew.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-boat-cert-renew.timer /etc/systemd/system/bp-boat-cert-renew.timer",
-      "sudo rm -f /tmp/boat-relay-agent.sh /tmp/bp-boat-*.service /tmp/bp-boat-*.timer",
+      "sudo install -o root -g root -m 0644 /tmp/bp-vm-secrets-sync.service /etc/systemd/system/bp-vm-secrets-sync.service",
+      "sudo rm -f /tmp/boat-relay-agent.sh /tmp/bp-boat-*.service /tmp/bp-boat-*.timer /tmp/bp-vm-secrets-sync.service",
       # Verify every required runtime binary is installed and executable before sealing the AMI.
       "test -x /usr/local/bin/backplane-hub && test -x /usr/local/bin/bp-ent-relay && test -x /usr/local/bin/solidcraft-cli && test -x /usr/local/bin/boat-relay-agent",
       "printf '{\"backplane_hub\":\"%s\",\"bp_ent_relay\":\"%s\",\"backplane_kicad\":\"%s\",\"solidcraft\":\"%s\",\"release_base\":\"%s\"}\\n' \"$BACKPLANE_HUB_VERSION\" \"$BP_ENT_RELAY_VERSION\" \"$BACKPLANE_KICAD_VERSION\" \"$SOLIDCRAFT_VERSION\" \"$BACKPLANE_RELEASE_BASE_URL\" | sudo tee /etc/backplane-boat/manifest.json >/dev/null",
@@ -201,7 +207,7 @@ build {
       "sudo ufw --force enable",
       "sudo systemctl disable --now ssh.service ssh.socket || true",
       "sudo systemctl daemon-reload",
-      "sudo systemctl enable bp-boat-hub.service bp-boat-relay-agent.service bp-boat-cert-renew.timer",
+      "sudo systemctl enable bp-boat-hub.service bp-boat-relay-agent.service bp-boat-cert-renew.timer bp-vm-secrets-sync.service",
       "sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*"
     ]
   }

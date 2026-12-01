@@ -162,8 +162,13 @@ async fn ec2_provisioner_launches_hardened_vm_resumes_stopped_and_enforces_tenan
     }
 
     let transport = Arc::new(MockTransport::default());
-    let prov = Ec2VmProvisioner::with_transport(tdb.app_ctx().db.clone(), test_cfg(), transport.clone())
-        .unwrap();
+    let prov = Ec2VmProvisioner::with_transport(
+        tdb.app_ctx().db.clone(),
+        tdb.app_ctx().cipher.clone(),
+        test_cfg(),
+        transport.clone(),
+    )
+    .unwrap();
 
     // 1. Fresh VM: DescribeInstances returns empty -> mints single-use token -> RunInstances.
     transport.push_ok(describe_xml(&[], None));
@@ -269,8 +274,13 @@ async fn ec2_provisioner_launches_hardened_vm_resumes_stopped_and_enforces_tenan
     assert_eq!(param_val(&calls[3], "InstanceId.1"), Some("i-0orphan9"));
 
     // 7. terminate_vm is strictly scoped to (tenant_id, vm_id).
-    let prov = Ec2VmProvisioner::with_transport(tdb.app_ctx().db.clone(), test_cfg(), transport.clone())
-        .unwrap();
+    let prov = Ec2VmProvisioner::with_transport(
+        tdb.app_ctx().db.clone(),
+        tdb.app_ctx().cipher.clone(),
+        test_cfg(),
+        transport.clone(),
+    )
+    .unwrap();
     transport.push_ok(describe_xml(&[("i-0aaa111", "stopped", tenant_a, vm_a)], None));
     transport.push_ok("<TerminateInstancesResponse/>");
     prov.terminate_vm(tenant_a, vm_a).await.unwrap();
@@ -291,8 +301,13 @@ async fn http_wake_with_ec2_provisioner_does_not_deadlock_and_retries_idempotent
 
     let transport = Arc::new(MockTransport::default());
     let prov = Arc::new(
-        Ec2VmProvisioner::with_transport(tdb.app_ctx().db.clone(), test_cfg(), transport.clone())
-            .unwrap(),
+        Ec2VmProvisioner::with_transport(
+            tdb.app_ctx().db.clone(),
+            tdb.app_ctx().cipher.clone(),
+            test_cfg(),
+            transport.clone(),
+        )
+        .unwrap(),
     );
     let ca = Arc::new(BoatCa::generate_ephemeral("Test CA").unwrap());
     let mut state = RelayState::with_ca(tdb.app_ctx(), ca);
@@ -377,4 +392,130 @@ async fn http_wake_with_ec2_provisioner_does_not_deadlock_and_retries_idempotent
     .await
     .unwrap();
     assert_eq!(tok_count, 1, "retry must not mint a duplicate enrollment token");
+}
+
+#[tokio::test]
+async fn ec2_retry_across_provisioner_restart_reuses_client_token_and_userdata() {
+    use sqlx::Row;
+
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+    let tenant = tdb.tenant("failover-co").await;
+    let vm_id = Uuid::new_v4();
+    {
+        let mut tx = tdb.app_ctx().db.tenant_tx(tenant).await.unwrap();
+        sqlx::query("INSERT INTO boat_vms (id, tenant_id, name, state) VALUES ($1, $2, 'remote-hub-fo', 'stopped')")
+            .bind(vm_id)
+            .bind(tenant.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Instance 1 experiences an ambiguous network error on RunInstances and exits/crashes.
+    let transport1 = Arc::new(MockTransport::default());
+    transport1.push_ok(describe_xml(&[], None));
+    transport1.push_err(Error::upstream(anyhow::anyhow!("connection reset after RunInstances")));
+    let prov1 = Ec2VmProvisioner::with_transport(
+        tdb.app_ctx().db.clone(),
+        tdb.app_ctx().cipher.clone(),
+        test_cfg(),
+        transport1.clone(),
+    )
+    .unwrap();
+    let err = prov1.start_vm(tenant, vm_id).await.unwrap_err();
+    assert!(matches!(err, Error::Upstream(_)), "expected upstream error, got {err:?}");
+    let calls1 = transport1.take_calls();
+    assert_eq!(calls1.len(), 2);
+    assert_eq!(param_val(&calls1[1], "Action"), Some("RunInstances"));
+    drop(prov1);
+
+    // Persisted launch attempt must exist and hold only sealed ciphertext (never plaintext token).
+    let attempt_row = sqlx::query(
+        "SELECT client_token, enrollment_token_enc FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .expect("pending launch attempt must be persisted across restart");
+    let persisted_ct: Uuid = attempt_row.get("client_token");
+    let sealed_blob: Vec<u8> = attempt_row.get("enrollment_token_enc");
+    assert!(sealed_blob.starts_with(b"BPE1"), "enrollment token must be EnvelopeCipher-sealed");
+    assert!(
+        !sealed_blob.windows(b"bpe_enroll_".len()).any(|w| w == b"bpe_enroll_"),
+        "sealed launch attempt must never contain plaintext enrollment token"
+    );
+
+    // Brand-new provisioner instance after restart, with DescribeInstances still empty.
+    let transport2 = Arc::new(MockTransport::default());
+    transport2.push_ok(describe_xml(&[], None));
+    transport2.push_ok("<RunInstancesResponse><instancesSet><item><instanceId>i-0failover</instanceId></item></instancesSet></RunInstancesResponse>");
+    let prov2 = Ec2VmProvisioner::with_transport(
+        tdb.app_ctx().db.clone(),
+        tdb.app_ctx().cipher.clone(),
+        test_cfg(),
+        transport2.clone(),
+    )
+    .unwrap();
+    prov2.start_vm(tenant, vm_id).await.unwrap();
+
+    let calls2 = transport2.take_calls();
+    assert_eq!(calls2.len(), 2);
+    assert_eq!(param_val(&calls2[0], "Action"), Some("DescribeInstances"));
+    assert_eq!(param_val(&calls2[1], "Action"), Some("RunInstances"));
+    assert_eq!(
+        param_val(&calls2[1], "ClientToken"),
+        Some(persisted_ct.to_string().as_str()),
+        "new provisioner must reuse the persisted ClientToken"
+    );
+    assert_eq!(
+        param_val(&calls1[1], "ClientToken"),
+        param_val(&calls2[1], "ClientToken"),
+        "RunInstances ClientToken must match across process restart"
+    );
+    assert_eq!(
+        param_val(&calls1[1], "UserData"),
+        param_val(&calls2[1], "UserData"),
+        "RunInstances UserData must match across process restart"
+    );
+
+    let tok_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM boat_enrollment_tokens WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(tok_count, 1, "failover retry must not mint a duplicate enrollment token");
+
+    let remaining_attempts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(remaining_attempts, 0, "persisted launch attempt must be cleared after RunInstances succeeds");
+
+    // If a leftover launch attempt exists when DescribeInstances finds an active instance,
+    // reconciliation clears the stale attempt row.
+    transport2.push_ok(describe_xml(&[], None));
+    transport2.push_err(Error::upstream(anyhow::anyhow!("timeout")));
+    let _ = prov2.start_vm(tenant, vm_id).await;
+    transport2.push_ok(describe_xml(&[("i-0failover", "running", tenant, vm_id)], None));
+    prov2.start_vm(tenant, vm_id).await.unwrap();
+    let after_reconcile: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(after_reconcile, 0, "reconciling against existing EC2 instance must clear pending attempt");
 }

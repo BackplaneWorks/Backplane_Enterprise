@@ -17,15 +17,15 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bp_ent_core::crypto::{random_token, sha256};
-use bp_ent_core::{audit, Db, Error, Result, Secret, TenantId};
+use bp_ent_core::{audit, Db, EnvelopeCipher, Error, Result, Secret, TenantId};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use sqlx::Row;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const CLOUD_INIT_TMPL: &str = include_str!("../../../infra/boat/cloud-init/user-data.yaml.tmpl");
@@ -609,45 +609,33 @@ fn parse_describe_instances(xml: &str) -> Result<(Vec<Ec2InstanceInfo>, Option<S
     Ok((out, next_token))
 }
 
-#[derive(Clone)]
-struct PendingLaunch {
-    client_token: Uuid,
-    enrollment_token: Secret<String>,
-    expires_at: OffsetDateTime,
+fn launch_attempt_aad(vm_id: Uuid, client_token: Uuid) -> Vec<u8> {
+    format!("boat_vm_launch_attempts|{vm_id}|{client_token}|enrollment_token_enc").into_bytes()
 }
 
 /// Real AWS EC2 `VmProvisioner` for isolated managed remote hub VMs.
 pub struct Ec2VmProvisioner {
     db: Db,
+    cipher: EnvelopeCipher,
     cfg: Ec2Config,
     transport: Arc<dyn Ec2Transport>,
-    pending_launches: Mutex<HashMap<(TenantId, Uuid), PendingLaunch>>,
 }
 
 impl Ec2VmProvisioner {
-    pub fn new(db: Db, cfg: Ec2Config) -> anyhow::Result<Self> {
+    pub fn new(db: Db, cipher: EnvelopeCipher, cfg: Ec2Config) -> anyhow::Result<Self> {
         cfg.validate()?;
         let transport = Arc::new(HttpsEc2Transport::new(cfg.aws_region.clone())?);
-        Ok(Self {
-            db,
-            cfg,
-            transport,
-            pending_launches: Mutex::new(HashMap::new()),
-        })
+        Ok(Self { db, cipher, cfg, transport })
     }
 
     pub fn with_transport(
         db: Db,
+        cipher: EnvelopeCipher,
         cfg: Ec2Config,
         transport: Arc<dyn Ec2Transport>,
     ) -> anyhow::Result<Self> {
         cfg.validate()?;
-        Ok(Self {
-            db,
-            cfg,
-            transport,
-            pending_launches: Mutex::new(HashMap::new()),
-        })
+        Ok(Self { db, cipher, cfg, transport })
     }
 
     async fn describe_vm_instances(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<Vec<Ec2InstanceInfo>> {
@@ -682,11 +670,74 @@ impl Ec2VmProvisioner {
         Ok(all)
     }
 
-    async fn mint_enrollment_token(
+    async fn fetch_existing_attempt(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        min_valid: OffsetDateTime,
+        for_update: bool,
+    ) -> Result<Option<(Uuid, Vec<u8>)>> {
+        let lock_clause = if for_update { " FOR UPDATE OF a" } else { "" };
+        let sql = format!(
+            "SELECT a.client_token, a.enrollment_token_enc, a.expires_at, t.used_at \
+               FROM boat_vm_launch_attempts a \
+               LEFT JOIN boat_enrollment_tokens t \
+                 ON t.token_hash = a.token_hash \
+                AND t.tenant_id = a.tenant_id \
+                AND t.vm_id = a.vm_id \
+              WHERE a.tenant_id = $1 AND a.vm_id = $2{lock_clause}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant_id.0)
+            .bind(vm_id)
+            .fetch_optional(tx)
+            .await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let expires_at: OffsetDateTime = r.get("expires_at");
+        let used_at: Option<OffsetDateTime> = r.get("used_at");
+        if expires_at > min_valid && used_at.is_none() {
+            let client_token: Uuid = r.get("client_token");
+            let enc: Vec<u8> = r.get("enrollment_token_enc");
+            Ok(Some((client_token, enc)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn get_or_prepare_launch(
         &self,
         tenant_id: TenantId,
         vm_id: Uuid,
-    ) -> Result<(Secret<String>, OffsetDateTime)> {
+    ) -> Result<(Uuid, Secret<String>)> {
+        let min_valid = OffsetDateTime::now_utc() + time::Duration::seconds(60);
+
+        // 1. Check persisted launch attempt without holding any transaction during unwrap.
+        let existing = {
+            let mut tx = self.db.tenant_tx(tenant_id).await?;
+            let found = self
+                .fetch_existing_attempt(&mut tx, tenant_id, vm_id, min_valid, false)
+                .await?;
+            tx.commit().await?;
+            found
+        };
+        if let Some((client_token, enc)) = existing {
+            let aad = launch_attempt_aad(vm_id, client_token);
+            let token = self.cipher.open_str(tenant_id, &aad, &enc).await?;
+            return Ok((client_token, Secret::new(token)));
+        }
+
+        // 2. Seal candidate outside DB transaction so PgDekStore never contends for a pool conn.
+        let client_token = Uuid::new_v4();
+        let token = format!("bpe_enroll_{}_{}", tenant_id.0.simple(), random_token(32));
+        let token_hash = sha256(token.as_bytes());
+        let expires_at = OffsetDateTime::now_utc() + time::Duration::seconds(ENROLL_TOKEN_TTL_SECS);
+        let aad = launch_attempt_aad(vm_id, client_token);
+        let enc = self.cipher.seal_str(tenant_id, &aad, &token).await?;
+
+        // 3. Persist atomically; if a concurrent caller committed first, return the winner.
         let mut tx = self.db.tenant_tx(tenant_id).await?;
         let vm_state: Option<String> =
             sqlx::query_scalar("SELECT state FROM boat_vms WHERE tenant_id = $1 AND id = $2")
@@ -698,15 +749,43 @@ impl Ec2VmProvisioner {
             return Err(Error::NotFound);
         }
 
-        let token = format!("bpe_enroll_{}_{}", tenant_id.0.simple(), random_token(32));
-        let expires_at = OffsetDateTime::now_utc() + time::Duration::seconds(ENROLL_TOKEN_TTL_SECS);
+        if let Some((winner_ct, winner_enc)) = self
+            .fetch_existing_attempt(&mut tx, tenant_id, vm_id, min_valid, true)
+            .await?
+        {
+            tx.commit().await?;
+            let winner_aad = launch_attempt_aad(vm_id, winner_ct);
+            let winner_tok = self.cipher.open_str(tenant_id, &winner_aad, &winner_enc).await?;
+            return Ok((winner_ct, Secret::new(winner_tok)));
+        }
+
+        sqlx::query("DELETE FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2")
+            .bind(tenant_id.0)
+            .bind(vm_id)
+            .execute(&mut *tx)
+            .await?;
+
         sqlx::query(
             "INSERT INTO boat_enrollment_tokens (token_hash, tenant_id, vm_id, expires_at) \
              VALUES ($1, $2, $3, $4)",
         )
-        .bind(sha256(token.as_bytes()).as_slice())
+        .bind(token_hash.as_slice())
         .bind(tenant_id.0)
         .bind(vm_id)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO boat_vm_launch_attempts \
+             (tenant_id, vm_id, client_token, enrollment_token_enc, token_hash, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .bind(client_token)
+        .bind(&enc)
+        .bind(token_hash.as_slice())
         .bind(expires_at)
         .execute(&mut *tx)
         .await?;
@@ -721,52 +800,24 @@ impl Ec2VmProvisioner {
         )
         .await?;
         tx.commit().await?;
-        Ok((Secret::new(token), expires_at))
-    }
-
-    async fn get_or_prepare_launch(
-        &self,
-        tenant_id: TenantId,
-        vm_id: Uuid,
-    ) -> Result<(Uuid, Secret<String>)> {
-        let now = OffsetDateTime::now_utc();
-        let min_valid = now + time::Duration::seconds(60);
-        {
-            let mut guard = self.pending_launches.lock().await;
-            guard.retain(|_, v| v.expires_at > min_valid);
-            if let Some(p) = guard.get(&(tenant_id, vm_id)) {
-                return Ok((p.client_token, p.enrollment_token.clone()));
-            }
-        }
-        let (enrollment_token, expires_at) = self.mint_enrollment_token(tenant_id, vm_id).await?;
-        let client_token = Uuid::new_v4();
-        let mut guard = self.pending_launches.lock().await;
-        if let Some(existing) = guard.get(&(tenant_id, vm_id)) {
-            if existing.expires_at > min_valid {
-                return Ok((existing.client_token, existing.enrollment_token.clone()));
-            }
-        }
-        if guard.len() >= 1024 {
-            guard.retain(|_, v| v.expires_at > min_valid);
-            if guard.len() >= 1024 {
-                if let Some(k) = guard.keys().next().copied() {
-                    guard.remove(&k);
-                }
-            }
-        }
-        guard.insert(
-            (tenant_id, vm_id),
-            PendingLaunch {
-                client_token,
-                enrollment_token: enrollment_token.clone(),
-                expires_at,
-            },
-        );
-        Ok((client_token, enrollment_token))
+        Ok((client_token, Secret::new(token)))
     }
 
     async fn clear_pending_launch(&self, tenant_id: TenantId, vm_id: Uuid) {
-        self.pending_launches.lock().await.remove(&(tenant_id, vm_id));
+        let res: Result<()> = async {
+            let mut tx = self.db.tenant_tx(tenant_id).await?;
+            sqlx::query("DELETE FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2")
+                .bind(tenant_id.0)
+                .bind(vm_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = res {
+            tracing::warn!(%tenant_id, %vm_id, error = %e, "failed to clear pending launch attempt");
+        }
     }
 
     async fn launch_instance(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
@@ -928,7 +979,7 @@ impl VmProvisioner for Ec2VmProvisioner {
 
 /// Select the configured `VmProvisioner` from environment:
 /// `BP_VM_PROVISIONER=mock` (default) or `ec2`.
-pub fn provisioner_from_env(db: Db) -> anyhow::Result<Arc<dyn VmProvisioner>> {
+pub fn provisioner_from_env(db: Db, cipher: EnvelopeCipher) -> anyhow::Result<Arc<dyn VmProvisioner>> {
     let mode = env_any(&["BP_VM_PROVISIONER", "BP_BOAT_PROVISIONER"])
         .unwrap_or_else(|| "mock".to_string())
         .to_ascii_lowercase();
@@ -936,7 +987,7 @@ pub fn provisioner_from_env(db: Db) -> anyhow::Result<Arc<dyn VmProvisioner>> {
         "mock" | "" => Ok(Arc::new(LocalMockProvisioner::default())),
         "ec2" => {
             let cfg = Ec2Config::from_env()?;
-            Ok(Arc::new(Ec2VmProvisioner::new(db, cfg)?))
+            Ok(Arc::new(Ec2VmProvisioner::new(db, cipher, cfg)?))
         }
         other => anyhow::bail!("unknown BP_VM_PROVISIONER {other:?} (expected mock or ec2)"),
     }
