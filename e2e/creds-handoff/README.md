@@ -9,7 +9,7 @@ cargo build -p bp-ent-api -p bp-ent-relay --bins
 BP_TEST_ADMIN_DATABASE_URL=postgres://… python3 e2e/creds-handoff/run.py
 ```
 
-What it proves (45 checks; 46 in reverse-link mode, `BP_E2E_OVER_LINK=1` with a hub and CLI that have it; one more with a real agent turn):
+What it proves (45 checks; 48 in reverse-link mode, which also pairs a second remote hub from the same desktop, `BP_E2E_OVER_LINK=1` with a hub and CLI that have it; one more with a real agent turn):
 
 | Step | Proof |
 | --- | --- |
