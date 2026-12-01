@@ -173,7 +173,8 @@ describe('credentials on a remote hub', () => {
     const code = document.querySelector('pre.code')?.textContent ?? '';
     expect(code).toContain('bp-ent-relay login --url ');
     expect(code).toContain('--org aeroworks');
-    expect(code).toContain('bp-ent-relay connect');
+    expect(code).toContain('bp-ent-relay connect --home <your Backplane home> --pair');
+    expect(screen.getByText(/nobody has to be at the remote hub/)).toBeInTheDocument();
     expect(code).not.toMatch(/token|desktop-bridge|vm-id/);
     expect(connectCommands('https://ent.example', 'acme').split('\n')).toHaveLength(2);
   });

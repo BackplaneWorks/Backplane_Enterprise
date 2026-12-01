@@ -21,7 +21,7 @@ const TUNNEL: Record<BoatVm['tunnelState'], { tone: Tone; label: string }> = {
 export function connectCommands(origin: string, orgSlug: string): string {
   return [
     `bp-ent-relay login --url ${origin} --org ${orgSlug} --home <your Backplane home>`,
-    'bp-ent-relay connect --home <your Backplane home>',
+    'bp-ent-relay connect --home <your Backplane home> --pair',
   ].join('\n');
 }
 
@@ -451,7 +451,9 @@ export const MachinesSection: React.FC = () => {
                               <pre className="code">{connectCommands(origin, orgSlug)}</pre>
                               <span className="field-hint">
                                 Run on your workstation. The first opens your browser to sign in (nothing to copy or
-                                edit); the second reaches {vm.name} through this server, with no VPN or open ports.
+                                edit). The second reaches {vm.name} through this server, with no VPN or open ports, and
+                                pairs your desktop with it; nobody has to be at the remote hub. After the first time you
+                                can leave out --pair.
                               </span>
                             </div>
                           </td>
