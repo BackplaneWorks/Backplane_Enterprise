@@ -209,6 +209,10 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     st, bob_me = api("GET", "/v1/me", tok["bob"])
 
     # ---------------------------------------------------------- 1. sign-in
+    # The org's single sign-on (SAML: the server builds the redirect itself, no IdP needed to answer).
+    psql(ADMIN_DB, f"INSERT INTO identity_providers (id, tenant_id, kind, display_name, saml_entity_id, saml_sso_url, saml_cert_pem) VALUES (gen_random_uuid(), '{tenant_id}', 'saml', 'Acme SSO', 'https://idp.acme.test/meta', 'https://idp.acme.test/sso', 'x');")
+    r = run([RELAY, "login", "--url", ORIGIN, "--org", "no-such-org", "--home", os.path.join(TMP, "nohome"), "--no-browser"], timeout=20)
+    check(r.returncode != 0 and "no single sign-on" in r.stderr and not os.path.exists(os.path.join(TMP, "nohome", "secrets")), "an unknown workspace is said plainly, at once")
     desk = os.path.join(TMP, "desktop-home")
     os.makedirs(desk)
     p = subprocess.Popen([RELAY, "login", "--url", ORIGIN, "--org", "acme", "--home", desk, "--no-browser", "--device-name", "E2E laptop"],
@@ -225,8 +229,18 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
             link = m.group(1)
     assert link, "login printed no sign-in link"
     q = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
-    check(q["org"] == ["acme"] and re.fullmatch(r"http://127\.0\.0\.1:\d+/callback", q["desktopRedirect"][0]) and len(q["desktopChallenge"][0]) == 43,
+    check(q["org"] == ["acme"] and "idpId" in q and re.fullmatch(r"http://127\.0\.0\.1:\d+/callback", q["desktopRedirect"][0]) and len(q["desktopChallenge"][0]) == 43,
           "login prints a sign-in link carrying a loopback redirect and an S256 challenge")
+    # The server takes the link exactly as printed: it finds the org's sign-in
+    # and accepts the loopback redirect + challenge. (Over plain http it then
+    # stops at "SAML sign-in needs https", which is as far as a local run can
+    # go; against https it redirects to the identity provider.)
+    try:
+        urllib.request.urlopen(link, timeout=10)
+        st, why = 200, ""
+    except urllib.error.HTTPError as e:
+        st, why = e.code, (json.loads(e.read() or b"{}").get("error") or {}).get("message", "")
+    check(st == 422 and "SAML sign-in needs https" in why, "the server resolves the org's sign-in from the printed link and accepts its desktop redirect and challenge")
     # The identity provider's half: the server issues a one-time desktop code bound to the challenge.
     code = f"{uuid.UUID(tenant_id).hex}.{secrets.token_urlsafe(32)}"
     psql(ADMIN_DB, f"INSERT INTO desktop_codes (tenant_id, code_hash, user_id, challenge, expires_at) VALUES ('{tenant_id}', decode('{hashlib.sha256(code.encode()).hexdigest()}', 'hex'), '{ann_id}', '{q['desktopChallenge'][0]}', now() + interval '2 minutes');")

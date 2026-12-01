@@ -179,16 +179,18 @@ pub struct LoginOpts {
 }
 
 /// The sign-in link for the browser.
-fn start_url(base: &str, org: Option<&str>, provider: Option<&str>, redirect: &str, challenge: &str) -> anyhow::Result<String> {
+fn start_url(base: &str, org: Option<&str>, provider: Option<&str>, idp: Option<Uuid>, redirect: &str, challenge: &str) -> anyhow::Result<String> {
     let mut u = url::Url::parse(base)?;
     {
         let mut q = u.query_pairs_mut();
         match org {
             Some(org) => {
                 q.append_pair("org", org);
-                if let Some(p) = provider {
-                    q.append_pair("provider", p);
-                }
+                match (idp, provider) {
+                    (Some(id), _) => q.append_pair("idpId", &id.to_string()),
+                    (None, Some(p)) => q.append_pair("provider", p),
+                    (None, None) => bail!("which sign-in? Pass --provider"),
+                };
             }
             None => {
                 q.append_pair("provider", provider.unwrap_or("google"));
@@ -200,6 +202,30 @@ fn start_url(base: &str, org: Option<&str>, provider: Option<&str>, redirect: &s
     }
     u.set_path(if org.is_some() { "/v1/auth/oauth/start" } else { "/v1/signup/start" });
     Ok(u.to_string())
+}
+
+/// The org's sign-in, when it has exactly one; otherwise say which to choose.
+async fn pick_idp(client: &reqwest::Client, base: &str, org: &str) -> anyhow::Result<Uuid> {
+    let mut u = url::Url::parse(&format!("{base}/v1/auth/providers"))?;
+    u.query_pairs_mut().append_pair("org", org);
+    let resp = client.get(u).send().await.map_err(|e| anyhow::anyhow!("could not reach {base} ({})", e.without_url()))?;
+    if !resp.status().is_success() {
+        bail!("{base} answered {} when asked how {org} signs in", resp.status().as_u16());
+    }
+    let list: Vec<Value> = resp.json().await.map_err(|_| anyhow::anyhow!("the server's answer was not understood"))?;
+    choose_idp(org, &list)
+}
+
+fn choose_idp(org: &str, list: &[Value]) -> anyhow::Result<Uuid> {
+    let id = |v: &Value| v["id"].as_str().and_then(|s| Uuid::parse_str(s).ok());
+    match list {
+        [] => bail!("no single sign-on is set up for a workspace named {org:?}. Check the name (it is the one in your portal address), or leave --org out to sign in with Google or GitHub"),
+        [one] => id(one).context("the server's answer was not understood"),
+        many => {
+            let kinds: Vec<String> = many.iter().map(|v| format!("{} (--provider {})", v["displayName"].as_str().unwrap_or("?"), v["provider"].as_str().unwrap_or("?"))).collect();
+            bail!("{org} has more than one sign-in. Choose one: {}", kinds.join(", "))
+        }
+    }
 }
 
 fn open_in_browser(link: &str) -> bool {
@@ -275,7 +301,13 @@ pub async fn login(opts: LoginOpts) -> anyhow::Result<String> {
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("cannot open a local port for the sign-in")?;
     let redirect = format!("http://127.0.0.1:{}/callback", listener.local_addr()?.port());
-    let link = start_url(&base, opts.org.as_deref(), opts.provider.as_deref(), &redirect, &challenge)?;
+    // Org single sign-on must name which of the org's sign-ins to use: ask
+    // the server what the org offers, so the person does not have to know.
+    let idp = match (&opts.org, &opts.provider) {
+        (Some(org), None) => Some(pick_idp(&client, &base, org).await?),
+        _ => None,
+    };
+    let link = start_url(&base, opts.org.as_deref(), opts.provider.as_deref(), idp, &redirect, &challenge)?;
 
     if opts.open_browser && open_in_browser(&link) {
         eprintln!("Your browser is opening to sign in to {base}.\nIf it does not, open this link:\n\n  {link}\n");
@@ -462,9 +494,17 @@ mod tests {
 
     #[test]
     fn the_sign_in_link() {
-        let sso = start_url("https://ent.example", Some("acme"), None, "http://127.0.0.1:5/callback", "CH").unwrap();
-        assert_eq!(sso, "https://ent.example/v1/auth/oauth/start?org=acme&desktopRedirect=http%3A%2F%2F127.0.0.1%3A5%2Fcallback&desktopChallenge=CH");
-        let social = start_url("https://ent.example", None, Some("github"), "http://127.0.0.1:5/callback", "CH").unwrap();
+        let sso = start_url("https://ent.example", Some("acme"), Some("oidc"), None, "http://127.0.0.1:5/callback", "CH").unwrap();
+        assert_eq!(sso, "https://ent.example/v1/auth/oauth/start?org=acme&provider=oidc&desktopRedirect=http%3A%2F%2F127.0.0.1%3A5%2Fcallback&desktopChallenge=CH");
+        let id = Uuid::new_v4();
+        let by_id = start_url("https://ent.example", Some("acme"), Some("oidc"), Some(id), "http://127.0.0.1:5/callback", "CH").unwrap();
+        assert!(by_id.contains(&format!("org=acme&idpId={id}&")) && !by_id.contains("provider="));
+        assert!(start_url("https://ent.example", Some("acme"), None, None, "http://127.0.0.1:5/callback", "CH").is_err(), "the server refuses a link naming no sign-in");
+        assert_eq!(choose_idp("acme", &[json!({ "id": id.to_string(), "provider": "oidc", "displayName": "Google" })]).unwrap(), id);
+        assert!(choose_idp("acme", &[]).unwrap_err().to_string().contains("no single sign-on"));
+        let two = [json!({ "id": id.to_string(), "provider": "oidc", "displayName": "Google" }), json!({ "id": Uuid::new_v4().to_string(), "provider": "saml", "displayName": "Okta" })];
+        assert!(choose_idp("acme", &two).unwrap_err().to_string().contains("Okta (--provider saml)"));
+        let social = start_url("https://ent.example", None, Some("github"), None, "http://127.0.0.1:5/callback", "CH").unwrap();
         assert!(social.starts_with("https://ent.example/v1/signup/start?provider=github&intent=login&"));
     }
 
