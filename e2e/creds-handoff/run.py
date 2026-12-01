@@ -8,8 +8,8 @@ certificate enrollment, and the real `bp-ent-relay` binary for
 
   1. `bp-ent-relay login`: the PKCE loopback sign-in writes
      <home>/secrets/enterprise.json (0600); `status` and `logout` work from it.
-     (The identity provider's half is stood in for by issuing the one-time
-     desktop code the server would issue after it; everything else is real.)
+     The browser's part is walked redirect by redirect against a real
+     OpenID Connect identity provider (the repo's local one, over https).
   2. The person stores a secret, grants it to their VM, and the VM fetches it
      over its own mTLS certificate into <home>/secrets/api.env + provider env.
   3. Rotation reaches the VM; revocation removes it; another VM's certificate
@@ -22,7 +22,7 @@ certificate enrollment, and the real `bp-ent-relay` binary for
 Needs BP_TEST_ADMIN_DATABASE_URL (a Postgres superuser URL). Prints only
 PASS/FAIL lines; never a token or secret value.
 """
-import hashlib, json, os, re, secrets, shutil, signal, socket, stat, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
+import hashlib, json, os, re, secrets, shutil, signal, socket, ssl, stat, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 ADMIN_PG = os.environ.get("BP_TEST_ADMIN_DATABASE_URL", "postgres://postgres:sup3r@127.0.0.1:55432/postgres")
@@ -50,6 +50,8 @@ DB = "bp_creds_e2e_" + uuid.uuid4().hex[:10]
 # Postgres (the Rust testkit sets this same password): never change it.
 APP_PW = os.environ.get("BP_TEST_APP_PASSWORD", "bp_app_test")
 CANARIES = []  # every secret value used; none may leak
+OIDC_SECRET = "oidc-" + secrets.token_hex(16)
+TLS = None  # trusts the local identity provider's CA
 procs = []
 passed = 0
 
@@ -184,9 +186,35 @@ def main():
 DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'bp_app') THEN CREATE ROLE bp_app LOGIN PASSWORD '{APP_PW}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; END IF; END $$;
 SELECT pg_advisory_unlock(7262696573656374);
 CREATE DATABASE "{DB}";""")
+    # A real OpenID Connect identity provider (the repo's local one, run natively over https with its own CA).
+    oidc_port = free_port()
+    issuer = f"https://localhost:{oidc_port}"
+    ca_dir = os.path.join(TMP, "oidc-ca")
+    oidc_env = dict(CLIENT_ENV, OIDC_CA_DIR=ca_dir, OIDC_ISSUER=issuer, OIDC_BROWSER_ORIGIN=issuer, OIDC_PORT=str(oidc_port),
+                    OIDC_CLIENT_ID="bp-e2e-client", OIDC_CLIENT_SECRET=OIDC_SECRET, PYTHONDONTWRITEBYTECODE="1")
+    oidc_log = open(os.path.join(TMP, "oidc.log"), "w")
+    procs.append(subprocess.Popen([sys.executable, os.path.join(ROOT, "infra/docker/local/local_oidc.py")], env=oidc_env, stdout=oidc_log, stderr=subprocess.STDOUT))
+    ca_crt = os.path.join(ca_dir, "ca.crt")
+    global TLS
+    for _ in range(120):
+        try:
+            TLS = ssl.create_default_context(cafile=ca_crt)
+            if urllib.request.urlopen(issuer + "/healthz", timeout=2, context=TLS).status == 200:
+                break
+        except Exception:
+            time.sleep(0.25)
+    else:
+        raise RuntimeError("the local identity provider did not come up")
+    ENV["BP_EXTRA_CA_CERT_FILE"] = ca_crt
+    ENV["LOCAL_OIDC_SECRET"] = OIDC_SECRET
+    CANARIES.append(OIDC_SECRET)
+
     for args in (["migrate"], ["tenant", "create", "--name", "Acme Hardware", "--slug", "acme", "--admin-email", "admin@acme.test"]):
         r = run([API] + args, env=ENV)
         assert r.returncode == 0, f"bp-ent-api {args[0]} failed: {r.stderr[-300:]}"
+    r = run([API, "idp", "add", "--slug", "acme", "--provider", "oidc", "--name", "Acme SSO", "--issuer", issuer, "--client-id", "bp-e2e-client",
+             "--client-secret-env", "LOCAL_OIDC_SECRET", "--domain", "acme.test"], env=ENV)
+    assert r.returncode == 0, f"idp add failed: {r.stderr[-300:]}"
     psql(ADMIN_DB, """INSERT INTO users (id, tenant_id, email, name, role, status)
 SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES ('ann@acme.test'), ('bob@acme.test')) v(e) WHERE slug = 'acme';""")
     tok = {}
@@ -209,8 +237,6 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     st, bob_me = api("GET", "/v1/me", tok["bob"])
 
     # ---------------------------------------------------------- 1. sign-in
-    # The org's single sign-on (SAML: the server builds the redirect itself, no IdP needed to answer).
-    psql(ADMIN_DB, f"INSERT INTO identity_providers (id, tenant_id, kind, display_name, saml_entity_id, saml_sso_url, saml_cert_pem) VALUES (gen_random_uuid(), '{tenant_id}', 'saml', 'Acme SSO', 'https://idp.acme.test/meta', 'https://idp.acme.test/sso', 'x');")
     r = run([RELAY, "login", "--url", ORIGIN, "--org", "no-such-org", "--home", os.path.join(TMP, "nohome"), "--no-browser"], timeout=20)
     check(r.returncode != 0 and "no single sign-on" in r.stderr and not os.path.exists(os.path.join(TMP, "nohome", "secrets")), "an unknown workspace is said plainly, at once")
     desk = os.path.join(TMP, "desktop-home")
@@ -231,20 +257,37 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     q = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
     check(q["org"] == ["acme"] and "idpId" in q and re.fullmatch(r"http://127\.0\.0\.1:\d+/callback", q["desktopRedirect"][0]) and len(q["desktopChallenge"][0]) == 43,
           "login prints a sign-in link carrying a loopback redirect and an S256 challenge")
-    # The server takes the link exactly as printed: it finds the org's sign-in
-    # and accepts the loopback redirect + challenge. (Over plain http it then
-    # stops at "SAML sign-in needs https", which is as far as a local run can
-    # go; against https it redirects to the identity provider.)
-    try:
-        urllib.request.urlopen(link, timeout=10)
-        st, why = 200, ""
-    except urllib.error.HTTPError as e:
-        st, why = e.code, (json.loads(e.read() or b"{}").get("error") or {}).get("message", "")
-    check(st == 422 and "SAML sign-in needs https" in why, "the server resolves the org's sign-in from the printed link and accepts its desktop redirect and challenge")
-    # The identity provider's half: the server issues a one-time desktop code bound to the challenge.
-    code = f"{uuid.UUID(tenant_id).hex}.{secrets.token_urlsafe(32)}"
-    psql(ADMIN_DB, f"INSERT INTO desktop_codes (tenant_id, code_hash, user_id, challenge, expires_at) VALUES ('{tenant_id}', decode('{hashlib.sha256(code.encode()).hexdigest()}', 'hex'), '{ann_id}', '{q['desktopChallenge'][0]}', now() + interval '2 minutes');")
-    page = urllib.request.urlopen(q["desktopRedirect"][0] + "?code=" + urllib.parse.quote(code), timeout=10).read().decode()
+    # What the browser does, step by step, following every redirect for real:
+    # control plane -> identity provider (ann signs in) -> control plane callback -> the loopback listener.
+    def hop(url, cookie=None, context=None):
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        handlers = [NoRedirect]
+        if context is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=context))
+        req = urllib.request.Request(url)
+        if cookie:
+            req.add_header("Cookie", cookie)
+        try:
+            resp = urllib.request.build_opener(*handlers).open(req, timeout=15)
+            return resp.status, "", resp.headers, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get("Location", ""), e.headers, e.read().decode(errors="replace")
+    st, to_idp, hdrs, _ = hop(link)
+    login_cookie = next((c.split(";")[0] for c in hdrs.get_all("Set-Cookie", []) if "bpe_login=" in c), None)
+    check(st in (302, 303, 307) and to_idp.startswith(issuer + "/authorize?") and login_cookie,
+          "the control plane accepts the printed link and sends the browser to the org's identity provider")
+    st, to_cb, _, _ = hop(to_idp + "&persona=" + urllib.parse.quote("ann@acme.test"), context=TLS)
+    check(st in (302, 303, 307) and to_cb.startswith(ORIGIN + "/v1/auth/callback?"), "ann signs in at the identity provider, which sends the browser back")
+    st, to_loop, _, body = hop(to_cb, cookie=login_cookie)
+    check(st in (302, 303) and to_loop.startswith(q["desktopRedirect"][0] + "?code="),
+          "the control plane verifies the sign-in (code exchange, ID token, PKCE) and redirects to the desktop's loopback listener with a one-time code")
+    code = urllib.parse.parse_qs(urllib.parse.urlparse(to_loop).query)["code"][0]
+    # Without the browser that started it (no binding cookie) the same callback is refused.
+    st, loc2, _, _ = hop(to_cb)
+    check(loc2.startswith(ORIGIN + "/login?error=") and "code=" not in loc2, "the callback replayed (state already spent, no binding cookie) yields no code, only the sign-in page with an error")
+    page = urllib.request.urlopen(to_loop, timeout=10).read().decode()
     out, err = p.communicate(timeout=30)
     OUTPUTS.append(out + err_seen + err)
     check(p.returncode == 0 and "Signed in to Acme Hardware as ann@acme.test" in out, "login finishes and says who signed in")

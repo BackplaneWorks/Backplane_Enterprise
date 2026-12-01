@@ -9,7 +9,7 @@ cargo build -p bp-ent-api -p bp-ent-relay --bins
 BP_TEST_ADMIN_DATABASE_URL=postgres://… python3 e2e/creds-handoff/run.py
 ```
 
-What it proves (37 checks, 38 with a real agent turn):
+What it proves (40 checks, 41 with a real agent turn):
 
 | Step | Proof |
 | --- | --- |
@@ -22,10 +22,11 @@ What it proves (37 checks, 38 with a real agent turn):
 | `logout` | the token is revoked on the server and forgotten locally |
 | leaks | no token or secret value in the API log (debug level), the audit log, the database at rest, any argv or any command output |
 
-The identity provider's half of the sign-in is stood in for by issuing the
-one-time desktop code the server issues after it (there is no local IdP
-without Docker); the link, the loopback listener, the code exchange and the
-PKCE check are real.
+The sign-in is real end to end: the run starts the repo's local OpenID
+Connect identity provider (`infra/docker/local/local_oidc.py`, https with its
+own CA) natively, registers it for the org, and walks the browser's redirects
+one by one: control plane → identity provider → control plane callback →
+the desktop's loopback listener.
 
 Set `BP_E2E_AGENT_TOKEN` to a Claude Code OAuth token to also run a real
 agent turn (`claude -p`) on the "VM" with nothing but the handed-off
