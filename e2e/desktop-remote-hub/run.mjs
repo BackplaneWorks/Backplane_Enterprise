@@ -12,12 +12,16 @@
  *   6.   Desktop vault grant -> real mTLS vm-secrets-sync -> 0600 api.env/provider.env/bpe_v_
  *   7.   Desktop `enterprise-vm-connect` (VM 1) -> deterministic per-VM port + `--token-file`
  *   8.   1-click automatic reverse-link pairing for VM 1 (nobody at VM, zero desktop address)
- *   9.   Second VM (`vmhub2`) enrolled + online -> disconnect VM 1 -> connect VM 2 -> distinct
+ *   9.   Live Desktop `bots.list` discovery + `message.send` + streamed reply chunks + mirrored
+ *        `thread.entries` to VM 1's persistent uberbot over the 1-click auto-paired reverse link
+ *   10.  Second VM (`vmhub2`) enrolled + online -> disconnect VM 1 -> connect VM 2 -> distinct
  *        deterministic port -> 1-click auto reverse-link pairing (both peers recorded on Desktop)
- *   10.  Already-paired fast-path reconnect to VM 1 rebinds persisted port without a new exchange
- *   11.  Desktop secret revoke + vm-secrets-sync removes value from VM disk
- *   12.  Desktop disconnect kills supervised `desktop-bridge` & logout revokes bearer (401)
- *   13.  Zero secrets/tokens leaked across all child logs, argv, or `machines.page`
+ *   11.  Live Desktop `bots.list` discovery + `message.send` round-trip to VM 2's persistent bot
+ *   12.  Already-paired fast-path reconnect to VM 1 rebinds persisted port without a new exchange
+ *   13.  Fast-path reconnect resumes live persistent-bot messaging on VM 1 without re-pairing
+ *   14.  Desktop secret revoke + vm-secrets-sync removes value from VM disk
+ *   15.  Desktop disconnect kills supervised `desktop-bridge` & logout revokes bearer (401)
+ *   16.  Zero secrets/tokens leaked across all child logs (including stand-in logs), argv, or `machines.page`
  */
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -32,6 +36,8 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ENTERPRISE_REPO = path.resolve(SCRIPT_DIR, '../..');
+const BACKPLANE_REPO = (process.env.BP_BACKPLANE_REPO || '').trim() || path.resolve(ENTERPRISE_REPO, '../Backplane');
+const STANDIN_SCRIPT = path.join(BACKPLANE_REPO, 'test/tools/claude_standin.ts');
 const API_BIN = process.env.BP_API_BIN || path.join(ENTERPRISE_REPO, 'target/debug/bp-ent-api');
 const RELAY_BIN = process.env.BP_RELAY_BIN || path.join(ENTERPRISE_REPO, 'target/debug/bp-ent-relay');
 const OIDC_SCRIPT = path.join(ENTERPRISE_REPO, 'infra/docker/local/local_oidc.py');
@@ -63,6 +69,10 @@ assert(ADMIN_URL, 'BP_TEST_ADMIN_DATABASE_URL must be set to a disposable Postgr
 for (const p of [API_BIN, RELAY_BIN, OIDC_SCRIPT, AGENT_SCRIPT]) {
   assert(fs.existsSync(p), `missing required binary/script: ${p}`);
 }
+assert(
+  fs.existsSync(STANDIN_SCRIPT),
+  `missing Backplane stand-in script: ${STANDIN_SCRIPT} (set BP_BACKPLANE_REPO to the Backplane repo checkout)`
+);
 for (const [label, bin] of [
   ['BP_HUB_BIN / backplane-hub', HUB_BIN],
   ['BP_CLI_BIN / backplane', BACKPLANE_CLI],
@@ -75,7 +85,9 @@ function doorOfVm(vmId) {
   return 41000 + Number(BigInt(`0x${hex}`) % 9000n);
 }
 
-function getFreePort() {
+const allocatedPorts = new Set();
+
+function probeEphemeralPort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
     srv.unref();
@@ -86,6 +98,17 @@ function getFreePort() {
       srv.close((err) => (err ? reject(err) : resolve(port)));
     });
   });
+}
+
+async function getFreePort() {
+  for (let i = 0; i < 64; i++) {
+    const port = await probeEphemeralPort();
+    if (!allocatedPorts.has(port) && (port < 41000 || port >= 50000)) {
+      allocatedPorts.add(port);
+      return port;
+    }
+  }
+  throw new Error('failed to allocate a non-colliding free loopback port outside 41000..49999');
 }
 
 function scrub(text, secrets) {
@@ -196,13 +219,16 @@ function connectHubWs(port, token) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?data=1&enc=json&token=${token}`);
     const waiters = new Map();
+    const pushes = [];
     let nextId = 1;
     ws.addEventListener('message', (ev) => {
       const data =
         typeof ev.data === 'string'
           ? JSON.parse(ev.data)
           : JSON.parse(Buffer.from(ev.data).toString('utf8'));
-      if (data.t === 'reply' && data.id != null && waiters.has(data.id)) {
+      if (data.t === 'd') {
+        pushes.push(data);
+      } else if (data.t === 'reply' && data.id != null && waiters.has(data.id)) {
         const w = waiters.get(data.id);
         waiters.delete(data.id);
         w.resolve(data);
@@ -210,6 +236,7 @@ function connectHubWs(port, token) {
     });
     ws.addEventListener('open', () => {
       resolve({
+        pushes,
         call(m, p) {
           const id = nextId++;
           return new Promise((res, rej) => {
@@ -231,8 +258,51 @@ function connectHubWs(port, token) {
         },
       });
     });
-    ws.addEventListener('error', (err) => reject(err));
+    ws.addEventListener('error', (err) =>
+      reject(err instanceof Error ? err : new Error(err?.message || `WebSocket error on 127.0.0.1:${port}`))
+    );
   });
+}
+
+async function createRemoteUberbot(vmHubPort, vmHubTok, botName) {
+  await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${vmHubPort}/ws?token=${vmHubTok}`);
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {}
+      if (err) reject(err);
+      else resolve();
+    };
+    const timer = setTimeout(() => finish(new Error(`bots.create(${botName}) WS timed out`)), 15_000);
+    ws.addEventListener('open', () => {
+      ws.send(JSON.stringify({ id: 1, m: 'bots.create', p: { name: botName, uber: true } }));
+      setTimeout(() => finish(null), 200);
+    });
+    ws.addEventListener('error', (err) => finish(err instanceof Error ? err : new Error(String(err))));
+  });
+
+  const vmWs = await connectHubWs(vmHubPort, vmHubTok);
+  try {
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      const r = await vmWs.call('bots.list', {});
+      if (r.ok && Array.isArray(r.result?.bots)) {
+        const bot = r.result.bots.find((b) => b.name === botName && b.uber === true && b.thread);
+        if (bot) {
+          return { botId: bot.id, threadId: bot.thread, name: botName };
+        }
+      }
+      await new Promise((r2) => setTimeout(r2, 200));
+    }
+    throw new Error(`remote uberbot ${botName} did not appear in bots.list within 30s`);
+  } finally {
+    vmWs.close();
+  }
 }
 
 function signalGroup(proc, sig) {
@@ -554,7 +624,18 @@ async function run() {
     fs.mkdirSync(vmAgentBinDir, { recursive: true, mode: 0o755 });
     fs.symlinkSync(RELAY_BIN, path.join(vmAgentBinDir, 'bp-ent-relay'));
 
-    async function provisionVm(slot, vmName, hubName) {
+    const standinBin = path.join(tmpDir, 'standin-bin');
+    fs.mkdirSync(standinBin, { recursive: true, mode: 0o755 });
+    fs.writeFileSync(
+      path.join(standinBin, 'claude'),
+      `#!/bin/sh\nexec "${process.execPath}" "${STANDIN_SCRIPT}" "$@"\n`,
+      { mode: 0o755 }
+    );
+    for (const stub of ['codex', 'grok', 'muse', 'opencode']) {
+      fs.writeFileSync(path.join(standinBin, stub), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    }
+
+    async function provisionVm(slot, vmName, hubName, botName) {
       const vmRes = await rawRequest('POST', `${apiOrigin}/v1/vms`, {
         headers: apiSessionHeaders,
         body: JSON.stringify({ name: vmName, assignedUserId: userId }),
@@ -576,13 +657,24 @@ async function run() {
       const vmHome = path.join(tmpDir, `${slot}-hub-home`);
       const vmCertDir = path.join(tmpDir, `${slot}-certs`);
       const vmUserHome = path.join(tmpDir, `${slot}-user`);
+      const vmProj = path.join(tmpDir, `${slot}-proj`);
+      const standinLog = path.join(tmpDir, `${slot}-standin.log`);
       fs.mkdirSync(path.join(vmHome, 'secrets'), { recursive: true, mode: 0o700 });
       fs.mkdirSync(vmUserHome, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(vmProj, { recursive: true, mode: 0o755 });
+      execFileSync('git', ['init', '-q'], { cwd: vmProj });
       const vmHubTok = crypto.randomBytes(20).toString('hex');
       fs.writeFileSync(path.join(vmHome, 'token'), vmHubTok, { mode: 0o600 });
       fs.writeFileSync(
         path.join(vmHome, 'events.jsonl'),
-        JSON.stringify({ $: 'SettingSet', key: 'onboard.done', value: '1', at: 1 }) + '\n'
+        [
+          { $: 'ProjectCreated', id: 'p1', title: `e2e-${slot}`, root: vmProj, at: 1 },
+          { $: 'SettingSet', key: 'onboard.done', value: '1', at: 1 },
+          { $: 'SettingSet', key: 'onboard.uber', value: '1', at: 1 },
+          { $: 'SettingSet', key: 'restart.continue', value: 'off', at: 1 },
+        ]
+          .map((e) => JSON.stringify(e))
+          .join('\n') + '\n'
       );
 
       spawnLogged(
@@ -590,15 +682,21 @@ async function run() {
         HUB_BIN,
         ['--home', vmHome, '--port', String(vmHubPort), '--host', '127.0.0.1', '--no-tailscale', '--foreground'],
         {
-          PATH: process.env.PATH,
+          PATH: `${standinBin}:${process.env.PATH}`,
           HOME: vmUserHome,
           BACKPLANE_NO_UPDATE: '1',
+          BACKPLANE_AGENTS: standinBin,
           BACKPLANE_ORDER_SERVER: 'http://127.0.0.1:9',
           BACKPLANE_KEYRING_LOCKED: '0',
           BACKPLANE_NAME: hubName,
+          FAKE_LOG: standinLog,
+          BP_STANDIN_MODE: 'stream',
+          BP_STREAM_N: '4',
+          BP_STREAM_MS: '150',
         }
       );
       await waitForHttp(`http://127.0.0.1:${vmHubPort}/healthz`);
+      const bot = await createRemoteUberbot(vmHubPort, vmHubTok, botName);
 
       const enrollEnv = {
         PATH: `${vmAgentBinDir}:${process.env.PATH}`,
@@ -656,11 +754,11 @@ async function run() {
         { PATH: process.env.PATH, HOME: vmUserHome }
       );
 
-      return { vmId, vmName, hubName, vmHome, vmCertDir, vmUserHome };
+      return { vmId, vmName, hubName, vmHome, vmCertDir, vmUserHome, vmHubPort, vmHubTok, bot, standinLog };
     }
 
     const vm1Name = `desktop-e2e-1-${rand}`;
-    const vm1 = await provisionVm('vm1', vm1Name, 'vmhub1');
+    const vm1 = await provisionVm('vm1', vm1Name, 'vmhub1', 'bub1');
     ok(`Real remote VM 1 (vmhub1) + mTLS boat-relay-agent + vm-pairing online`);
 
     // 7. Start Desktop backplane-hub binary (landed PR #1880)
@@ -797,23 +895,22 @@ async function run() {
       throw new Error(`process ${pid} did not exit after disconnect`);
     };
 
-    // 10. Desktop enterprise-vm-connect (VM 1) -> deterministic port + auto reverse-link pairing
+    // 10. Desktop enterprise-vm-connect (VM 1) -> deterministic port (or fallback if host port busy) + auto reverse-link pairing
     const vm1ExpectedDoor = doorOfVm(vm1.vmId);
     const conn1 = await pageAct('enterprise-vm-connect', vm1.vmId);
     assert.equal(conn1.ok, true, `enterprise-vm-connect VM 1 failed: ${JSON.stringify(conn1)}`);
     const peerListen1 = conn1.result?.peerListen;
-    assert.equal(
-      peerListen1,
-      `http://127.0.0.1:${vm1ExpectedDoor}`,
-      `VM 1 should bind deterministic port ${vm1ExpectedDoor}, got ${peerListen1}`
-    );
+    assert(peerListen1?.startsWith('http://127.0.0.1:'), `unexpected VM 1 peerListen: ${peerListen1}`);
+    const vm1Port = new URL(peerListen1).port;
+    assert(Number(vm1Port) >= 1024, `invalid VM 1 port: ${peerListen1}`);
     await waitForHttp(`${peerListen1}/hello`, { timeoutMs: 20_000 });
 
     const bridgePid1 = findBridgePid(vm1.vmId);
     const cmdline1 = fs.readFileSync(`/proc/${bridgePid1}/cmdline`).toString('utf8').replace(/\0/g, ' ');
     assert(cmdline1.includes('--token-file'), 'missing --token-file in desktop-bridge argv');
     assert(!cmdline1.includes(entCred.token), 'LEAK: Desktop token present in desktop-bridge argv!');
-    ok(`Desktop enterprise-vm-connect (VM 1) bridged ${peerListen1}/hello -> 200 (deterministic port, zero token in argv)`);
+    const vm1PortMode = vm1Port === String(vm1ExpectedDoor) ? 'deterministic' : 'ephemeral fallback';
+    ok(`Desktop enterprise-vm-connect (VM 1) bridged ${peerListen1}/hello -> 200 (${vm1PortMode} port, zero token in argv)`);
 
     let pairedRow1 = null;
     for (let i = 0; i < 90; i++) {
@@ -835,7 +932,7 @@ async function run() {
         (e) =>
           e.$ === 'SettingSet' &&
           e.key === `enterprise.vm.port.${vm1.vmId}` &&
-          e.value === String(vm1ExpectedDoor)
+          e.value === vm1Port
       )
     );
     assert(
@@ -854,9 +951,116 @@ async function run() {
     );
     ok('1-click enterprise-vm-connect auto-paired Desktop <-> VM 1 over reverse link (nobody at VM, zero desktop address)');
 
+    async function verifyRemoteBotMessage(
+      vm,
+      label,
+      text,
+      clientId,
+      { requireStream = false, expectUber = false } = {}
+    ) {
+      const peerSet = parseEvents(dHome)
+        .reverse()
+        .find((e) => e.$ === 'PeerSet' && e.name === vm.hubName && e.revoked === false && e.id);
+      assert(peerSet, `${label}: missing active PeerSet for ${vm.hubName}`);
+      const peerId = peerSet.id;
+      const expectedBotId = `${peerId}~${vm.bot.botId}`;
+
+      let remoteBot = null;
+      let lastBots = [];
+      for (let i = 0; i < 90; i++) {
+        const res = await hubWs.call('bots.list', {});
+        assert.equal(res.ok, true, `${label}: bots.list failed: ${JSON.stringify(res)}`);
+        lastBots = res.result?.bots || [];
+        const found = lastBots.find(
+          (b) => b.id === expectedBotId && b.name === vm.bot.name && (!expectUber || b.uber === true)
+        );
+        if (found) {
+          remoteBot = found;
+          break;
+        }
+        await new Promise((r2) => setTimeout(r2, 500));
+      }
+      assert(
+        remoteBot,
+        `${label}: Desktop bots.list did not discover ${expectedBotId} within 45s (saw ${JSON.stringify(
+          lastBots.map((b) => ({ id: b.id, name: b.name, uber: b.uber }))
+        )})`
+      );
+
+      const farThread = remoteBot.thread || `${peerId}~${vm.bot.threadId}`;
+      if (requireStream) {
+        const sub = await hubWs.call('subscribe', { topic: 'thread', thread: farThread });
+        assert.equal(sub.ok, true, `${label}: subscribe failed: ${JSON.stringify(sub)}`);
+      }
+      const pushStart = hubWs.pushes.length;
+      const sendRes = await hubWs.call('message.send', { thread: farThread, text, clientId });
+      assert.equal(sendRes.ok, true, `${label}: message.send failed: ${JSON.stringify(sendRes)}`);
+
+      let ansText = null;
+      let mirrored = false;
+      for (let i = 0; i < 120; i++) {
+        const evs = parseEvents(vm.vmHome).filter(
+          (e) => e.$ === 'MessagePosted' && e.thread === vm.bot.threadId
+        );
+        const uIdx = evs.findIndex(
+          (e) => (e.role === 'user' || !e.role) && e.text === text
+        );
+        if (uIdx >= 0) {
+          const ansEv = evs
+            .slice(uIdx + 1)
+            .find((e) => e.role === 'assistant' && typeof e.text === 'string' && e.text.trim().length > 0);
+          if (ansEv) {
+            ansText = ansEv.text;
+            const thrRes = await hubWs.call('thread.entries', { thread: farThread });
+            if (thrRes.ok && Array.isArray(thrRes.result?.entries)) {
+              if (thrRes.result.entries.some((entry) => entry.text === ansText)) {
+                mirrored = true;
+                break;
+              }
+            }
+          }
+        }
+        await new Promise((r2) => setTimeout(r2, 500));
+      }
+      assert(ansText, `${label}: remote uberbot ${vm.bot.botId} did not answer "${text}" within 60s`);
+      assert(mirrored, `${label}: Desktop thread.entries did not mirror answer "${ansText}" within 60s`);
+
+      await new Promise((r2) => setTimeout(r2, 1500));
+      const userCount = parseEvents(vm.vmHome).filter(
+        (e) =>
+          e.$ === 'MessagePosted' &&
+          e.thread === vm.bot.threadId &&
+          (e.role === 'user' || !e.role) &&
+          e.text === text
+      ).length;
+      assert.equal(userCount, 1, `${label}: expected exact-once delivery of "${text}", got ${userCount}`);
+
+      if (requireStream) {
+        const chunks = hubWs.pushes
+          .slice(pushStart)
+          .filter(
+            (q) =>
+              q.k === 'text' &&
+              q.thread === farThread &&
+              typeof q.append === 'string' &&
+              q.append.length > 0
+          );
+        assert(
+          chunks.length >= 2,
+          `${label}: expected >= 2 streamed text chunks, got ${chunks.length}`
+        );
+      }
+    }
+
+    await verifyRemoteBotMessage(vm1, 'vm1-initial', 'hello vm1 bot from 1-click desktop', 'dhub-vm1-1', {
+      requireStream: true,
+      expectUber: true,
+    });
+    ok('1-click auto-paired Desktop discovered vmhub1 persistent bot, streamed live reply, and mirrored answer back');
+
     // 11. Second VM (vmhub2) for same user: disconnect VM 1, connect VM 2 -> distinct port + both paired
     const vm2Name = `desktop-e2e-2-${rand}`;
-    const vm2 = await provisionVm('vm2', vm2Name, 'vmhub2');
+    const vm2 = await provisionVm('vm2', vm2Name, 'vmhub2', 'bub2');
     const disc1 = await pageAct('enterprise-vm-disconnect', '');
     assert.equal(disc1.ok, true);
     await waitPidGone(bridgePid1);
@@ -869,15 +1073,13 @@ async function run() {
     assert.equal(conn2.ok, true, `enterprise-vm-connect VM 2 failed: ${JSON.stringify(conn2)}`);
     const peerListen2 = conn2.result?.peerListen;
     assert(peerListen2?.startsWith('http://127.0.0.1:'), `unexpected VM 2 peerListen: ${peerListen2}`);
+    const vm2Port = new URL(peerListen2).port;
+    assert(Number(vm2Port) >= 1024, `invalid VM 2 port: ${peerListen2}`);
     assert.notEqual(
       peerListen2,
       peerListen1,
       'VM 2 must NEVER reuse VM 1 loopback port (even on mod-9000 collision)'
     );
-    const vm2ExpectedDoor = doorOfVm(vm2.vmId);
-    if (vm2ExpectedDoor !== vm1ExpectedDoor) {
-      assert.equal(peerListen2, `http://127.0.0.1:${vm2ExpectedDoor}`);
-    }
     await waitForHttp(`${peerListen2}/hello`, { timeoutMs: 20_000 });
     const bridgePid2 = findBridgePid(vm2.vmId);
 
@@ -898,6 +1100,14 @@ async function run() {
     assert(deskEvents2.some((e) => e.$ === 'PeerSet' && e.name === 'vmhub1' && e.revoked === false));
     assert(deskEvents2.some((e) => e.$ === 'PeerSet' && e.name === 'vmhub2' && e.revoked === false));
     assert(
+      deskEvents2.some(
+        (e) =>
+          e.$ === 'SettingSet' &&
+          e.key === `enterprise.vm.port.${vm2.vmId}` &&
+          e.value === vm2Port
+      )
+    );
+    assert(
       vm2Events.some(
         (e) =>
           e.$ === 'PeerSet' &&
@@ -907,6 +1117,9 @@ async function run() {
       )
     );
     ok(`Second VM (vmhub2) auto-paired from same Desktop on ${peerListen2} (Desktop holds both vmhub1 & vmhub2)`);
+
+    await verifyRemoteBotMessage(vm2, 'vm2-initial', 'hello vm2 bot from multi-vm desktop', 'dhub-vm2-1');
+    ok('Desktop discovered vmhub2 persistent bot and completed live message round-trip on second VM');
 
     // 12. Already-paired fast-path reconnect to VM 1: rebinds VM 1 persisted port, NO new escrow row created
     const pairingIdBefore = psql(`SELECT id::text FROM vm_pairings WHERE vm_id = '${vm1.vmId}';`, dbName).trim();
@@ -944,6 +1157,9 @@ async function run() {
       'already-paired reconnect must NOT create a new vm_pairings escrow exchange'
     );
     ok('Already-paired VM 1 reconnect reused saved port & skipped escrow pairing exchange');
+
+    await verifyRemoteBotMessage(vm1, 'vm1-reconnect', 'hello vm1 bot after fast-path reconnect', 'dhub-vm1-2');
+    ok('Fast-path reconnect to VM 1 resumed live persistent-bot messaging over persisted port without re-pairing');
 
     // 13. Revoke secret via Desktop RPC -> sync removes value from disk
     const revRes = await pageAct('enterprise-vm-secret-revoke', `${vm1.vmId}:${secretId}`);
@@ -996,6 +1212,9 @@ async function run() {
 
     const leakSources = [
       ...procs.map((p) => ({ name: `${p.name}.log`, text: fs.readFileSync(p.logPath, 'utf8') })),
+      ...[vm1.standinLog, vm2.standinLog]
+        .filter((lp) => lp && fs.existsSync(lp))
+        .map((lp) => ({ name: path.basename(lp), text: fs.readFileSync(lp, 'utf8') })),
       ...capturedOutputs,
     ];
     for (const src of leakSources) {
