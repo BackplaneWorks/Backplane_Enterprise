@@ -21,6 +21,7 @@ pub mod mtls_server;
 pub mod protocol;
 pub mod registry;
 pub mod routes;
+pub mod vm_pairing;
 pub mod vm_secrets;
 
 pub use ca::{

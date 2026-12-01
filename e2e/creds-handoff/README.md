@@ -9,12 +9,13 @@ cargo build -p bp-ent-api -p bp-ent-relay --bins
 BP_TEST_ADMIN_DATABASE_URL=postgres://… python3 e2e/creds-handoff/run.py
 ```
 
-What it proves (40 checks, 41 with a real agent turn):
+What it proves (45 checks; 46 in reverse-link mode, `BP_E2E_OVER_LINK=1` with a hub and CLI that have it; one more with a real agent turn):
 
 | Step | Proof |
 | --- | --- |
 | `bp-ent-relay login` | PKCE loopback sign-in; the printed link is accepted by the server; `<home>/secrets/enterprise.json` is written 0600 in a 0700 folder; the one-time code cannot be replayed |
 | `status`, `connect` | only the person's own remote hub is shown; `connect` (no flags but the home) carries a request to the hub through the relay and back |
+| headless pairing | two real `backplane-hub`s, the VM's reached only through the relay: `connect --pair` on the desktop and `vm-pairing` on the VM pair them with nobody at the VM (the code is made and the request approved there by the VM's agent, bound by the check code); both hubs record each other; nothing of the exchange is left in the database |
 | grant → `vm-secrets-sync` | a vault secret granted to the VM arrives in `<home>/secrets/api.env`; agent sign-in variables also in the provider env file; nothing arrives before a grant |
 | isolation | another person cannot grant to the VM; a person cannot grant a secret they cannot read; another VM's certificate never yields it |
 | the VM's push credential | the same sync writes `<vm-home>/secrets/enterprise.json` with a push-only credential; `/v1/push/send` accepts it (also in the hub's own request shape); the account, vault, VMs, devices and settings backup all refuse it; a real `backplane-hub` started on that home reports the push gateway configured; it dies with the certificate |

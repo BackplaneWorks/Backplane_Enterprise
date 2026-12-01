@@ -340,9 +340,10 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
                 "http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()\n")
     procs.append(subprocess.Popen([sys.executable, stub, str(hub_port)], env=CLIENT_ENV))
     agent_log = open(os.path.join(TMP, "agent.log"), "w")
-    procs.append(subprocess.Popen([RELAY, "boat-agent", "--relay-url", f"wss://127.0.0.1:{MTLS_PORT}/v1/relay/boat/connect", "--ca-cert", f"{certs}/ca.pem",
+    stub_agent = subprocess.Popen([RELAY, "boat-agent", "--relay-url", f"wss://127.0.0.1:{MTLS_PORT}/v1/relay/boat/connect", "--ca-cert", f"{certs}/ca.pem",
                                    "--client-cert", f"{certs}/device.crt", "--client-key", f"{certs}/device.key", "--local-hub", f"http://127.0.0.1:{hub_port}",
-                                   "--peer-listen", f"127.0.0.1:{free_port()}"], env=CLIENT_ENV, stdout=agent_log, stderr=subprocess.STDOUT))
+                                   "--peer-listen", f"127.0.0.1:{free_port()}"], env=CLIENT_ENV, stdout=agent_log, stderr=subprocess.STDOUT)
+    procs.append(stub_agent)
     conn_log = open(os.path.join(TMP, "connect.log"), "w")
     conn = subprocess.Popen([RELAY, "connect", "--home", desk, "--peer-listen", f"127.0.0.1:{peer_port}", "--local-hub", f"http://127.0.0.1:{free_port()}"],
                             env=CLIENT_ENV, stdout=conn_log, stderr=subprocess.STDOUT)
@@ -366,6 +367,102 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     check("Remote hub ann-hub: running, online" in r.stdout, "status says it is running and online")
     conn.send_signal(signal.SIGTERM)
     conn.wait(timeout=10)
+    stub_agent.send_signal(signal.SIGTERM)
+    stub_agent.wait(timeout=10)
+
+    # ------------------------- pairing with a headless VM: two real hubs, nobody at the VM
+    hub_bin = os.environ.get("BP_HUB_BIN") or next((c for c in ("/home/h/.backplane-gpui-dev/builds/20261130-150842-8c170f684d/backplane-hub",) if os.access(c, os.X_OK)), "")
+    cli_bin = os.environ.get("BP_BACKPLANE_BIN") or (os.path.join(os.path.dirname(hub_bin), "backplane") if hub_bin else "")
+    if hub_bin and os.access(cli_bin, os.X_OK):
+        vm_hub_home = os.path.join(TMP, "vm-a", "hubhome")
+        os.makedirs(vm_hub_home)
+        p_vm, p_desk, vm_door, desk_door = free_port(), free_port(), free_port(), free_port()
+
+        # BP_E2E_OVER_LINK=1 (needs a hub + CLI with reverse-link pairing, Backplane #1878): the desktop hub is
+        # told NO address for itself; the remote hub reaches it over the desktop's own outbound requests.
+        over_link = os.environ.get("BP_E2E_OVER_LINK") == "1"
+
+        def start_hub(name, home_dir, port, seen_at, logname):
+            # `seen_at`: the address the OTHER hub is to use for this one (its bridge door on the other machine); None = say nothing.
+            env = {"PATH": "/usr/bin:/bin", "HOME": os.path.dirname(home_dir), "BACKPLANE_NO_UPDATE": "1", "BACKPLANE_ORDER_SERVER": "http://127.0.0.1:9",
+                   "BACKPLANE_NAME": name}
+            if seen_at:
+                env["BACKPLANE_URL"] = f"http://127.0.0.1:{seen_at}"
+            f = open(os.path.join(TMP, logname), "w")
+            hp = subprocess.Popen([hub_bin, "--home", home_dir, "--port", str(port), "--host", "127.0.0.1", "--no-tailscale", "--foreground"],
+                                  env=env, cwd=os.path.dirname(home_dir), stdout=f, stderr=subprocess.STDOUT)
+            procs.append(hp)
+            for _ in range(80):
+                try:
+                    if urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2).status == 200:
+                        return hp
+                except Exception:
+                    time.sleep(0.25)
+            raise RuntimeError(f"hub {name} did not come up")
+
+        start_hub("vmhub", vm_hub_home, p_vm, desk_door, "vm-hub.log")
+        start_hub("deskhub", desk, p_desk, None if over_link else vm_door, "desk-hub.log")   # the desktop hub lives in the home that holds the sign-in
+        vm_side = dict(CLIENT_ENV, HOME=os.path.join(TMP, "vm-a"))
+        procs.append(subprocess.Popen([RELAY, "boat-agent", "--relay-url", f"wss://127.0.0.1:{MTLS_PORT}/v1/relay/boat/connect", "--ca-cert", f"{certs}/ca.pem",
+                                       "--client-cert", f"{certs}/device.crt", "--client-key", f"{certs}/device.key", "--local-hub", f"http://127.0.0.1:{p_vm}",
+                                       "--peer-listen", f"127.0.0.1:{vm_door}"], env=vm_side, stdout=open(os.path.join(TMP, "agent2.log"), "w"), stderr=subprocess.STDOUT))
+        # The VM's pairing agent: the only thing "at" the VM.
+        procs.append(subprocess.Popen([RELAY, "vm-pairing", "--api-url", MTLS_API, "--ca-cert", f"{certs}/ca.pem", "--client-cert", f"{certs}/device.crt",
+                                       "--client-key", f"{certs}/device.key", "--home", vm_hub_home, "--backplane-bin", cli_bin, "--watch", "2"],
+                                      env=vm_side, stdout=open(os.path.join(TMP, "vm-pairing.log"), "w"), stderr=subprocess.STDOUT))
+        pair_log = os.path.join(TMP, "connect-pair.log")
+        # (--no-over-link: this hub build predates the reverse link; each hub is told the other's bridge door instead.)
+        cp = subprocess.Popen([RELAY, "connect", "--home", desk, "--pair", *([] if over_link else ["--no-over-link"]), "--backplane-bin", cli_bin,
+                               "--local-hub", f"http://127.0.0.1:{p_desk}", "--peer-listen", f"127.0.0.1:{desk_door}"],
+                              env=dict(CLIENT_ENV, HOME=TMP), stdout=open(pair_log, "w"), stderr=subprocess.STDOUT)
+        procs.append(cp)
+        said = ""
+        for _ in range(240):
+            said = open(pair_log).read()
+            if "Paired with" in said or "not paired" in said or cp.poll() is not None:
+                break
+            time.sleep(0.5)
+        OUTPUTS.append(said)
+        check("Paired with vmhub." in said and "not paired" not in said,
+              "connect --pair pairs the desktop hub with the remote hub: the code and the approval happened on the VM with nobody there")
+
+        def peer_names(home_dir):
+            names = set()
+            for line in open(os.path.join(home_dir, "events.jsonl"), errors="replace"):
+                if "PeerSet" in line:
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    e = e.get("e", e)
+                    if e.get("$") == "PeerSet" and not e.get("revoked"):
+                        names.add(e.get("name"))
+            return names
+        linked = False
+        for _ in range(40):
+            if "vmhub" in peer_names(desk) and "deskhub" in peer_names(vm_hub_home):
+                linked = True
+                break
+            time.sleep(0.5)
+        check(linked, "both real hubs now record each other as a linked machine")
+        if over_link:
+            vm_events = open(os.path.join(vm_hub_home, "events.jsonl"), errors="replace").read()
+            check("over-its-reverse-link" in vm_events and f"127.0.0.1:{p_desk}" not in vm_events,
+                  "over the reverse link: the remote hub holds no address for the desktop")
+        st, r = api("GET", f"/v1/vms/{vm['id']}/pairing", desk_tok_early)
+        check(st == 200 and r["state"] == "done" and "code" not in r, "the control plane's exchange is finished and holds no code")
+        pairing_rows = psql(ADMIN_DB, "SELECT coalesce(string_agg(state || ':' || (code_enc IS NULL)::text || ':' || (check_code IS NULL)::text, ','), '') FROM vm_pairings;")
+        check(pairing_rows == "done:true:true", "nothing of the pairing is left in the database but its outcome")
+        vm_said = open(os.path.join(TMP, "vm-pairing.log")).read()
+        OUTPUTS.append(vm_said)
+        check("gave the control plane a pairing code" in vm_said and "approved the desktop's pairing request" in vm_said, "the VM's pairing agent made the code and approved exactly that request")
+        # (That the VM approves ONLY the request showing the deposited check code is covered by the
+        # relay crate's parser tests and the workspace crate's database test: a second join from this
+        # already-paired desktop is refused by the hub outright, so it cannot be shown here.)
+        cp.send_signal(signal.SIGTERM)
+        cp.wait(timeout=10)
+    else:
+        print("SKIP headless pairing: backplane-hub / backplane not found (set BP_HUB_BIN, BP_BACKPLANE_BIN)", flush=True)
 
     # ---------------------------------------------------- 3. hand over, with the desktop's token
     desk_tok = doc["token"]

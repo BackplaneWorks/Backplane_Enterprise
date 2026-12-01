@@ -5,6 +5,7 @@
 //! - `login` / `status` / `logout`: sign a Backplane hub in to Enterprise (browser, no files to edit)
 //! - `connect`: bridge this machine's hub to the person's remote hub with that sign-in
 //! - `vm-secrets-sync`: on a remote hub, fetch the credentials its person granted it
+//! - `vm-pairing`: on a remote hub, let its person's desktop pair with it (nobody is at the VM)
 //! - `vm-secrets-applied`: on a remote hub, record which sign-in the hub was started with
 
 #![forbid(unsafe_code)]
@@ -12,7 +13,7 @@
 use anyhow::{bail, Context};
 use bp_ent_core::{config::env_parse, AppCtx};
 use bp_ent_relay::{
-    bridge, login, vm_secrets, client_router_with_state, mtls_router_with_state, reap_idle_vms_with_registry,
+    bridge, login, vm_pairing, vm_secrets, client_router_with_state, mtls_router_with_state, reap_idle_vms_with_registry,
     MtlsRelayServer, RelayConfig, RelayState,
 };
 use std::collections::HashMap;
@@ -105,15 +106,46 @@ async fn main() -> anyhow::Result<()> {
             let local_hub = f.get("local-hub").cloned().unwrap_or_else(|| "http://127.0.0.1:3797".to_string());
             let peer_listen: SocketAddr = f.get("peer-listen").map(String::as_str).unwrap_or("127.0.0.1:3796").parse().context("invalid --peer-listen")?;
             eprintln!("Connecting to remote hub {} through {base}. It is reachable on this machine at http://{peer_listen} while this runs.", vm.name);
-            return bridge::run_desktop_bridge(
-                base,
+            let bridge = bridge::run_desktop_bridge(
+                base.clone(),
                 vm.id,
                 login::secret_file(&home),
                 f.get("ca-cert").filter(|v| !v.is_empty()).map(PathBuf::from),
                 local_hub,
                 peer_listen,
-            )
-            .await;
+            );
+            if !f.contains_key("pair") {
+                return bridge.await;
+            }
+            // --pair: once the bridge reaches the remote hub, pair this desktop's
+            // hub with it (nobody has to be at the VM), then keep the bridge up.
+            let backplane_bin = PathBuf::from(f.get("backplane-bin").map(String::as_str).unwrap_or("backplane"));
+            let over_link = !f.contains_key("no-over-link");
+            let pairing = async {
+                let probe = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+                let mut reached = false;
+                for _ in 0..90 {
+                    if matches!(probe.get(format!("http://{peer_listen}/healthz")).send().await, Ok(r) if r.status().is_success()) {
+                        reached = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                if !reached {
+                    bail!("the remote hub did not answer through the relay within 90 seconds (it may still be starting)");
+                }
+                let Some((_, token)) = login::read_sign_in(&home)? else { bail!("not signed in: run `bp-ent-relay login` first") };
+                vm_pairing::pair_desktop(vm_pairing::DesktopPair { base: &base, token: &token, vm_id: vm.id, home: &home, door: peer_listen, backplane_bin: &backplane_bin, over_link }).await
+            };
+            tokio::pin!(bridge);
+            tokio::select! {
+                r = &mut bridge => return r,
+                paired = pairing => match paired {
+                    Ok(line) => eprintln!("{line} Your desktop and {} now share projects, threads and bots.", vm.name),
+                    Err(e) => eprintln!("Connected, but not paired: {}", bridge::scrub_err(&format!("{e:#}"))),
+                },
+            }
+            return bridge.await;
         }
         // The supervisor runs this right before it starts the hub: it records
         // which provider environment the hub is running with.
@@ -121,6 +153,20 @@ async fn main() -> anyhow::Result<()> {
             let f = parse_flags(&args[1..])?;
             vm_secrets::mark_applied(&PathBuf::from(one(&f, "provider-env")?), &PathBuf::from(one(&f, "applied-stamp")?))?;
             return Ok(());
+        }
+        // On a remote hub: let its person pair their desktop with it, with nobody at the VM.
+        Some("vm-pairing") => {
+            let f = parse_flags(&args[1..])?;
+            let cfg = vm_pairing::VmPairConfig {
+                api_url: one(&f, "api-url")?.to_string(),
+                ca_cert: PathBuf::from(one(&f, "ca-cert")?),
+                client_cert: PathBuf::from(one(&f, "client-cert")?),
+                client_key: PathBuf::from(one(&f, "client-key")?),
+                home: PathBuf::from(one(&f, "home")?),
+                backplane_bin: PathBuf::from(f.get("backplane-bin").map(String::as_str).unwrap_or("backplane")),
+            };
+            let every = Duration::from_secs(f.get("watch").map(|s| s.parse::<u64>()).transpose().context("--watch takes seconds")?.unwrap_or(3).clamp(2, 60));
+            return vm_pairing::run_vm(cfg, every).await;
         }
         Some("vm-secrets-sync") => {
             let f = parse_flags(&args[1..])?;
@@ -141,7 +187,7 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(code);
         }
         Some("serve") | None => {}
-        Some(other) => bail!("unknown subcommand {other:?} (expected serve | login | status | connect | logout | boat-agent | desktop-bridge | vm-secrets-sync | vm-secrets-applied)"),
+        Some(other) => bail!("unknown subcommand {other:?} (expected serve | login | status | connect | logout | boat-agent | desktop-bridge | vm-secrets-sync | vm-secrets-applied | vm-pairing)"),
     }
 
     let ctx = AppCtx::from_env().await?;
@@ -214,7 +260,7 @@ fn parse_flags(args: &[String]) -> anyhow::Result<HashMap<String, String>> {
             .strip_prefix("--")
             .with_context(|| format!("unexpected argument {:?}", args[i]))?;
         // A switch (`--no-browser`) stands alone; anything else takes a value.
-        if matches!(key, "no-browser" | "exit-on-provider-change") {
+        if matches!(key, "no-browser" | "exit-on-provider-change" | "pair" | "no-over-link") {
             out.insert(key.to_string(), "true".to_string());
             i += 1;
             continue;

@@ -308,15 +308,16 @@ fn restart_needed(provider_env: &Path, stamp: &Path) -> anyhow::Result<bool> {
 
 // ---------------------------------------------------------------- the sync
 
-/// What the control plane says this VM may hold, given what it holds.
-async fn fetch(cfg: &SyncConfig, have: &BTreeMap<Uuid, i32>, have_push: Option<Uuid>) -> anyhow::Result<(Vec<WireSecret>, Option<WirePush>)> {
-    let base = cfg.api_url.trim().trim_end_matches('/');
+/// A client for the control plane's mTLS listener, presenting this VM's
+/// device certificate: (base URL, client). TLS 1.3 only; trusts only the VM CA.
+pub(crate) fn mtls_client(api_url: &str, ca_cert: &Path, client_cert: &Path, client_key: &Path) -> anyhow::Result<(String, reqwest::Client)> {
+    let base = api_url.trim().trim_end_matches('/').to_string();
     if !base.starts_with("https://") {
         bail!("--api-url must be https:// (the control plane's mTLS listener)");
     }
-    let ca_pem = std::fs::read(&cfg.ca_cert).context("read CA cert")?;
-    let cert_pem = std::fs::read(&cfg.client_cert).context("read client cert")?;
-    let key_pem = std::fs::read(&cfg.client_key).context("read client key")?;
+    let ca_pem = std::fs::read(ca_cert).context("read CA cert")?;
+    let cert_pem = std::fs::read(client_cert).context("read client cert")?;
+    let key_pem = std::fs::read(client_key).context("read client key")?;
     let mut roots = rustls::RootCertStore::empty();
     for c in rustls_pemfile::certs(&mut std::io::Cursor::new(&ca_pem)) {
         roots.add(c?)?;
@@ -332,6 +333,12 @@ async fn fetch(cfg: &SyncConfig, have: &BTreeMap<Uuid, i32>, have_push: Option<U
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    Ok((base, client))
+}
+
+/// What the control plane says this VM may hold, given what it holds.
+async fn fetch(cfg: &SyncConfig, have: &BTreeMap<Uuid, i32>, have_push: Option<Uuid>) -> anyhow::Result<(Vec<WireSecret>, Option<WirePush>)> {
+    let (base, client) = mtls_client(&cfg.api_url, &cfg.ca_cert, &cfg.client_cert, &cfg.client_key)?;
     let resp = client
         .post(format!("{base}/v1/relay/vm/secrets"))
         .json(&serde_json::json!({ "have": have, "havePush": have_push }))

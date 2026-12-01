@@ -20,6 +20,7 @@ pub mod bots;
 mod common;
 pub mod settings;
 pub mod vault;
+pub mod vm_pairing;
 
 use axum::Router;
 use bp_ent_core::AppCtx;
@@ -40,6 +41,7 @@ pub fn router_with_limits(ctx: AppCtx, reveal_rate_per_min: u32) -> Router {
         .merge(settings::router(ctx.clone()))
         .merge(vault::router(ctx.clone(), reveal_rate_per_min))
         .merge(bots::router(ctx.clone()))
-        .merge(vm_secrets::router(ctx.clone()));
+        .merge(vm_secrets::router(ctx.clone()))
+        .merge(vm_pairing::router(ctx.clone()));
     bp_ent_core::http::with_auth(routes, &ctx)
 }

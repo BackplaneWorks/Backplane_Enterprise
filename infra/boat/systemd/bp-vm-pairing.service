@@ -1,0 +1,47 @@
+[Unit]
+Description=Backplane Enterprise Remote Hub Pairing Agent
+Documentation=https://github.com/BackplaneWorks/backplane-enterprise
+After=network-online.target bp-boat-hub.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=boat
+Group=boat
+Environment=HOME=/var/lib/backplane
+Environment=BOAT_HOME=/var/lib/backplane/home
+Environment=CERT_DIR=/etc/backplane-boat/certs
+Environment=BACKPLANE_BIN=/usr/local/bin/backplane
+EnvironmentFile=-/etc/backplane-boat/config.env
+
+# Lets this VM's person pair their desktop with the hub here, with nobody at
+# the VM: when they ask (bp-ent-relay connect --pair, or Connect in the
+# desktop app) this makes the hub's pairing code and approves the one
+# request that shows the check code their desktop deposited. It talks only
+# to the control plane (over this VM's certificate) and to the local hub
+# (through the hub's own `backplane pair` command).
+ExecStart=/usr/local/bin/bp-ent-relay vm-pairing \
+  --api-url ${RELAY_MTLS_API_URL} \
+  --ca-cert ${CERT_DIR}/ca.pem \
+  --client-cert ${CERT_DIR}/device.crt \
+  --client-key ${CERT_DIR}/device.key \
+  --home ${BOAT_HOME} \
+  --backplane-bin ${BACKPLANE_BIN} \
+  --watch 3
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/backplane
+ReadOnlyPaths=/etc/backplane-boat
+
+[Install]
+WantedBy=multi-user.target
