@@ -27,6 +27,7 @@ write_files:
       BACKPLANE_IPC_SOCK=/run/backplane-boat/hub.sock
       KICAD_IPC_SOCK=/run/backplane-boat/kicad.sock
       SOLIDCRAFT_CLI=/usr/local/bin/solidcraft-cli
+      BACKPLANE_BIN=/usr/local/bin/backplane
       HEARTBEAT_INTERVAL_SECS=30
 
   - path: /etc/backplane-boat/enroll.env
@@ -44,3 +45,4 @@ runcmd:
   - [systemctl, enable, --now, bp-boat-relay-agent.service]
   - [systemctl, enable, --now, bp-boat-cert-renew.timer]
   - [systemctl, enable, --now, bp-vm-secrets-sync.service]
+  - [systemctl, enable, --now, bp-vm-pairing.service]
