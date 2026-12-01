@@ -624,3 +624,115 @@ async fn ec2_retry_across_provisioner_restart_reuses_client_token_and_userdata()
     assert!(matches!(used_err, Error::Conflict(_)), "consumed unconfirmed attempt must fail closed, got {used_err:?}");
     assert_eq!(transport3.take_calls().len(), 1, "consumed unconfirmed attempt must not call RunInstances");
 }
+
+#[tokio::test]
+async fn stop_and_terminate_refuse_to_clear_ambiguous_launch_attempts() {
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+    let tenant = tdb.tenant("teardown-co").await;
+    let transport = Arc::new(MockTransport::default());
+    let prov = Ec2VmProvisioner::with_transport(
+        tdb.app_ctx().db.clone(),
+        tdb.app_ctx().cipher.clone(),
+        test_cfg(),
+        transport.clone(),
+    )
+    .unwrap();
+
+    // Case A: lost RunInstances reply leaves instance_id IS NULL while tag Describe is empty.
+    let vm_unconfirmed = Uuid::new_v4();
+    {
+        let mut tx = tdb.app_ctx().db.tenant_tx(tenant).await.unwrap();
+        sqlx::query("INSERT INTO boat_vms (id, tenant_id, name, state) VALUES ($1, $2, 'vm-unconfirmed', 'stopped')")
+            .bind(vm_unconfirmed)
+            .bind(tenant.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    transport.push_ok(describe_xml(&[], None));
+    transport.push_err(Error::upstream(anyhow::anyhow!("timeout on RunInstances")));
+    let _ = prov.start_vm(tenant, vm_unconfirmed).await.unwrap_err();
+    let _ = transport.take_calls();
+
+    transport.push_ok(describe_xml(&[], None));
+    let stop_err = prov.stop_vm(tenant, vm_unconfirmed).await.unwrap_err();
+    assert!(matches!(stop_err, Error::Conflict(_)), "expected Conflict, got {stop_err:?}");
+    assert_eq!(transport.take_calls().len(), 1);
+
+    transport.push_ok(describe_xml(&[], None));
+    let term_err = prov.terminate_vm(tenant, vm_unconfirmed).await.unwrap_err();
+    assert!(matches!(term_err, Error::Conflict(_)), "expected Conflict, got {term_err:?}");
+    assert_eq!(transport.take_calls().len(), 1);
+
+    let count_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_unconfirmed)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(count_a, 1, "ambiguous unconfirmed attempt must stay persisted after failed stop/terminate");
+
+    // Case B: accepted instance_id = i-0ghost, tag Describe empty, and by-ID Describe returns None.
+    let vm_ghost = Uuid::new_v4();
+    {
+        let mut tx = tdb.app_ctx().db.tenant_tx(tenant).await.unwrap();
+        sqlx::query("INSERT INTO boat_vms (id, tenant_id, name, state) VALUES ($1, $2, 'vm-ghost', 'stopped')")
+            .bind(vm_ghost)
+            .bind(tenant.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    transport.push_ok(describe_xml(&[], None));
+    transport.push_ok("<RunInstancesResponse><instancesSet><item><instanceId>i-0ghost</instanceId></item></instancesSet></RunInstancesResponse>");
+    prov.start_vm(tenant, vm_ghost).await.unwrap();
+    let _ = transport.take_calls();
+
+    transport.push_ok(describe_xml(&[], None));
+    transport.push_ok(describe_xml(&[], None));
+    let stop_ghost = prov.stop_vm(tenant, vm_ghost).await.unwrap_err();
+    assert!(matches!(stop_ghost, Error::Conflict(_)), "expected Conflict, got {stop_ghost:?}");
+    assert_eq!(transport.take_calls().len(), 2);
+
+    transport.push_ok(describe_xml(&[], None));
+    transport.push_ok(describe_xml(&[], None));
+    let term_ghost = prov.terminate_vm(tenant, vm_ghost).await.unwrap_err();
+    assert!(matches!(term_ghost, Error::Conflict(_)), "expected Conflict, got {term_ghost:?}");
+    assert_eq!(transport.take_calls().len(), 2);
+
+    let count_b: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_ghost)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(count_b, 1, "attempt with unresolved instance_id must stay persisted");
+
+    // Case C: once by-ID Describe returns the running instance, terminate_vm terminates it and clears the attempt.
+    transport.push_ok(describe_xml(&[], None));
+    transport.push_ok(describe_xml(&[("i-0ghost", "running", tenant, vm_ghost)], None));
+    transport.push_ok("<TerminateInstancesResponse/>");
+    prov.terminate_vm(tenant, vm_ghost).await.unwrap();
+    let term_calls = transport.take_calls();
+    assert_eq!(term_calls.len(), 3);
+    assert_eq!(param_val(&term_calls[2], "Action"), Some("TerminateInstances"));
+    assert_eq!(param_val(&term_calls[2], "InstanceId.1"), Some("i-0ghost"));
+
+    let count_c: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_ghost)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(count_c, 0, "confirmed termination clears persisted launch attempt");
+}

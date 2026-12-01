@@ -912,6 +912,55 @@ impl Ec2VmProvisioner {
         }
     }
 
+    async fn collect_teardown_instance_ids(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        include_stopped: bool,
+    ) -> Result<Vec<String>> {
+        let matches_target = |state: &str| {
+            if include_stopped {
+                !matches!(state, "terminated" | "shutting-down")
+            } else {
+                matches!(state, "pending" | "running")
+            }
+        };
+        let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
+        let mut ids: Vec<String> = existing
+            .iter()
+            .filter(|i| matches_target(&i.state))
+            .map(|i| i.instance_id.clone())
+            .collect();
+
+        if let Some(attempt) = self.load_persisted_attempt(tenant_id, vm_id).await? {
+            match attempt.instance_id.as_deref() {
+                None => {
+                    if existing.is_empty() {
+                        return Err(Error::conflict(
+                            "managed VM launch outcome is still unconfirmed; retry after reconciliation",
+                        ));
+                    }
+                }
+                Some(inst_id) if !existing.iter().any(|i| i.instance_id == inst_id) => {
+                    match self.describe_instance_by_id(tenant_id, vm_id, inst_id).await? {
+                        None => {
+                            return Err(Error::conflict(
+                                "managed VM instance is still reconciling; retry shortly",
+                            ));
+                        }
+                        Some(info) => {
+                            if matches_target(&info.state) && !ids.contains(&info.instance_id) {
+                                ids.push(info.instance_id);
+                            }
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(ids)
+    }
+
     async fn launch_instance(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
         let (client_token, token) = self.get_or_prepare_launch(tenant_id, vm_id).await?;
         let user_data = render_vm_cloud_init(&self.cfg, tenant_id, vm_id, token.expose())?;
@@ -1034,23 +1083,7 @@ impl VmProvisioner for Ec2VmProvisioner {
     }
 
     async fn stop_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
-        let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
-        let mut ids: Vec<String> = existing
-            .into_iter()
-            .filter(|i| matches!(i.state.as_str(), "pending" | "running"))
-            .map(|i| i.instance_id)
-            .collect();
-        if let Some(attempt) = self.load_persisted_attempt(tenant_id, vm_id).await? {
-            if let Some(inst_id) = attempt.instance_id {
-                if !ids.contains(&inst_id) {
-                    if let Some(info) = self.describe_instance_by_id(tenant_id, vm_id, &inst_id).await? {
-                        if matches!(info.state.as_str(), "pending" | "running") {
-                            ids.push(info.instance_id);
-                        }
-                    }
-                }
-            }
-        }
+        let ids = self.collect_teardown_instance_ids(tenant_id, vm_id, false).await?;
         if !ids.is_empty() {
             let mut params = vec![("Action".into(), "StopInstances".into())];
             for (idx, id) in ids.iter().enumerate() {
@@ -1064,23 +1097,7 @@ impl VmProvisioner for Ec2VmProvisioner {
     }
 
     async fn terminate_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
-        let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
-        let mut ids: Vec<String> = existing
-            .into_iter()
-            .filter(|i| !matches!(i.state.as_str(), "terminated" | "shutting-down"))
-            .map(|i| i.instance_id)
-            .collect();
-        if let Some(attempt) = self.load_persisted_attempt(tenant_id, vm_id).await? {
-            if let Some(inst_id) = attempt.instance_id {
-                if !ids.contains(&inst_id) {
-                    if let Some(info) = self.describe_instance_by_id(tenant_id, vm_id, &inst_id).await? {
-                        if !matches!(info.state.as_str(), "terminated" | "shutting-down") {
-                            ids.push(info.instance_id);
-                        }
-                    }
-                }
-            }
-        }
+        let ids = self.collect_teardown_instance_ids(tenant_id, vm_id, true).await?;
         if !ids.is_empty() {
             let mut params = vec![("Action".into(), "TerminateInstances".into())];
             for (idx, id) in ids.iter().enumerate() {
