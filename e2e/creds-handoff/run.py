@@ -268,6 +268,7 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     OUTPUTS.append(r.stdout + r.stderr)
     check(r.returncode == 0 and "ann@acme.test" in r.stdout and "Remote hub ann-hub" in r.stdout and "bob-hub" not in r.stdout,
           "status shows the account and only ann's remote hub")
+    desk_tok_early = doc["token"]
     certs = enroll(vm["id"], tok["admin"], "vm-a")
     certs_b = enroll(vm_b["id"], tok["admin"], "vm-b")
     ok("both VMs enrolled real mTLS certificates through the agent script")
@@ -280,6 +281,48 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
 
     out = sync(home, certs, prov)
     check("0 credential(s)" in out.stdout and not os.path.exists(prov), "before any grant the VM gets nothing")
+
+    # ------------------------------------------- connect: the desktop reaches its remote hub
+    # A stand-in for the hub on the VM (the other suites run real hubs; this
+    # checks `connect` finds the VM and carries a request there and back).
+    hub_port, peer_port = free_port(), free_port()
+    stub = os.path.join(TMP, "stub_hub.py")
+    with open(stub, "w") as f:
+        f.write("import http.server,sys\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        b=b'{\"ok\":true,\"hub\":\"ann-hub\"}' if self.path=='/healthz' else b'{}'\n"
+                "        self.send_response(200 if self.path=='/healthz' else 404); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                "    def log_message(self,*a): pass\n"
+                "http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()\n")
+    procs.append(subprocess.Popen([sys.executable, stub, str(hub_port)], env=CLIENT_ENV))
+    agent_log = open(os.path.join(TMP, "agent.log"), "w")
+    procs.append(subprocess.Popen([RELAY, "boat-agent", "--relay-url", f"wss://127.0.0.1:{MTLS_PORT}/v1/relay/boat/connect", "--ca-cert", f"{certs}/ca.pem",
+                                   "--client-cert", f"{certs}/device.crt", "--client-key", f"{certs}/device.key", "--local-hub", f"http://127.0.0.1:{hub_port}",
+                                   "--peer-listen", f"127.0.0.1:{free_port()}"], env=CLIENT_ENV, stdout=agent_log, stderr=subprocess.STDOUT))
+    conn_log = open(os.path.join(TMP, "connect.log"), "w")
+    conn = subprocess.Popen([RELAY, "connect", "--home", desk, "--peer-listen", f"127.0.0.1:{peer_port}", "--local-hub", f"http://127.0.0.1:{free_port()}"],
+                            env=CLIENT_ENV, stdout=conn_log, stderr=subprocess.STDOUT)
+    procs.append(conn)
+    reached = None
+    for _ in range(80):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{peer_port}/healthz", timeout=3) as r:
+                reached = json.loads(r.read())
+                break
+        except Exception:
+            time.sleep(0.25)
+    conn_log.flush()
+    said = open(os.path.join(TMP, "connect.log")).read()
+    OUTPUTS.append(said)
+    check(reached == {"ok": True, "hub": "ann-hub"} and "Connecting to remote hub ann-hub" in said,
+          "connect (no flags but the home) finds ann's remote hub and a request reaches it through the relay and back")
+    st, vms_now = api("GET", "/v1/vms", desk_tok_early)
+    check(any(v["id"] == vm["id"] and v["tunnelState"] == "connected_mtls" for v in vms_now), "the server shows the remote hub online")
+    r = run([RELAY, "status", "--home", desk])
+    check("Remote hub ann-hub: running, online" in r.stdout, "status says it is running and online")
+    conn.send_signal(signal.SIGTERM)
+    conn.wait(timeout=10)
 
     # ---------------------------------------------------- 3. hand over, with the desktop's token
     desk_tok = doc["token"]
