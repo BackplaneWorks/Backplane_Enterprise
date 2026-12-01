@@ -99,26 +99,52 @@ docker run -d --name my-remote-hub \
 
 Confirm `"tunnelState": "connected_mtls"` via `GET $API/v1/vms/$VM_ID`.
 
-## 4. Link Your Desktop Hub Over the Relay
+## 4. Sign In and Connect Your Desktop to Your Remote Hub
 
-Run `desktop-bridge` on your workstation (loopback only, authenticated with your user token):
+On your workstation, sign in once. Your browser opens on your org's sign-in; there is no token to copy and no file to edit:
 
 ```bash
-bp-ent-relay desktop-bridge \
-  --api-url "$API" \
-  --vm-id "$VM_ID" \
-  --token-file ~/.backplane-enterprise-local/user.token \
-  --local-hub http://127.0.0.1:3797 \
-  --peer-listen 127.0.0.1:3796
+bp-ent-relay login --url "$API" --org my-org --home <your Backplane home>
 ```
 
-Now pair the remote hub (`http://127.0.0.1:3799` inside the VM reaches your Desktop hub) with your Desktop hub (`http://127.0.0.1:3796` on your workstation reaches the remote hub) using Backplane's pairing flow (`POST /bots/pair/request`, `POST /bots/pair/poll`, and signed `POST /bots/link`). Both hubs sync projects, threads, and Uberbot ops over the Enterprise mTLS/WSS relay.
+This stores the server address and a desktop token in `<home>/secrets/enterprise.json` (owner-only), the file the Backplane hub already reads for push and settings backup. `bp-ent-relay status --home <home>` shows who is signed in and your remote hubs; `bp-ent-relay logout --home <home>` revokes the token on the server and forgets it. Without `--org`, `login` uses social sign-in (`--provider google|github`) where the server has it enabled.
+
+Then connect. It finds your remote hub (pass `--vm <name or id>` if you have several), wakes it, and keeps a relay bridge open through the control plane: no VPN, no open ports.
+
+```bash
+bp-ent-relay connect --home <your Backplane home>
+```
+
+While it runs, `http://127.0.0.1:3796` on your workstation reaches the remote hub (and `http://127.0.0.1:3799` inside the VM reaches your Desktop hub). Pair the two hubs once with Backplane's pairing flow (`backplane pair` over those addresses); both then sync projects, threads, and Uberbot ops over the Enterprise mTLS/WSS relay. The bridge re-reads the sign-in at every reconnect, so signing in again does not need a restart.
+
+The older explicit form still works, for scripts: `bp-ent-relay desktop-bridge --api-url "$API" --vm-id "$VM_ID" --token-file <token file or enterprise.json> --local-hub http://127.0.0.1:3797 --peer-listen 127.0.0.1:3796`.
+
+### Give Your Remote Hub Credentials
+
+Agents on the remote hub need your model-provider sign-in and API keys. You hand them over from the vault; they are never pasted into the VM, a URL, or an environment dump.
+
+1. **Store it** under **Workspace → Vault** (or `POST /v1/vault/secrets`): for example a personal secret `anthropic-api-key`, `claude-code-oauth-token`, `openai-api-key` or `gh-token`. Values are envelope-encrypted under the tenant key.
+2. **Give it** under **Workspace → Machines → Credentials** on your remote hub (or `PUT /v1/vms/$VM_ID/secrets/$SECRET_ID`). You can only give a secret you can read yourself, and only to a remote hub that is yours.
+3. **It arrives by itself.** The VM runs `bp-ent-relay vm-secrets-sync` (the image's `bp-vm-secrets-sync.service`, or the container entrypoint), which fetches what was granted over the VM's own mTLS certificate. The status on the Machines page goes from *pending* to *delivered*.
+
+On the VM each secret becomes an environment variable named after it (`anthropic-api-key` → `ANTHROPIC_API_KEY`):
+
+| Where | What | Applies |
+| --- | --- | --- |
+| `<vm-home>/secrets/api.env` | every granted secret | at once: agents load this file |
+| `<vm-home>/secrets/provider.env` | only the agent CLIs' own sign-in variables (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`) | after the hub restarts, which the sync unit does for you |
+
+- **Rotate:** change the value in the vault; the VM picks it up at its next sync (within a minute).
+- **Revoke:** *Take back* on the Machines page (or `DELETE /v1/vms/$VM_ID/secrets/$SECRET_ID`), or delete the secret. It is removed from the VM at its next sync. Revoking the VM's certificates (`POST /v1/vms/$VM_ID/cert/revoke`) stops all delivery at once.
+- **It stops by itself** when you are suspended, the remote hub is assigned to someone else, or an org secret is no longer shared with your role (shown as *not delivered*).
+- A value with a line break (a PEM key) or leading/trailing spaces cannot be an environment variable: the sync reports it by name and does not load it.
+- Every handoff, every value the VM fetches, and every revocation is in the audit log (`vault.secret_granted_to_vm`, `vault.secret_revealed` with `via: vm_sync`, `vault.secret_revoked_from_vm`), never with the value.
 
 ## 5. Enable Account-Based Mobile Push
 
 Any authenticated Enterprise account (no subscription required) can send pushes to its own registered devices:
 
-1. **On the remote hub:** create `<vm-home>/secrets/enterprise.json` (`0600`) containing `{"url":"https://enterprise.example.com","token":"<your-user-token>"}`. When no local APNs `.p8` key is configured, the hub automatically delivers alerts through `POST /v1/push/send`.
+1. **On your desktop hub** nothing more is needed after `bp-ent-relay login` (section 4). **On the remote hub**, which has no browser, create `<vm-home>/secrets/enterprise.json` (`0600`) containing `{"url":"https://enterprise.example.com","token":"<your-user-token>"}`. When no local APNs `.p8` key is configured, the hub automatically delivers alerts through `POST /v1/push/send`.
 2. **On iPhone:** open **Settings → Notifications**, enter your Enterprise URL and user token under **Enterprise Push**, and tap **Sign in**. Your APNs device token is registered under your Enterprise account only (`GET /v1/push/devices`, strictly isolated per user).
 
 ## 6. Shared Settings Backup
