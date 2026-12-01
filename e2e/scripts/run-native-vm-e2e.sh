@@ -80,10 +80,18 @@ cat > "${ISOLATE_LAUNCHER}" <<'PY'
 import os
 import sys
 
-sep = sys.argv.index("--")
-allow = set(sys.argv[1:sep])
-cmd = sys.argv[sep + 1 :]
+args = sys.argv[1:]
+new_pgroup = False
+if args and args[0] == "--new-pgroup":
+    new_pgroup = True
+    args = args[1:]
+
+sep = args.index("--")
+allow = set(args[:sep])
+cmd = args[sep + 1 :]
 clean_env = {k: os.environ[k] for k in allow if k in os.environ}
+if new_pgroup:
+    os.setpgrp()
 os.execvpe(cmd[0], cmd, clean_env)
 PY
 chmod 0600 "${ISOLATE_LAUNCHER}"
@@ -156,18 +164,78 @@ psql_admin() {
 }
 
 API_PID=""
+PW_PID=""
+CLEANED_UP=0
+
+kill_pgroups() {
+  local pids=()
+  local pid
+  for pid in "$@"; do
+    if [[ -n "${pid}" ]]; then
+      pids+=("${pid}")
+    fi
+  done
+  if [[ "${#pids[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  for pid in "${pids[@]}"; do
+    kill -TERM -- -"${pid}" 2>/dev/null || true
+    kill -TERM "${pid}" 2>/dev/null || true
+  done
+
+  local still_alive=0
+  for _ in $(seq 1 50); do
+    still_alive=0
+    for pid in "${pids[@]}"; do
+      if kill -0 -- -"${pid}" 2>/dev/null || kill -0 "${pid}" 2>/dev/null; then
+        still_alive=1
+        break
+      fi
+    done
+    if [[ "${still_alive}" -eq 0 ]]; then
+      break
+    fi
+    sleep 0.1
+  done
+
+  if [[ "${still_alive}" -eq 1 ]]; then
+    for pid in "${pids[@]}"; do
+      kill -KILL -- -"${pid}" 2>/dev/null || true
+      kill -KILL "${pid}" 2>/dev/null || true
+    done
+  fi
+
+  for pid in "${pids[@]}"; do
+    wait "${pid}" 2>/dev/null || true
+  done
+}
+
 cleanup() {
   local rc=$?
-  set +e
-  if [[ -n "${API_PID}" ]] && kill -0 "${API_PID}" 2>/dev/null; then
-    kill "${API_PID}" 2>/dev/null
-    wait "${API_PID}" 2>/dev/null || true
+  trap '' INT TERM HUP
+  trap - EXIT
+  if [[ "${CLEANED_UP}" -eq 1 ]]; then
+    return
   fi
-  psql_admin "${PGDATABASE}" -v ON_ERROR_STOP=0 -q >/dev/null 2>&1 <<SQL
+  CLEANED_UP=1
+  set +e
+
+  kill_pgroups "${PW_PID}" "${API_PID}"
+
+  psql_admin "${PGDATABASE}" -v ON_ERROR_STOP=1 -q >/dev/null 2>&1 <<SQL
 SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${DB_NAME}' AND pid <> pg_backend_pid();
 DROP DATABASE IF EXISTS "${DB_NAME}";
 DROP ROLE IF EXISTS "${APP_ROLE_NAME}";
 SQL
+  local db_rc=$?
+  if [[ "${db_rc}" -ne 0 ]]; then
+    echo "error: failed to drop throwaway database ${DB_NAME} or role ${APP_ROLE_NAME}" >&2
+    if [[ "${rc}" -eq 0 ]]; then
+      rc=1
+    fi
+  fi
+
   if [[ $rc -ne 0 && -f "${TMP_DIR}/bp-ent-api.log" ]]; then
     echo "=== bp-ent-api log tail (on failure) ===" >&2
     sed -E 's/bpe_[a-z]_[A-Za-z0-9_=-]+/[REDACTED]/g' "${TMP_DIR}/bp-ent-api.log" | tail -n 80 >&2 || true
@@ -175,7 +243,16 @@ SQL
   rm -rf "${TMP_DIR}"
   exit "${rc}"
 }
-trap cleanup EXIT INT TERM
+
+on_signal() {
+  trap '' INT TERM HUP
+  exit "$((128 + $1))"
+}
+
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+trap 'on_signal 1' HUP
+trap cleanup EXIT
 
 # Create throwaway DB + per-run unprivileged login role inheriting bp_app (shared bp_app untouched).
 psql_admin "${PGDATABASE}" -v ON_ERROR_STOP=1 -q <<SQL
@@ -309,6 +386,7 @@ BP_LOG_FORMAT=text \
 BP_WEB_DIR="${WEB_DIST_DIR}" \
 RUST_LOG="${RUST_LOG_LEVEL}" \
 python3 "${ISOLATE_LAUNCHER}" \
+  --new-pgroup \
   PATH HOME TMPDIR DATABASE_URL BP_PUBLIC_ORIGIN BP_API_BASE_URL BP_INSECURE_COOKIES \
   BP_KEK BP_BOAT_CA_EPHEMERAL BP_RELAY_MTLS_ADDR BP_RELAY_MTLS_HOST BP_BIND \
   BP_HTTP_ALLOW_PRIVATE BP_LOG_FORMAT BP_WEB_DIR RUST_LOG -- \
@@ -368,4 +446,10 @@ BP_VM_AGENT_SCRIPT="${ROOT_DIR}/infra/boat/agent/boat-relay-agent.sh" \
 BP_E2E_TMP="${TMP_DIR}" \
 CHROME_PATH="${CUSTOM_CHROME_PATH}" \
 RUST_LOG="${CUSTOM_RUST_LOG}" \
-python3 "${ISOLATE_LAUNCHER}" "${PW_ALLOW[@]}" -- npx playwright test "${PW_ARGS[@]}"
+python3 "${ISOLATE_LAUNCHER}" --new-pgroup "${PW_ALLOW[@]}" -- npx playwright test "${PW_ARGS[@]}" &
+PW_PID=$!
+set +e
+wait "${PW_PID}"
+PW_RC=$?
+set -e
+exit "${PW_RC}"
