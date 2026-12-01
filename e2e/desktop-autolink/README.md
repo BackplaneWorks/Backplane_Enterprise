@@ -47,6 +47,9 @@ BP_HUB_BIN_AUTOLINK=/path/feature/backplane-hub \
 8. Sign-out: certificates revoked, row terminated, link process stopped, key and credentials deleted, bearer 401.
 9. Sign-in again: linked again as a new machine, one live row.
 10. Two people, two desktops: separate rows, each unreachable to the other.
-10a. An org admin unlinks a member's desktop: it stays unlinked (the hub does not link itself back).
+10a. Owner Unlink from the web sticks: no link-back in 15 s, a hub restart stays `unlinked` with zero link calls, and only the
+     owner's Reconnect links again.
+10b. Org admin Unlink of a member's desktop blocks that member (`unlinked_by_admin`): any device id, `relink`, Reconnect and
+     sign-out + sign-in all stay blocked until an admin calls `POST /v1/machines/desktop/allow`; only VmManage may; both audited.
 11. Sign-in revoked on the server: `auth_expired`, link stopped, no retry storm.
 12. No bearer, private key or secret in any log, argv or recorded path.

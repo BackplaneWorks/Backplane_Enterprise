@@ -716,18 +716,70 @@ async function phaseOn() {
     assert.equal((await myMachines(tokens.eng)).length, 1);
     ok('two people, two desktops: separate rows, each invisible and unreachable to the other');
 
-    // --- an org admin unlinks someone's desktop: it stays unlinked (the hub must not quietly link itself back) ---
-    const tAdmin = Date.now();
+    // --- Unlink sticks. Owner unlink (web): this device stays off until the owner asks to reconnect ---
+    const autolinkState = async (h) => (await h.view()).autolink?.state;
+    const liveOf = (email) => Number(sql(`SELECT count(*) FROM boat_vms WHERE kind = 'desktop' AND state <> 'terminated' AND assigned_user_id = '${ctx.userId(email)}';`));
+    const freshCsr = () => {
+      const d = fs.mkdtempSync(path.join(ctx.tmpDir, 'csr-'));
+      execFileSync('openssl', ['req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=e2e', '-keyout', path.join(d, 'k'), '-out', path.join(d, 'csr')], { stdio: 'ignore' });
+      return fs.readFileSync(path.join(d, 'csr'), 'utf8');
+    };
+    const a4 = await connected();
+    await online(a4.machineId);
+    const tOwner = Date.now();
+    const ownerUnlink = await call('POST', `/v1/machines/desktop/${a4.machineId}/unlink`, tokens.eng, {});
+    assert(ownerUnlink.status < 300, `owner unlink from the web: ${ownerUnlink.status} ${ownerUnlink.body}`);
+    await waitFor('hub shows unlinked', async () => (await autolinkState(hub)) === 'unlinked', { timeoutMs: 45_000 });
+    await waitFor('link process gone', () => hub.linkProcs().length === 0);
+    await sleep(15_000);
+    assert.equal(liveOf('eng@acme.test'), 0, 'an owner unlink does not link itself back');
+    assert(ctx.proxy.count(AUTOLINK_PATH, tOwner) <= 2, `no retry storm after an owner unlink: ${ctx.proxy.count(AUTOLINK_PATH, tOwner)} calls`);
+    await hub.stop();
+    const tRestart = Date.now();
+    await hub.start();
+    await sleep(SETTLE_MS);
+    assert.equal(await autolinkState(hub), 'unlinked', 'a restart keeps the desktop unlinked');
+    assert.equal(liveOf('eng@acme.test'), 0);
+    assert.equal(ctx.proxy.count(AUTOLINK_PATH, tRestart), 0, 'an unlinked desktop makes no link call at start');
+    const again = await hub.act('enterprise-autolink-reconnect');
+    assert.equal(again.ok, true, `enterprise-autolink-reconnect failed: ${JSON.stringify(again)}`);
+    const a5 = await connected();
+    await online(a5.machineId);
+    assert.equal(liveOf('eng@acme.test'), 1);
+    ok('owner Unlink from the web sticks (15s, hub restart, zero link calls) until the owner presses Reconnect');
+
+    // --- Admin unlink of a member's desktop: the member cannot link any desktop until an admin allows it again ---
+    const libId = ctx.userId('lib@acme.test');
+    assert.equal((await call('POST', '/v1/machines/desktop/allow', tokens.eng, { userId: libId })).status, 403, 'only VmManage may lift a block');
     const adminUnlink = await call('POST', `/v1/machines/desktop/${b1.machineId}/unlink`, tokens.admin, {});
     assert(adminUnlink.status < 300, `org admin unlink: ${adminUnlink.status} ${adminUnlink.body}`);
-    await waitFor('the admin-unlinked machine is terminated', () => sql(`SELECT state FROM boat_vms WHERE id = '${b1.machineId}';`) === 'terminated');
-    await sleep(20_000);
-    const libLive = sql(`SELECT count(*) FROM boat_vms WHERE kind = 'desktop' AND state <> 'terminated' AND assigned_user_id = '${ctx.userId('lib@acme.test')}';`);
-    const bState = (await hubB.view()).autolink?.state;
-    assert.equal(libLive, '0', `20s after an admin unlink the desktop linked itself back (hub state "${bState}", ${ctx.proxy.count(AUTOLINK_PATH, tAdmin)} link calls)`);
-    assert.notEqual(bState, 'connected');
+    await waitFor('hub B shows unlinked_by_admin', async () => (await autolinkState(hubB)) === 'unlinked_by_admin', { timeoutMs: 45_000 });
+    await sleep(15_000);
+    assert.equal(liveOf('lib@acme.test'), 0, 'an admin unlink does not link itself back');
+    const blockedReason = async (body) => {
+      const res = await call('POST', '/v1/machines/desktop/link', tokens.lib, body);
+      assert.equal(res.status, 409, `blocked member linking: ${res.status} ${res.body}`);
+      return JSON.parse(res.body).error?.reason;
+    };
+    assert.equal(await blockedReason({ deviceId: 'e2e-other-device-0123456789', name: 'other', csrPem: freshCsr() }), 'unlinked_by_admin', 'the block covers any device of the member');
+    assert.equal(await blockedReason({ deviceId: 'e2e-other-device-0123456789', name: 'other', csrPem: freshCsr(), relink: true }), 'unlinked_by_admin', 'relink does not clear an admin block');
+    await hubB.act('enterprise-autolink-reconnect');
+    await sleep(5000);
+    assert.equal(await autolinkState(hubB), 'unlinked_by_admin', 'Reconnect cannot get past an admin block');
+    const outB = await hubB.act('enterprise-logout');
+    assert.equal(outB.ok, true);
+    await hubB.signIn('lib@acme.test'); // a fresh device id
+    await waitFor('hub B blocked after signing in again', async () => (await autolinkState(hubB)) === 'unlinked_by_admin', { timeoutMs: 45_000 });
+    assert.equal(liveOf('lib@acme.test'), 0, 'signing out and in does not get past an admin block');
+    assert.equal(liveOf('eng@acme.test'), 1, "another member's link is untouched");
+    const allow = await call('POST', '/v1/machines/desktop/allow', tokens.admin, { userId: libId });
+    assert(allow.status < 300, `admin allow: ${allow.status} ${allow.body}`);
+    await hubB.act('enterprise-autolink-reconnect');
+    const b2 = await connected(hubB);
+    await online(b2.machineId, tokens.lib);
+    assert(Number(sql("SELECT count(*) FROM audit_log WHERE action IN ('desktop_machine.blocked', 'desktop_machine.allowed');")) >= 2, 'block and allow are audited');
     await hubB.stop();
-    ok(`org admin unlink sticks: no live row 20s later, hub shows "${bState}"`);
+    ok('org admin Unlink blocks the member (any device, relink, Reconnect, sign-out + sign-in) until an admin allows it; both audited');
 
     // --- the server takes the session away: clean stop, no storm ---
     sql(`UPDATE auth_tokens SET revoked_at = now() WHERE user_id = '${engId}' AND revoked_at IS NULL;`);
@@ -738,7 +790,7 @@ async function phaseOn() {
     await sleep(15_000);
     const s1 = ctx.proxy.count(AUTOLINK_PATH, quietFrom);
     assert(s1 <= 1, `after auth_expired the hub keeps calling link: ${s1} requests in 15s`);
-    const r = await call('GET', `/v1/vms/${a3.machineId}`, tokens.admin);
+    const r = await call('GET', `/v1/vms/${a5.machineId}`, tokens.admin);
     assert(r.status === 404 || JSON.parse(r.body).tunnelState !== 'connected_mtls', 'a machine whose owner lost the session is not online');
     ok('bearer revoked on the server -> "auth_expired", link stopped, no retry storm');
     await hub.stop();
