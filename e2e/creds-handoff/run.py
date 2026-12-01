@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""Real end-to-end run of sign-in and credential handoff to a remote hub (VM).
+
+No Docker, nothing mocked on the path under test: a native bp-ent-api (API +
+mTLS listener) on a throwaway Postgres database, the real VM agent script for
+certificate enrollment, and the real `bp-ent-relay` binary for
+`login` / `status` / `logout` and `vm-secrets-sync`.
+
+  1. `bp-ent-relay login`: the PKCE loopback sign-in writes
+     <home>/secrets/enterprise.json (0600); `status` and `logout` work from it.
+     (The identity provider's half is stood in for by issuing the one-time
+     desktop code the server would issue after it; everything else is real.)
+  2. The person stores a secret, grants it to their VM, and the VM fetches it
+     over its own mTLS certificate into <home>/secrets/api.env + provider env.
+  3. Rotation reaches the VM; revocation removes it; another VM's certificate
+     gets nothing; a revoked certificate is refused.
+  4. No secret value appears in the API log, the audit log, any argv, or the
+     command's output.
+  5. Optional (BP_E2E_AGENT_TOKEN set): the handed-off credential runs a real
+     agent turn on the "VM" (`claude -p`), proving it authenticates.
+
+Needs BP_TEST_ADMIN_DATABASE_URL (a Postgres superuser URL). Prints only
+PASS/FAIL lines; never a token or secret value.
+"""
+import hashlib, json, os, re, secrets, shutil, signal, socket, stat, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+ADMIN_PG = os.environ.get("BP_TEST_ADMIN_DATABASE_URL", "postgres://postgres:sup3r@127.0.0.1:55432/postgres")
+
+
+def find(name, *cands):
+    for c in cands:
+        if c and os.access(c, os.X_OK):
+            return c
+    p = shutil.which(name)
+    if p:
+        return p
+    sys.exit(f"error: {name} not found")
+
+
+API = find("bp-ent-api", os.environ.get("BP_API_BIN"), f"{ROOT}/target/debug/bp-ent-api")
+RELAY = find("bp-ent-relay", os.environ.get("BP_RELAY_BIN"), f"{ROOT}/target/debug/bp-ent-relay")
+PSQL = find("psql", os.environ.get("PSQL_BIN"), "/tmp/bpe-pg/venv/lib/python3.12/site-packages/pgserver/pginstall/bin/psql")
+AGENT = f"{ROOT}/infra/boat/agent/boat-relay-agent.sh"
+
+TMP = tempfile.mkdtemp(prefix="bp-creds-e2e.")
+os.chmod(TMP, 0o700)
+DB = "bp_creds_e2e_" + uuid.uuid4().hex[:10]
+APP_PW = secrets.token_hex(24)
+CANARIES = []  # every secret value used; none may leak
+procs = []
+passed = 0
+
+
+def ok(msg):
+    global passed
+    passed += 1
+    print(f"PASS {msg}", flush=True)
+
+
+def check(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+    ok(msg)
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def psql(url, sql):
+    r = subprocess.run([PSQL, url, "-v", "ON_ERROR_STOP=1", "-qAt"], input=sql, text=True, capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError("psql failed: " + r.stderr[-400:])
+    return r.stdout.strip()
+
+
+u = urllib.parse.urlparse(ADMIN_PG)
+hostport = f"{u.hostname}:{u.port}" if u.port else u.hostname
+ADMIN_DB = urllib.parse.urlunparse(u._replace(path=f"/{DB}"))
+APP_DB = urllib.parse.urlunparse(u._replace(netloc=f"bp_app:{APP_PW}@{hostport}", path=f"/{DB}"))
+API_PORT, MTLS_PORT = free_port(), free_port()
+ORIGIN = f"http://127.0.0.1:{API_PORT}"
+MTLS_API = f"https://127.0.0.1:{MTLS_PORT}"
+
+ENV = dict(os.environ)
+ENV.update({
+    "DATABASE_ADMIN_URL": ADMIN_DB, "DATABASE_URL": APP_DB, "BP_APP_DB_PASSWORD": APP_PW,
+    "BP_PUBLIC_ORIGIN": ORIGIN, "BP_API_BASE_URL": ORIGIN, "BP_INSECURE_COOKIES": "1",
+    "BP_KEK": "v1:" + __import__("base64").b64encode(secrets.token_bytes(32)).decode(),
+    "BP_BOAT_CA_EPHEMERAL": "1", "BP_RELAY_MTLS_ADDR": f"127.0.0.1:{MTLS_PORT}", "BP_RELAY_MTLS_HOST": "localhost,127.0.0.1",
+    "BP_BIND": f"127.0.0.1:{API_PORT}", "BP_HTTP_ALLOW_PRIVATE": "1", "BP_LOG_FORMAT": "text", "RUST_LOG": "debug", "DISPLAY": "",
+})
+ENV.pop("BACKPLANE_HOME", None)
+
+
+def api(method, path, token=None, body=None):
+    req = urllib.request.Request(ORIGIN + path, method=method, data=None if body is None else json.dumps(body).encode())
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, None
+
+
+def run(cmd, env=None, timeout=60, **kw):
+    return subprocess.run(cmd, env=env or ENV, capture_output=True, text=True, timeout=timeout, **kw)
+
+
+def mode(path):
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def cleanup():
+    for p in procs:
+        if p.poll() is None:
+            p.send_signal(signal.SIGTERM)
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                p.kill()
+    try:
+        psql(ADMIN_PG, f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{DB}' AND pid <> pg_backend_pid();")
+        psql(ADMIN_PG, f'DROP DATABASE IF EXISTS "{DB}";')
+    except Exception:
+        pass
+    shutil.rmtree(TMP, ignore_errors=True)
+
+
+def enroll(vm_id, admin_tok, name):
+    """A real certificate for the VM, through the VM agent script's CSR enrollment."""
+    st, r = api("POST", f"/v1/vms/{vm_id}/wake", admin_tok)
+    assert st == 200, f"wake {st}"
+    st, r = api("POST", f"/v1/vms/{vm_id}/enroll", admin_tok, {})
+    assert st == 200, f"enroll token {st} {r}"
+    certs = os.path.join(TMP, name, "certs")
+    os.makedirs(certs, mode=0o700)
+    e = dict(ENV, BOAT_CONFIG_FILE="/nonexistent", ENROLLMENT_TOKEN=r["enrollmentToken"], RELAY_API_URL=ORIGIN, VM_ID=vm_id,
+             CERT_DIR=certs, RELAY_MTLS_URL=f"wss://127.0.0.1:{MTLS_PORT}/v1/relay/boat/connect")
+    out = run(["bash", AGENT, "enroll"], env=e)
+    assert out.returncode == 0, "agent enroll failed: " + out.stderr[-300:]
+    return certs
+
+
+def sync(home, certs, provider_env=None, expect=0):
+    cmd = [RELAY, "vm-secrets-sync", "--api-url", MTLS_API, "--ca-cert", f"{certs}/ca.pem", "--client-cert", f"{certs}/device.crt",
+           "--client-key", f"{certs}/device.key", "--home", home, "--exit-on-provider-change"]
+    if provider_env:
+        cmd += ["--provider-env", provider_env]
+    out = run(cmd)
+    OUTPUTS.append(out.stdout + out.stderr)
+    assert out.returncode == expect, f"vm-secrets-sync exit {out.returncode} (wanted {expect}): {out.stderr[-300:]}"
+    return out
+
+
+OUTPUTS = []
+
+
+def main():
+    psql(ADMIN_PG, f"""SELECT pg_advisory_lock(7262696573656374);
+DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'bp_app') THEN CREATE ROLE bp_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; END IF; END $$;
+ALTER ROLE bp_app WITH LOGIN PASSWORD '{APP_PW}';
+SELECT pg_advisory_unlock(7262696573656374);
+CREATE DATABASE "{DB}";""")
+    for args in (["migrate"], ["tenant", "create", "--name", "Acme Hardware", "--slug", "acme", "--admin-email", "admin@acme.test"]):
+        r = run([API] + args)
+        assert r.returncode == 0, f"bp-ent-api {args[0]} failed: {r.stderr[-300:]}"
+    psql(ADMIN_DB, """INSERT INTO users (id, tenant_id, email, name, role, status)
+SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES ('ann@acme.test'), ('bob@acme.test')) v(e) WHERE slug = 'acme';""")
+    tok = {}
+    for who in ("admin", "ann", "bob"):
+        r = run([API, "token", "issue", "--slug", "acme", "--email", f"{who}@acme.test", "--name", "e2e", "--ttl-days", "1", "--activate"])
+        assert r.returncode == 0, "token issue failed"
+        tok[who] = r.stdout.strip()
+    log = open(os.path.join(TMP, "api.log"), "w")
+    procs.append(subprocess.Popen([API, "serve"], env=ENV, stdout=log, stderr=subprocess.STDOUT))
+    for _ in range(120):
+        try:
+            if urllib.request.urlopen(ORIGIN + "/readyz", timeout=2).status == 200:
+                break
+        except Exception:
+            time.sleep(0.25)
+    else:
+        raise RuntimeError("bp-ent-api did not come up")
+    st, me = api("GET", "/v1/me", tok["ann"])
+    ann_id, tenant_id = me["userId"], me["tenantId"]
+    st, bob_me = api("GET", "/v1/me", tok["bob"])
+
+    # ---------------------------------------------------------- 1. sign-in
+    desk = os.path.join(TMP, "desktop-home")
+    os.makedirs(desk)
+    p = subprocess.Popen([RELAY, "login", "--url", ORIGIN, "--org", "acme", "--home", desk, "--no-browser", "--device-name", "E2E laptop"],
+                         env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    procs.append(p)
+    link = None
+    deadline = time.time() + 20
+    err_seen = ""
+    while time.time() < deadline and not link:
+        line = p.stderr.readline()
+        err_seen += line
+        m = re.search(r"(http://127\.0\.0\.1:\d+/v1/auth/oauth/start\?\S+)", line)
+        if m:
+            link = m.group(1)
+    assert link, "login printed no sign-in link"
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+    check(q["org"] == ["acme"] and re.fullmatch(r"http://127\.0\.0\.1:\d+/callback", q["desktopRedirect"][0]) and len(q["desktopChallenge"][0]) == 43,
+          "login prints a sign-in link carrying a loopback redirect and an S256 challenge")
+    # The identity provider's half: the server issues a one-time desktop code bound to the challenge.
+    code = f"{uuid.UUID(tenant_id).hex}.{secrets.token_urlsafe(32)}"
+    psql(ADMIN_DB, f"INSERT INTO desktop_codes (tenant_id, code_hash, user_id, challenge, expires_at) VALUES ('{tenant_id}', decode('{hashlib.sha256(code.encode()).hexdigest()}', 'hex'), '{ann_id}', '{q['desktopChallenge'][0]}', now() + interval '2 minutes');")
+    page = urllib.request.urlopen(q["desktopRedirect"][0] + "?code=" + urllib.parse.quote(code), timeout=10).read().decode()
+    out, err = p.communicate(timeout=30)
+    OUTPUTS.append(out + err_seen + err)
+    check(p.returncode == 0 and "Signed in to Acme Hardware as ann@acme.test" in out, "login finishes and says who signed in")
+    check("signed in" in page and code not in page, "the browser lands on a plain 'signed in' page")
+    ent = os.path.join(desk, "secrets", "enterprise.json")
+    doc = json.load(open(ent))
+    CANARIES.append(doc["token"])
+    check(doc["url"] == ORIGIN and doc["token"].startswith("bpe_") and mode(ent) == 0o600 and mode(os.path.dirname(ent)) == 0o700,
+          "enterprise.json holds the server and a token, owner-only (0600 in 0700)")
+    st, me2 = api("GET", "/v1/me", doc["token"])
+    check(st == 200 and me2["email"] == "ann@acme.test" and me2["authKind"] != "session", "the stored token is ann's desktop token and works")
+    st, _ = api("POST", "/v1/auth/desktop/token", None, {"code": code, "codeVerifier": "x" * 43})
+    check(st == 401, "the one-time code is spent")
+
+    # ------------------------------------------------- 2. the VM and its certificate
+    st, vm = api("POST", "/v1/vms", tok["admin"], {"name": "ann-hub", "assignedUserId": ann_id})
+    assert st in (200, 201), f"create vm {st} {vm}"
+    st, vm_b = api("POST", "/v1/vms", tok["admin"], {"name": "bob-hub", "assignedUserId": bob_me["userId"]})
+    assert st in (200, 201)
+    r = run([RELAY, "status", "--home", desk])
+    OUTPUTS.append(r.stdout + r.stderr)
+    check(r.returncode == 0 and "ann@acme.test" in r.stdout and "Remote hub ann-hub" in r.stdout and "bob-hub" not in r.stdout,
+          "status shows the account and only ann's remote hub")
+    certs = enroll(vm["id"], tok["admin"], "vm-a")
+    certs_b = enroll(vm_b["id"], tok["admin"], "vm-b")
+    ok("both VMs enrolled real mTLS certificates through the agent script")
+    home = os.path.join(TMP, "vm-a", "home")
+    home_b = os.path.join(TMP, "vm-b", "home")
+    prov = os.path.join(TMP, "vm-a", "provider.env")
+    os.makedirs(os.path.join(home, "secrets"), mode=0o700)
+    with open(os.path.join(home, "secrets", "api.env"), "w") as f:
+        f.write("MY_OWN='typed-on-the-vm'\n")
+
+    out = sync(home, certs, prov)
+    check("0 credential(s)" in out.stdout and not os.path.exists(prov), "before any grant the VM gets nothing")
+
+    # ---------------------------------------------------- 3. hand over, with the desktop's token
+    desk_tok = doc["token"]
+    agent_token = os.environ.get("BP_E2E_AGENT_TOKEN", "")
+    v_claude = agent_token or ("sk-ant-oat01-e2e-" + secrets.token_hex(12))
+    v_dk1, v_dk2, v_bob = "dk-e2e-" + secrets.token_hex(12), "dk-e2e-rotated-" + secrets.token_hex(12), "ghp-bob-" + secrets.token_hex(12)
+    CANARIES.extend([v_claude, v_dk1, v_dk2, v_bob])
+    ids = {}
+    for name, val in (("claude-code-oauth-token", v_claude), ("digikey-api-key", v_dk1)):
+        st, r = api("POST", "/v1/vault/secrets", desk_tok, {"scope": "user", "name": name, "value": val})
+        assert st == 201, f"create secret {st}"
+        ids[name] = r["id"]
+        st, _ = api("PUT", f"/v1/vms/{vm['id']}/secrets/{r['id']}", desk_tok)
+        assert st == 204, f"grant {st}"
+    st, r = api("POST", "/v1/vault/secrets", tok["bob"], {"scope": "user", "name": "gh-token", "value": v_bob})
+    st2, _ = api("PUT", f"/v1/vms/{vm_b['id']}/secrets/{r['id']}", tok["bob"])
+    assert st == 201 and st2 == 204
+    st, _ = api("PUT", f"/v1/vms/{vm['id']}/secrets/{r['id']}", tok["bob"])
+    check(st == 404, "bob cannot hand anything to ann's VM")
+    st, _ = api("PUT", f"/v1/vms/{vm['id']}/secrets/{r['id']}", desk_tok)
+    check(st == 404, "ann cannot hand over bob's secret")
+    st, grants = api("GET", f"/v1/vms/{vm['id']}/secrets", desk_tok)
+    check(st == 200 and sorted((g["envName"], g["status"]) for g in grants) == [("CLAUDE_CODE_OAUTH_TOKEN", "pending"), ("DIGIKEY_API_KEY", "pending")] and all(c not in json.dumps(grants) for c in CANARIES),
+          "grants list as pending, with no value")
+
+    out = sync(home, certs, prov, expect=10)
+    api_env = open(os.path.join(home, "secrets", "api.env")).read()
+    check(f"CLAUDE_CODE_OAUTH_TOKEN='{v_claude}'" in api_env and f"DIGIKEY_API_KEY='{v_dk1}'" in api_env and "MY_OWN='typed-on-the-vm'" in api_env,
+          "the VM's api.env holds both credentials and keeps the key typed on the VM")
+    check(open(prov).read() == f"CLAUDE_CODE_OAUTH_TOKEN='{v_claude}'\n" and mode(prov) == 0o600 and mode(os.path.join(home, "secrets", "api.env")) == 0o600,
+          "the agent sign-in variable (only) is in the provider env, owner-only; exit code 10 asks for a hub restart")
+    st, grants = api("GET", f"/v1/vms/{vm['id']}/secrets", desk_tok)
+    check(all(g["status"] == "delivered" for g in grants), "the grants now show as delivered")
+    out = sync(home, certs, prov)
+    check("0 new, 0 updated, 0 removed" in out.stdout, "a second sync changes nothing")
+
+    out = sync(home_b, certs_b)
+    b_env = open(os.path.join(home_b, "secrets", "api.env")).read()
+    check(b_env == f"GH_TOKEN='{v_bob}'\n", "bob's VM gets bob's credential and none of ann's")
+    # ann's certificate, asked at the wrong home: still only ann's.
+    cross = os.path.join(TMP, "cross-home")
+    sync(cross, certs)
+    check(v_bob not in open(os.path.join(cross, "secrets", "api.env")).read(), "ann's certificate never yields bob's credential")
+
+    # ---------------------------------------------------------------- rotate
+    st, _ = api("PATCH", f"/v1/vault/secrets/{ids['digikey-api-key']}", desk_tok, {"value": v_dk2})
+    assert st == 200, f"rotate {st}"
+    out = sync(home, certs, prov)
+    api_env = open(os.path.join(home, "secrets", "api.env")).read()
+    check(f"DIGIKEY_API_KEY='{v_dk2}'" in api_env and v_dk1 not in api_env and "1 updated" in out.stdout, "a rotated value reaches the VM (no hub restart asked: not a sign-in variable)")
+
+    # ------------------------------------------------- 5. a real agent turn (optional)
+    if agent_token:
+        if shutil.which("claude"):
+            agent_home = os.path.join(TMP, "agent-home")
+            os.makedirs(agent_home)
+            e = {"PATH": os.environ["PATH"], "HOME": agent_home, "CLAUDE_CONFIG_DIR": os.path.join(agent_home, ".claude")}
+            r = subprocess.run(["bash", "-c", f"set -a; . '{prov}'; set +a; exec claude -p 'Reply with exactly: HANDOFF-OK' --model haiku"],
+                               env=e, capture_output=True, text=True, timeout=180, cwd=agent_home)
+            OUTPUTS.append(r.stdout + r.stderr)
+            check(r.returncode == 0 and "HANDOFF-OK" in r.stdout, "a real agent turn runs on the VM with only the handed-off credential")
+        else:
+            print("SKIP real agent turn: claude CLI not installed", flush=True)
+    else:
+        print("SKIP real agent turn: BP_E2E_AGENT_TOKEN not set", flush=True)
+
+    # ---------------------------------------------------------------- revoke
+    st, _ = api("DELETE", f"/v1/vms/{vm['id']}/secrets/{ids['claude-code-oauth-token']}", desk_tok)
+    assert st == 204
+    out = sync(home, certs, prov, expect=10)
+    api_env = open(os.path.join(home, "secrets", "api.env")).read()
+    check("CLAUDE_CODE_OAUTH_TOKEN" not in api_env and not os.path.exists(prov) and "DIGIKEY_API_KEY" in api_env and "MY_OWN" in api_env,
+          "a revoked credential is removed from the VM at the next sync")
+    st, r = api("POST", f"/v1/vms/{vm['id']}/cert/revoke", tok["admin"], {})
+    assert st == 200, f"cert revoke {st}"
+    out = sync(home, certs, prov, expect=1)
+    check("certificate" in out.stderr and "DIGIKEY_API_KEY" in open(os.path.join(home, "secrets", "api.env")).read(),
+          "a VM whose certificate was revoked is refused, and says why")
+
+    # ---------------------------------------------------------------- logout
+    r = run([RELAY, "logout", "--home", desk])
+    OUTPUTS.append(r.stdout + r.stderr)
+    st, _ = api("GET", "/v1/me", desk_tok)
+    check(r.returncode == 0 and "revoked" in r.stdout and st == 401 and "token" not in json.load(open(ent)), "logout revokes the token on the server and forgets it")
+    r = run([RELAY, "connect", "--home", desk])
+    check(r.returncode != 0 and "login" in r.stderr, "connect without a sign-in says to log in")
+
+    # ------------------------------------------------------------ 4. no leaks
+    log.flush()
+    api_log = open(os.path.join(TMP, "api.log")).read()
+    audit = psql(ADMIN_DB, "SELECT coalesce(string_agg(action || ' ' || details::text, E'\\n'), '') FROM audit_log;")
+    stored = psql(ADMIN_DB, "SELECT coalesce(string_agg(encode(value_enc, 'escape'), ''), '') FROM vault_secrets;")
+    grants_tbl = psql(ADMIN_DB, "SELECT coalesce(string_agg(g::text, ''), '') FROM vm_secret_grants g;")
+    everything = api_log + audit + stored + grants_tbl + "".join(OUTPUTS)
+    leaked = [i for i, c in enumerate(CANARIES) if c and c in everything]
+    check(not leaked, "no token or secret value in the API log (debug level), the audit log, the database at rest, or any command output")
+    check(audit.count("vault.secret_revealed") >= 4 and "vm_sync" in audit and "vault.secret_granted_to_vm" in audit and "vault.secret_revoked_from_vm" in audit,
+          "every handoff, disclosure and revocation is in the audit log")
+
+
+try:
+    main()
+    print(f"\nALL {passed} CHECKS PASSED", flush=True)
+    code = 0
+except Exception as e:  # noqa: BLE001
+    msg = str(e)
+    for c in CANARIES:
+        if c:
+            msg = msg.replace(c, "[redacted]")
+    print(f"FAIL {type(e).__name__}: {msg}", flush=True)
+    try:
+        tail = open(os.path.join(TMP, "api.log")).read()[-3000:]
+        for c in CANARIES:
+            if c:
+                tail = tail.replace(c, "[redacted]")
+        print("--- api log tail ---\n" + tail, flush=True)
+    except Exception:
+        pass
+    code = 1
+finally:
+    cleanup()
+sys.exit(code)
