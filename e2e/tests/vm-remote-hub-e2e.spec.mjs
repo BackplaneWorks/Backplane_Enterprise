@@ -147,6 +147,189 @@ async function mtlsJsonPost(urlStr, { caPem, certPem, keyPem, body }) {
   });
 }
 
+const CBOR_KEYS = [
+  '$', 't', 'id', 'm', 'p', 'ok', 'error', 'items', 'thread', 'msg', 'role', 'text', 'at', 'state',
+  'project', 'title', 'kind', 'summary', 'tone', 'act', 'session', 'model', 'provider', 'runtime',
+  'interaction', 'since', 'seq', 'version', 'info', 'path', 'value', 'key', 'task', 'parent', 'child',
+  'depth', 'branch', 'env', 'worktree', 'root', 'pinned', 'settled', 'name', 'result', 'content',
+  'type', 'cid', 'count', 'manual', 'archived',
+];
+
+const CBOR_WORDS = [
+  'MessagePosted', 'TurnChanged', 'ActivityLogged', 'changes', 'delta', 'reply', 'user', 'assistant',
+  'running', 'completed', 'idle', 'info', 'tool', 'error', 'log', 'update', 'view', 'hello', 'system',
+  'interrupted', 'failed', 'PendingChanged', 'ThreadSettled', 'ThreadUnsettled', 'ProjectCreated',
+  'ProjectRemoved', 'ThreadCreated', 'ThreadRenamed', 'ThreadArchived', 'ThreadPinned',
+  'ThreadDeleted', 'WorktreeSet', 'SessionSet', 'ModesSet', 'TaskDelegated', 'TaskStateSet',
+  'TaskDelivered', 'SettingSet', 'local', 'worktree', 'approval-required', 'auto-accept-edits',
+  'auto', 'full-access', 'default', 'plan', 'queued', 'done', 'cancelled', 'AskOpened', 'AskClosed',
+  'device.register', 'device.drop', 'DeviceRegistered', 'DeviceDropped', 'ios', 'android', 'alert',
+  'activity', 'sandbox', 'production',
+];
+
+function decodeHubCbor(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const utf8 = new TextDecoder('utf-8', { fatal: true });
+  let at = 0;
+
+  function byte() {
+    if (at >= bytes.length) throw new Error('truncated CBOR');
+    return bytes[at++];
+  }
+
+  function arg(ai) {
+    if (ai < 24) return ai;
+    if (ai === 24) return byte();
+    if (ai === 25) {
+      if (at + 2 > bytes.length) throw new Error('truncated CBOR u16');
+      const v = view.getUint16(at, false);
+      at += 2;
+      return v;
+    }
+    if (ai === 26) {
+      if (at + 4 > bytes.length) throw new Error('truncated CBOR u32');
+      const v = view.getUint32(at, false);
+      at += 4;
+      return v;
+    }
+    if (ai === 27) {
+      if (at + 8 > bytes.length) throw new Error('truncated CBOR u64');
+      const v = view.getBigUint64(at, false);
+      at += 8;
+      return v;
+    }
+    throw new Error(`unsupported CBOR width ${ai}`);
+  }
+
+  function item() {
+    const h = byte();
+    const major = h >> 5;
+    const ai = h & 31;
+    if (major === 7) {
+      if (ai === 20) return false;
+      if (ai === 21) return true;
+      if (ai === 22) return null;
+      throw new Error(`unsupported CBOR scalar ${ai}`);
+    }
+    if (major === 6) {
+      const v = item();
+      if (ai === 6) {
+        const idx = typeof v === 'bigint' ? Number(v) : v;
+        if (typeof idx !== 'number' || !(idx in CBOR_WORDS)) throw new Error(`unknown CBOR word ${v}`);
+        return CBOR_WORDS[idx];
+      }
+      if (ai === 7) {
+        const num = Number(v);
+        if (!Number.isFinite(num)) throw new Error(`bad CBOR tag-7 number ${v}`);
+        return num;
+      }
+      throw new Error(`unknown CBOR tag ${ai}`);
+    }
+    const rawN = arg(ai);
+    const n = typeof rawN === 'bigint' ? Number(rawN) : rawN;
+    if (major === 0) return typeof rawN === 'bigint' && rawN <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(rawN) : rawN;
+    if (major === 1) {
+      if (typeof rawN === 'bigint') return Number(-1n - rawN);
+      return -1 - rawN;
+    }
+    if (major === 2) {
+      const slice = bytes.subarray(at, at + n);
+      if (slice.length !== n) throw new Error('truncated CBOR bytes');
+      at += n;
+      return slice;
+    }
+    if (major === 3) {
+      const slice = bytes.subarray(at, at + n);
+      if (slice.length !== n) throw new Error('truncated CBOR text');
+      at += n;
+      return utf8.decode(slice);
+    }
+    if (major === 4) {
+      const out = [];
+      for (let i = 0; i < n; i++) out.push(item());
+      return out;
+    }
+    if (major === 5) {
+      const out = {};
+      for (let i = 0; i < n; i++) {
+        const rawK = item();
+        let k;
+        if (typeof rawK === 'string') {
+          k = rawK;
+        } else if (typeof rawK === 'number' || typeof rawK === 'bigint') {
+          const idx = Number(rawK);
+          if (!(idx in CBOR_KEYS)) throw new Error(`unknown CBOR key ${rawK}`);
+          k = CBOR_KEYS[idx];
+        } else {
+          throw new Error(`bad CBOR map key type ${typeof rawK}`);
+        }
+        out[k] = item();
+      }
+      return out;
+    }
+    throw new Error(`unsupported CBOR major type ${major}`);
+  }
+
+  const val = item();
+  if (at !== bytes.length) throw new Error('trailing CBOR bytes');
+  return val;
+}
+
+let hubRpcSeq = 100;
+
+async function hubRpc(port, hubHome, method, params = {}, timeoutMs = 15_000) {
+  const tokPath = path.join(hubHome, 'token');
+  const deadline = Date.now() + timeoutMs;
+  while (!fs.existsSync(tokPath) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const hubToken = fs.readFileSync(tokPath, 'utf8').trim();
+  const wsUrl = `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(hubToken)}`;
+  const reqId = ++hubRpcSeq;
+
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+    const timer = setTimeout(() => {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      reject(new Error(`hubRpc(${method}) timed out`));
+    }, timeoutMs);
+
+    ws.addEventListener('open', () => {
+      ws.send(JSON.stringify({ id: reqId, m: method, p: params }));
+    });
+    ws.addEventListener('message', (ev) => {
+      try {
+        const msg =
+          typeof ev.data === 'string'
+            ? JSON.parse(ev.data)
+            : decodeHubCbor(new Uint8Array(ev.data));
+        if (msg && msg.t === 'reply' && Number(msg.id) === reqId) {
+          clearTimeout(timer);
+          ws.close();
+          resolve(msg);
+        }
+      } catch (err) {
+        clearTimeout(timer);
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        reject(new Error(`hubRpc(${method}) decode error: ${err?.message || err}`));
+      }
+    });
+    ws.addEventListener('error', (err) => {
+      clearTimeout(timer);
+      reject(new Error(`hubRpc(${method}) websocket error: ${err?.message || err}`));
+    });
+  });
+}
+
 test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
   test.beforeAll(() => {
     expect(ADMIN_TOKEN, 'BP_ADMIN_TOKEN must be set').toBeTruthy();
@@ -827,6 +1010,225 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
       await apiFetch(`/v1/vms/${vmId}`, { token: ADMIN_TOKEN, method: 'DELETE' });
       await apiFetch(`/v1/vault/secrets/${secId}`, { token: ADMIN_TOKEN, method: 'DELETE' });
+    }
+  });
+
+  test('Cross-repo Backplane Hub enterprise.json settings backup/restore and zero-flag bp-ent-relay connect', async () => {
+    test.setTimeout(90_000);
+    const runDir = fs.mkdtempSync(path.join(E2E_TMP, 'hub-ent-'));
+    const procs = [];
+    let vmId = '';
+
+    const writeEnterpriseJson = (homeDir, url, token) => {
+      const secDir = path.join(homeDir, 'secrets');
+      fs.mkdirSync(secDir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(secDir, 0o700);
+      const entPath = path.join(secDir, 'enterprise.json');
+      fs.writeFileSync(entPath, JSON.stringify({ url, token }), { mode: 0o600 });
+      fs.chmodSync(entPath, 0o600);
+      return entPath;
+    };
+
+    try {
+      expect((await apiFetch('/v1/me/settings-backup', { token: ADMIN_TOKEN, method: 'DELETE' })).status).toBe(204);
+
+      // 1. Hub #1 writes ui.theme="dark" and backs up via <home>/secrets/enterprise.json
+      const hubHome1 = path.join(runDir, 'hub-1');
+      fs.mkdirSync(hubHome1, { recursive: true, mode: 0o700 });
+      writeEnterpriseJson(hubHome1, BASE_URL, ADMIN_TOKEN);
+      const hubPort1 = await getFreePort();
+      const hubProc1 = spawnProc(
+        HUB_BIN,
+        ['--home', hubHome1, '--port', String(hubPort1), '--host', '127.0.0.1', '--no-tailscale', '--foreground'],
+        { homeDir: hubHome1, logPath: path.join(runDir, 'hub-1.log') },
+      );
+      procs.push(hubProc1);
+      await waitForHttp(`http://127.0.0.1:${hubPort1}/healthz`);
+
+      const setRep = await hubRpc(hubPort1, hubHome1, 'setting.set', { key: 'ui.theme', value: 'dark' });
+      expect(setRep.ok, `setting.set failed: ${JSON.stringify(setRep)}`).toBe(true);
+
+      const backupNow1 = await hubRpc(hubPort1, hubHome1, 'settings.backup', { op: 'now' });
+      expect(backupNow1.ok, `settings.backup now failed: ${JSON.stringify(backupNow1)}`).toBe(true);
+      expect(backupNow1.result.sent).toBeGreaterThanOrEqual(1);
+
+      const serverBackup = await apiFetch('/v1/me/settings-backup', { token: ADMIN_TOKEN });
+      expect(serverBackup.status).toBe(200);
+      expect(serverBackup.json.entries['ui.theme']?.value).toBe('dark');
+
+      // 2. Fresh Hub #2 with same enterprise.json restores ui.theme="dark" from Enterprise
+      const hubHome2 = path.join(runDir, 'hub-2');
+      fs.mkdirSync(hubHome2, { recursive: true, mode: 0o700 });
+      writeEnterpriseJson(hubHome2, BASE_URL, ADMIN_TOKEN);
+      const hubPort2 = await getFreePort();
+      const hubProc2 = spawnProc(
+        HUB_BIN,
+        ['--home', hubHome2, '--port', String(hubPort2), '--host', '127.0.0.1', '--no-tailscale', '--foreground'],
+        { homeDir: hubHome2, logPath: path.join(runDir, 'hub-2.log') },
+      );
+      procs.push(hubProc2);
+      await waitForHttp(`http://127.0.0.1:${hubPort2}/healthz`);
+
+      const backupNow2 = await hubRpc(hubPort2, hubHome2, 'settings.backup', { op: 'now' });
+      expect(backupNow2.ok, `hub2 restore sync failed: ${JSON.stringify(backupNow2)}`).toBe(true);
+      const exported2 = await hubRpc(hubPort2, hubHome2, 'settings.backup', { op: 'export' });
+      expect(exported2.ok).toBe(true);
+      expect(exported2.result.entries['ui.theme']?.value).toBe('dark');
+
+      // 3. Invalid token in enterprise.json fails cleanly without ever leaking the token
+      const badTok = 'bpe_u_00000000000000000000000000000000_invalidtokeninvalidtokeninvalidtoken';
+      writeEnterpriseJson(hubHome2, BASE_URL, badTok);
+      const badBackup = await hubRpc(hubPort2, hubHome2, 'settings.backup', { op: 'now' });
+      expect(badBackup.ok).toBe(false);
+      expect(badBackup.error).toMatch(/expired|revoked/i);
+      expect(JSON.stringify(badBackup)).not.toContain(badTok);
+
+      // 4. Zero-flag `bp-ent-relay status` and `bp-ent-relay connect` driven solely by enterprise.json
+      const me = await apiFetch('/v1/me', { token: ADMIN_TOKEN });
+      expect(me.status).toBe(200);
+      const vmName = `vm-zeroflag-${Date.now()}`;
+      const createVm = await apiFetch('/v1/vms', {
+        token: ADMIN_TOKEN,
+        method: 'POST',
+        body: { name: vmName, assignedUserId: me.json.userId, region: 'local' },
+      });
+      expect(createVm.status).toBe(200);
+      vmId = createVm.json.id;
+      expect((await apiFetch(`/v1/vms/${vmId}/wake`, { token: ADMIN_TOKEN, method: 'POST' })).status).toBe(200);
+      const enr = await apiFetch(`/v1/vms/${vmId}/enroll`, { token: ADMIN_TOKEN, method: 'POST' });
+      expect(enr.status).toBe(200);
+
+      const certDir = path.join(runDir, 'vm-certs');
+      const vmHome = path.join(runDir, 'vm-hub');
+      const agentHome = path.join(runDir, 'vm-agent');
+      fs.mkdirSync(vmHome, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(agentHome, { recursive: true, mode: 0o700 });
+      execFileSync('bash', [AGENT_SCRIPT, 'enroll'], {
+        env: childEnv(agentHome, {
+          CERT_DIR: certDir,
+          VM_ID: vmId,
+          ENROLLMENT_TOKEN: enr.json.enrollmentToken,
+          RELAY_API_URL: BASE_URL,
+          RELAY_MTLS_URL: MTLS_URL,
+        }),
+        stdio: 'pipe',
+      });
+
+      const vmHubPort = await getFreePort();
+      const vmHubProc = spawnProc(
+        HUB_BIN,
+        ['--home', vmHome, '--port', String(vmHubPort), '--host', '127.0.0.1', '--no-tailscale', '--foreground'],
+        { homeDir: vmHome, logPath: path.join(runDir, 'vm-hub.log') },
+      );
+      procs.push(vmHubProc);
+      await waitForHttp(`http://127.0.0.1:${vmHubPort}/healthz`);
+
+      const agentPeerPort = await getFreePort();
+      const agentProc = spawnProc(
+        RELAY_BIN,
+        [
+          'boat-agent',
+          '--relay-url', MTLS_URL,
+          '--ca-cert', path.join(certDir, 'ca.pem'),
+          '--client-cert', path.join(certDir, 'device.crt'),
+          '--client-key', path.join(certDir, 'device.key'),
+          '--local-hub', `http://127.0.0.1:${vmHubPort}`,
+          '--peer-listen', `127.0.0.1:${agentPeerPort}`,
+        ],
+        { homeDir: agentHome, logPath: path.join(runDir, 'vm-agent.log') },
+      );
+      procs.push(agentProc);
+      await waitForVmTunnel(vmId, ADMIN_TOKEN, 'connected_mtls');
+
+      const statusRes = spawnSync(RELAY_BIN, ['status', '--home', hubHome1], {
+        env: childEnv(hubHome1),
+        encoding: 'utf8',
+      });
+      expect(statusRes.status, `status stderr: ${statusRes.stderr}`).toBe(0);
+      expect(statusRes.stdout).toContain('admin@acme.test');
+      expect(statusRes.stdout).toContain(vmName);
+      expect(`${statusRes.stdout}\n${statusRes.stderr}`).not.toContain(ADMIN_TOKEN);
+
+      const connectPeerPort = await getFreePort();
+      const connectProc = spawnProc(
+        RELAY_BIN,
+        [
+          'connect',
+          '--home', hubHome1,
+          '--local-hub', `http://127.0.0.1:${hubPort1}`,
+          '--peer-listen', `127.0.0.1:${connectPeerPort}`,
+        ],
+        { homeDir: hubHome1, logPath: path.join(runDir, 'connect.log') },
+      );
+      procs.push(connectProc);
+
+      const hello = await waitForHttp(`http://127.0.0.1:${connectPeerPort}/hello`, {
+        timeoutMs: 15_000,
+        expectStatus: 200,
+      });
+      expect((await hello.text()).length).toBeGreaterThan(0);
+
+      // 5. VM mTLS sync mints a narrow `bpe_v_...` push-only credential into
+      //    <vmHome>/secrets/enterprise.json; verify it can send push alerts
+      //    without exposing /v1/me, vault secrets, or settings backups.
+      const vmSyncRes = spawnSync(
+        RELAY_BIN,
+        [
+          'vm-secrets-sync',
+          '--api-url', MTLS_API_URL,
+          '--ca-cert', path.join(certDir, 'ca.pem'),
+          '--client-cert', path.join(certDir, 'device.crt'),
+          '--client-key', path.join(certDir, 'device.key'),
+          '--home', vmHome,
+        ],
+        { env: childEnv(vmHome), encoding: 'utf8' },
+      );
+      expect(vmSyncRes.status, `vm-secrets-sync stderr: ${vmSyncRes.stderr}`).toBe(0);
+      expect(`${vmSyncRes.stdout}\n${vmSyncRes.stderr}`).not.toContain('bpe_v_');
+
+      const vmEntPath = path.join(vmHome, 'secrets', 'enterprise.json');
+      expect(fs.existsSync(vmEntPath)).toBe(true);
+      expect(fs.statSync(vmEntPath).mode & 0o777).toBe(0o600);
+      const vmEntJson = JSON.parse(fs.readFileSync(vmEntPath, 'utf8'));
+      expect(vmEntJson.url).toBe(BASE_URL);
+      const vmPushTok = vmEntJson.token;
+      expect(typeof vmPushTok).toBe('string');
+      expect(vmPushTok.startsWith('bpe_v_')).toBe(true);
+
+      for (const p of ['/v1/me', '/v1/vault/secrets', '/v1/me/settings-backup']) {
+        const denied = await apiFetch(p, { token: vmPushTok });
+        expect(denied.status, `push token must not access ${p}`).toBe(401);
+      }
+
+      const pushSend = await apiFetch('/v1/push/send', {
+        token: vmPushTok,
+        method: 'POST',
+        body: {
+          pushType: 'alert',
+          priority: 10,
+          collapseId: 'e2e',
+          payload: { aps: { alert: { title: 'E2E', body: 'Remote hub alert' } } },
+          through: false,
+        },
+      });
+      expect(pushSend.status, `push/send failed: ${pushSend.text}`).toBe(200);
+      expect(pushSend.json.sent).toBe(0);
+
+      // The remote hub reads `<vmHome>/secrets/enterprise.json` and must be
+      // refused (401/403 -> "expired or revoked") if it attempts settings backup.
+      const vmBackupAttempt = await hubRpc(vmHubPort, vmHome, 'settings.backup', { op: 'now' });
+      expect(vmBackupAttempt.ok).toBe(false);
+      expect(vmBackupAttempt.error).toMatch(/expired|revoked/i);
+      expect(JSON.stringify(vmBackupAttempt)).not.toContain(vmPushTok);
+    } finally {
+      for (const p of procs.reverse()) {
+        await p.stop();
+      }
+      if (vmId) {
+        await apiFetch(`/v1/vms/${vmId}`, { token: ADMIN_TOKEN, method: 'DELETE' });
+      }
+      await apiFetch('/v1/me/settings-backup', { token: ADMIN_TOKEN, method: 'DELETE' });
+      fs.rmSync(runDir, { recursive: true, force: true });
     }
   });
 });
