@@ -1,0 +1,35 @@
+# Sign-in and credential handoff: real end-to-end run
+
+`run.py` starts a native `bp-ent-api` (API + mTLS listener) on a throwaway
+Postgres database and drives the real `bp-ent-relay` binary and the real VM
+agent script. No Docker; nothing on the path under test is mocked.
+
+```bash
+cargo build -p bp-ent-api -p bp-ent-relay --bins
+BP_TEST_ADMIN_DATABASE_URL=postgres://… python3 e2e/creds-handoff/run.py
+```
+
+What it proves (30 checks, 31 with a real agent turn):
+
+| Step | Proof |
+| --- | --- |
+| `bp-ent-relay login` | PKCE loopback sign-in; the printed link is accepted by the server; `<home>/secrets/enterprise.json` is written 0600 in a 0700 folder; the one-time code cannot be replayed |
+| `status`, `connect` | only the person's own remote hub is shown; `connect` (no flags but the home) carries a request to the hub through the relay and back |
+| grant → `vm-secrets-sync` | a vault secret granted to the VM arrives in `<home>/secrets/api.env`; agent sign-in variables also in the provider env file; nothing arrives before a grant |
+| isolation | another person cannot grant to the VM; a person cannot grant a secret they cannot read; another VM's certificate never yields it |
+| rotate / revoke | a rotated value replaces the old one; a revoked credential is removed; a VM with a revoked certificate is refused and says why |
+| `logout` | the token is revoked on the server and forgotten locally |
+| leaks | no token or secret value in the API log (debug level), the audit log, the database at rest, any argv or any command output |
+
+The identity provider's half of the sign-in is stood in for by issuing the
+one-time desktop code the server issues after it (there is no local IdP
+without Docker); the link, the loopback listener, the code exchange and the
+PKCE check are real.
+
+Set `BP_E2E_AGENT_TOKEN` to a Claude Code OAuth token to also run a real
+agent turn (`claude -p`) on the "VM" with nothing but the handed-off
+credential. The value is stored in the throwaway vault only and is never
+printed; pass it through a secret store, not the command line.
+
+The run never changes the shared `bp_app` role, passes no password in argv,
+and gives the desktop- and VM-side commands none of the server's environment.
