@@ -2,11 +2,11 @@ import React, { useState } from 'react';
 import { api } from '../api/endpoints';
 import { BillingPlans } from '../components/BillingPlans';
 import { BridgesPanel } from '../components/BridgesPanel';
-import { Empty, PageHead, Panel, Stat, Status } from '../components/ui';
+import { Empty, PageHead, Panel, Stat, Status, Tag } from '../components/ui';
 import { useSession } from '../context/SessionContext';
 import { fmtTime, humanize, usd } from '../lib/format';
 import { sanitizeExternalUrl } from '../lib/safeUrl';
-import type { AdminSection } from '../types/domain';
+import type { AdminSection, BoatVm } from '../types/domain';
 
 const SECTIONS: Array<[AdminSection, string]> = [
   ['llm', 'LLM Policy & ZDR'],
@@ -42,6 +42,20 @@ export const AdminView: React.FC = () => {
   } = useSession();
 
   const [chain, setChain] = useState<{ state: ChainState; count?: number }>({ state: 'unchecked' });
+  const [unlinking, setUnlinking] = useState<string | null>(null);
+
+  const handleUnlinkDesktop = async (vm: BoatVm) => {
+    try {
+      if (!sandboxMode) await api.unlinkDesktopHub(vm.id);
+      setBoatVms((prev) => prev.filter((v) => v.id !== vm.id));
+      recordAudit('desktop_machine.unlinked', vm.name);
+      notify('success', `${vm.name} unlinked.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not unlink desktop hub');
+    } finally {
+      setUnlinking(null);
+    }
+  };
 
   const handleToggleVm = async (vmId: string, action: 'wake' | 'stop') => {
     try {
@@ -172,7 +186,10 @@ export const AdminView: React.FC = () => {
               label="Metered this month"
               value={
                 <>
-                  {boatVms.reduce((acc, vm) => acc + vm.meteredHoursMonth, 0).toFixed(1)}
+                  {boatVms
+                    .filter((vm) => vm.kind !== 'desktop')
+                    .reduce((acc, vm) => acc + vm.meteredHoursMonth, 0)
+                    .toFixed(1)}
                   <small> h</small>
                 </>
               }
@@ -202,52 +219,99 @@ export const AdminView: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody>
-                    {boatVms.map((vm) => (
-                      <tr key={vm.id}>
-                        <td>
-                          <div className="cell-main">{vm.name}</div>
-                          <div className="cell-sub">{vm.region}</div>
-                        </td>
-                        <td className="dim">{vm.assignedUserEmail}</td>
-                        <td>{vm.kicadVersion}</td>
-                        <td>
-                          <Status
-                            tone={
-                              vm.tunnelState === 'connected_mtls'
-                                ? 'ok'
-                                : vm.tunnelState === 'waking'
-                                  ? 'accent'
-                                  : 'idle'
-                            }
-                            pulse={vm.tunnelState === 'waking'}
-                          >
-                            {vm.tunnelState}
-                          </Status>
-                        </td>
-                        <td className="faint nowrap">{fmtTime(vm.certExpiresAt)}</td>
-                        <td className="num r">{vm.idleMinutes} min</td>
-                        <td className="num r">{vm.meteredHoursMonth.toFixed(1)} h</td>
-                        <td className="r shrink">
-                          {vm.tunnelState === 'stopped' ? (
-                            <button
-                              type="button"
-                              className="btn btn-success btn-sm"
-                              onClick={() => void handleToggleVm(vm.id, 'wake')}
-                            >
-                              Wake VM
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn btn-danger btn-sm"
-                              onClick={() => void handleToggleVm(vm.id, 'stop')}
-                            >
-                              Stop VM
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                    {boatVms.map((vm) => {
+                      const desktop = vm.kind === 'desktop';
+                      return (
+                        <tr key={vm.id}>
+                          <td>
+                            <div className="cell-main">
+                              {vm.name}
+                              {desktop && (
+                                <>
+                                  {' '}
+                                  <Tag>Desktop hub</Tag>
+                                </>
+                              )}
+                            </div>
+                            <div className="cell-sub">{desktop ? 'Linked on sign-in' : vm.region}</div>
+                          </td>
+                          <td className="dim">{vm.assignedUserEmail}</td>
+                          <td>{desktop ? <span className="faint">—</span> : vm.kicadVersion}</td>
+                          <td>
+                            {desktop ? (
+                              <Status tone={vm.tunnelState === 'connected_mtls' ? 'ok' : 'idle'}>
+                                {vm.tunnelState === 'connected_mtls' ? 'connected' : 'away'}
+                              </Status>
+                            ) : (
+                              <Status
+                                tone={
+                                  vm.tunnelState === 'connected_mtls'
+                                    ? 'ok'
+                                    : vm.tunnelState === 'waking'
+                                      ? 'accent'
+                                      : 'idle'
+                                }
+                                pulse={vm.tunnelState === 'waking'}
+                              >
+                                {vm.tunnelState}
+                              </Status>
+                            )}
+                          </td>
+                          <td className="faint nowrap">{fmtTime(vm.certExpiresAt)}</td>
+                          <td className="num r">{desktop ? <span className="faint">—</span> : `${vm.idleMinutes} min`}</td>
+                          <td className="num r">
+                            {desktop ? (
+                              <span className="faint">Unmetered</span>
+                            ) : (
+                              `${vm.meteredHoursMonth.toFixed(1)} h`
+                            )}
+                          </td>
+                          <td className="r shrink">
+                            {desktop ? (
+                              unlinking === vm.id ? (
+                                <div className="row tight nowrap">
+                                  <button
+                                    type="button"
+                                    className="btn btn-danger btn-sm"
+                                    onClick={() => void handleUnlinkDesktop(vm)}
+                                  >
+                                    Unlink desktop hub
+                                  </button>
+                                  <button type="button" className="btn btn-sm" onClick={() => setUnlinking(null)}>
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  aria-label={`Unlink ${vm.name}`}
+                                  onClick={() => setUnlinking(vm.id)}
+                                >
+                                  Unlink
+                                </button>
+                              )
+                            ) : vm.tunnelState === 'stopped' ? (
+                              <button
+                                type="button"
+                                className="btn btn-success btn-sm"
+                                onClick={() => void handleToggleVm(vm.id, 'wake')}
+                              >
+                                Wake VM
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                onClick={() => void handleToggleVm(vm.id, 'stop')}
+                              >
+                                Stop VM
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
