@@ -97,7 +97,18 @@ def until(f, seconds=45, every=0.25):
     return None
 
 
+def _stopped(signum, _frame):
+    # A timeout or a cut-off run ends Python on SIGTERM/SIGHUP without `finally`, leaving the control plane, both hubs,
+    # the bridges, the database and the role behind. Raised as an exit instead, the cleanup below runs. `timeout` signals
+    # twice (the child, then its group), and the second must not cut that cleanup short.
+    for s_ in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s_, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
 def main():
+    for s_ in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s_, _stopped)
     a = argparse.ArgumentParser()
     a.add_argument("--hub", required=True); a.add_argument("--backplane-repo", required=True)
     a.add_argument("--api-bin", default=os.path.join(REPO, "target/debug/bp-ent-api"))
@@ -455,6 +466,8 @@ def main():
     except Exception as e:  # a step that could not be done at all: said (scrubbed), counted as a failure, and everything below still runs
         check("the run completed", False, scrub(f"{type(e).__name__}: {e}")[:400])
     finally:
+        for s_ in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):  # a signal arriving during a normal end must not cut the cleanup short either
+            signal.signal(s_, signal.SIG_IGN)
         def each(what, f):  # every piece of cleanup runs whatever the others did
             try: f()
             except Exception as e: check(f"cleanup: {what}", False, type(e).__name__); return False
