@@ -1240,9 +1240,17 @@ async fn handle_desktop_socket(
     mut socket: WebSocket,
 ) {
     let tenant_id = principal.tenant_id;
-    if !state.registry.is_connected(tenant_id, vm_id).await {
+    // Wait for the VM's tunnel when it is not up yet. The wait is armed BEFORE looking, so a VM
+    // that dials in between the look and the wait is not missed (it would cost the whole
+    // `wake_timeout` with the tunnel already there).
+    {
         let notify = state.registry.wake_notifier(tenant_id, vm_id).await;
-        let _ = tokio::time::timeout(state.config.wake_timeout, notify.notified()).await;
+        let dialed_in = notify.notified();
+        tokio::pin!(dialed_in);
+        dialed_in.as_mut().enable();
+        if !state.registry.is_connected(tenant_id, vm_id).await {
+            let _ = tokio::time::timeout(state.config.wake_timeout, dialed_in).await;
+        }
     }
 
     let (to_vm_tx, mut from_vm_rx, mut shutdown_rx, mut control) = match state
