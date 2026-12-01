@@ -90,6 +90,9 @@ pub struct SyncReport {
     pub provider_changed: bool,
     /// The hub's push credential (phone alerts) was set up, renewed or removed.
     pub push_changed: bool,
+    /// Why the push credential the control plane offered was not installed.
+    /// The model credentials are in place regardless.
+    pub push_refused: Option<String>,
     /// Names granted but not usable as an environment variable (see [`unsupported`]).
     pub skipped: Vec<String>,
 }
@@ -102,6 +105,9 @@ impl std::fmt::Display for SyncReport {
         }
         if self.push_changed {
             write!(f, "; phone alerts updated")?;
+        }
+        if let Some(why) = &self.push_refused {
+            write!(f, "\nPhone alerts were not set up: {why}. The control plane's API address (BP_API_BASE_URL) must be https")?;
         }
         for n in &self.skipped {
             write!(f, "\n{n} was not loaded: its value has a line break or starts or ends with a space, which an environment file cannot hold. Store it without them")?;
@@ -497,9 +503,10 @@ fn apply_push(home: &Path, wire: Option<WirePush>) -> anyhow::Result<Option<bool
     let record = dir.join(PUSH_STATE_FILE);
     match wire {
         Some(WirePush { id, url, token: Some(token) }) => {
+            let url = crate::login::check_url(&url)?;
             // The record first: a killed run then leaves a credential that is known to be ours.
             write_private(&record, &format!("{}\n", serde_json::json!({ "v": 1, "id": id })))?;
-            crate::login::write_sign_in(home, Some((&crate::login::check_url(&url)?, &token)))?;
+            crate::login::write_sign_in(home, Some((&url, &token)))?;
             Ok(Some(true))
         }
         Some(WirePush { id, token: None, .. }) => Ok((held_push(home) == Some(id)).then_some(false)),
@@ -512,6 +519,19 @@ fn apply_push(home: &Path, wire: Option<WirePush>) -> anyhow::Result<Option<bool
             Ok(Some(ours))
         }
     }
+}
+
+/// [`apply_push`], except that an address the hub would refuse (not https)
+/// is reported instead of failing the sync: the model credentials were
+/// already written, and whoever restarts the hub on a change must still hear
+/// of it. Nothing is written and whatever was there stays.
+fn settle_push(home: &Path, wire: Option<WirePush>) -> anyhow::Result<Option<(bool, Option<String>)>> {
+    if let Some(WirePush { url, token: Some(_), .. }) = &wire {
+        if let Err(e) = crate::login::check_url(url) {
+            return Ok(Some((false, Some(format!("{e:#}")))));
+        }
+    }
+    Ok(apply_push(home, wire)?.map(|changed| (changed, None)))
 }
 
 fn load_state(home: &Path) -> State {
@@ -529,15 +549,15 @@ pub async fn sync_once(cfg: &SyncConfig) -> anyhow::Result<SyncReport> {
     // Only what is known to be written counts as held.
     let have: BTreeMap<Uuid, i32> = state.secrets.values().filter(|h| h.version != UNKNOWN_VERSION).map(|h| (h.id, h.version)).collect();
     let (wire, push) = fetch(cfg, &have, held_push(&cfg.home)).await?;
-    if let (Some(mut r), Some(push_changed)) = (apply(cfg, &state, wire)?, apply_push(&cfg.home, push)?) {
-        r.push_changed = push_changed;
+    if let (Some(mut r), Some(push)) = (apply(cfg, &state, wire)?, settle_push(&cfg.home, push)?) {
+        (r.push_changed, r.push_refused) = push;
         return Ok(r);
     }
     // Our record said we hold something the files no longer have: start over.
     let state = load_state(&cfg.home);
     let (wire, push) = fetch(cfg, &BTreeMap::new(), None).await?;
     let mut r = apply(cfg, &state, wire)?.context("the control plane did not send a value it listed")?;
-    r.push_changed = apply_push(&cfg.home, push)?.context("the control plane did not send the push credential it listed")?;
+    (r.push_changed, r.push_refused) = settle_push(&cfg.home, push)?.context("the control plane did not send the push credential it listed")?;
     Ok(r)
 }
 
@@ -814,7 +834,16 @@ mod tests {
         assert_eq!(apply_push(&home, None).unwrap(), Some(false));
         assert!(std::fs::read_to_string(&ent).unwrap().contains("bpe_u_mine"));
         // A non-https address from the server is refused.
-        assert!(apply_push(&home, Some(WirePush { id, url: "http://evil.example".into(), token: Some(Secret::new("bpe_v_x".into())) })).is_err());
+        let bad = || Some(WirePush { id, url: "http://evil.example".into(), token: Some(Secret::new("bpe_v_x".into())) });
+        assert!(apply_push(&home, bad()).is_err());
+        // ...without failing the sync, and without touching what is there or leaving a record of ours.
+        let (changed, why) = settle_push(&home, bad()).unwrap().unwrap();
+        assert!(!changed && why.unwrap().contains("https"));
+        assert!(std::fs::read_to_string(&ent).unwrap().contains("bpe_u_mine") && !std::fs::read_to_string(&ent).unwrap().contains("bpe_v_x"));
+        assert!(!home.join("secrets").join(PUSH_STATE_FILE).exists());
+        assert_eq!(held_push(&home), None);
+        let said = SyncReport { push_refused: Some("x".into()), ..Default::default() }.to_string();
+        assert!(said.contains("Phone alerts were not set up: x"), "{said}");
         let _ = std::fs::remove_dir_all(&home);
     }
 
