@@ -216,6 +216,28 @@ async fn pick_idp(client: &reqwest::Client, base: &str, org: &str) -> anyhow::Re
     choose_idp(org, &list)
 }
 
+/// Is social sign-in with `provider` offered here?
+async fn check_social(client: &reqwest::Client, base: &str, provider: &str) -> anyhow::Result<()> {
+    let resp = client.get(format!("{base}/v1/signup/config")).send().await.map_err(|e| anyhow::anyhow!("could not reach {base} ({})", e.without_url()))?;
+    // An older server without this route: let the browser flow decide.
+    if !resp.status().is_success() {
+        return Ok(());
+    }
+    let cfg: Value = resp.json().await.unwrap_or(Value::Null);
+    social_allowed(base, provider, &cfg)
+}
+
+fn social_allowed(base: &str, provider: &str, cfg: &Value) -> anyhow::Result<()> {
+    let offered: Vec<&str> = cfg["providers"].as_array().map(|a| a.iter().filter_map(|p| p.as_str().or_else(|| p["provider"].as_str()).or_else(|| p["id"].as_str())).collect()).unwrap_or_default();
+    if cfg["enabled"] == json!(false) || offered.is_empty() {
+        bail!("{base} signs people in through their workspace. Pass --org <your workspace> (the name in your portal address)");
+    }
+    if !offered.contains(&provider) {
+        bail!("{base} does not offer sign-in with {provider}. Use --provider {} or --org <your workspace>", offered.join(" or --provider "));
+    }
+    Ok(())
+}
+
 fn choose_idp(org: &str, list: &[Value]) -> anyhow::Result<Uuid> {
     let id = |v: &Value| v["id"].as_str().and_then(|s| Uuid::parse_str(s).ok());
     match list {
@@ -307,6 +329,11 @@ pub async fn login(opts: LoginOpts) -> anyhow::Result<String> {
         (Some(org), None) => Some(pick_idp(&client, &base, org).await?),
         _ => None,
     };
+    // Without a workspace the only way in is social sign-in: say so now if
+    // this server does not offer it, not after the browser shows an error.
+    if opts.org.is_none() {
+        check_social(&client, &base, opts.provider.as_deref().unwrap_or("google")).await?;
+    }
     let link = start_url(&base, opts.org.as_deref(), opts.provider.as_deref(), idp, &redirect, &challenge)?;
 
     if opts.open_browser && open_in_browser(&link) {
@@ -506,6 +533,16 @@ mod tests {
         assert!(choose_idp("acme", &two).unwrap_err().to_string().contains("Okta (--provider saml)"));
         let social = start_url("https://ent.example", None, Some("github"), None, "http://127.0.0.1:5/callback", "CH").unwrap();
         assert!(social.starts_with("https://ent.example/v1/signup/start?provider=github&intent=login&"));
+    }
+
+    #[test]
+    fn social_sign_in_is_refused_early_where_it_is_not_offered() {
+        let off = social_allowed("https://ent.example", "google", &json!({ "enabled": false, "providers": [] })).unwrap_err().to_string();
+        assert!(off.contains("--org <your workspace>"), "{off}");
+        assert!(social_allowed("https://ent.example", "google", &json!({ "enabled": true, "providers": ["google", "github"] })).is_ok());
+        assert!(social_allowed("https://ent.example", "github", &json!({ "enabled": true, "providers": [{ "provider": "github" }] })).is_ok());
+        let other = social_allowed("https://ent.example", "github", &json!({ "enabled": true, "providers": ["google"] })).unwrap_err().to_string();
+        assert!(other.contains("--provider google"), "{other}");
     }
 
     #[test]
