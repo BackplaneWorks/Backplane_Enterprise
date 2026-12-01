@@ -39,7 +39,6 @@ runcmd:
   - [install, -d, -o, boat, -g, boat, -m, "0750", /etc/backplane-boat/certs, /var/lib/backplane/home]
   - [install, -d, -o, boat, -g, boat, -m, "0700", /var/lib/backplane/home/secrets]
   - [runuser, -u, boat, --, /usr/local/bin/boat-relay-agent, enroll]
-  - [rm, -f, /etc/backplane-boat/enroll.env]
   - [systemctl, daemon-reload]
   - [systemctl, enable, --now, bp-boat-hub.service]
   - [systemctl, enable, --now, bp-boat-relay-agent.service]

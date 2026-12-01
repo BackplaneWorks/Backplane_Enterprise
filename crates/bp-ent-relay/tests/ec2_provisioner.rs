@@ -2,18 +2,23 @@
 //! rendering, SigV4 signing, and guardrail reconciliation.
 
 use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bp_ent_core::crypto::sha256;
 use bp_ent_core::testkit::TestDb;
-use bp_ent_core::{Error, Role, TenantId};
+use bp_ent_core::{AuthKind, Error, Role, TenantId};
 use bp_ent_relay::ec2_provisioner::sigv4_authorization;
 use bp_ent_relay::{
-    migrator, reconcile_once, AllowAll, Ec2Config, Ec2Transport, Ec2VmProvisioner, GuardConfig,
-    GuardJob, InMemoryUsageMeterSink, SigV4Input, VmProvisioner,
+    migrator, reconcile_once, router_with_state, AllowAll, BoatCa, Ec2Config, Ec2Transport,
+    Ec2VmProvisioner, GuardConfig, GuardJob, InMemoryUsageMeterSink, RelayState, SigV4Input,
+    VmProvisioner,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 fn test_cfg() -> Ec2Config {
@@ -40,6 +45,10 @@ struct MockTransport {
 impl MockTransport {
     fn push_ok(&self, xml: impl Into<String>) {
         self.responses.lock().unwrap().push_back(Ok(xml.into()));
+    }
+
+    fn push_err(&self, err: Error) {
+        self.responses.lock().unwrap().push_back(Err(err));
     }
 
     fn take_calls(&self) -> Vec<Vec<(String, String)>> {
@@ -269,4 +278,103 @@ async fn ec2_provisioner_launches_hardened_vm_resumes_stopped_and_enforces_tenan
     assert_eq!(calls.len(), 2);
     assert_eq!(param_val(&calls[1], "Action"), Some("TerminateInstances"));
     assert_eq!(param_val(&calls[1], "InstanceId.1"), Some("i-0aaa111"));
+}
+
+#[tokio::test]
+async fn http_wake_with_ec2_provisioner_does_not_deadlock_and_retries_idempotently() {
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+    let tenant = tdb.tenant("wake-co").await;
+    let admin = tdb.user(tenant, Role::OrgAdmin).await;
+    let tok = tdb.token(&admin, AuthKind::UserToken).await;
+
+    let transport = Arc::new(MockTransport::default());
+    let prov = Arc::new(
+        Ec2VmProvisioner::with_transport(tdb.app_ctx().db.clone(), test_cfg(), transport.clone())
+            .unwrap(),
+    );
+    let ca = Arc::new(BoatCa::generate_ephemeral("Test CA").unwrap());
+    let mut state = RelayState::with_ca(tdb.app_ctx(), ca);
+    state.provisioner = prov;
+    let app = router_with_state(state);
+
+    // Create VM via HTTP.
+    let create_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/vms")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"name":"remote-hub-1"}"#))
+        .unwrap();
+    let create_resp = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let create_bytes = axum::body::to_bytes(create_resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let vm_json: serde_json::Value = serde_json::from_slice(&create_bytes).unwrap();
+    let vm_id = Uuid::parse_str(vm_json["id"].as_str().unwrap()).unwrap();
+
+    // 1. First wake: DescribeInstances returns empty, RunInstances simulates lost network response.
+    // Bounded 5s timeout proves wake_vm (FOR NO KEY UPDATE) does not self-deadlock against
+    // boat_enrollment_tokens FK KEY SHARE on the provisioner's second DB connection.
+    transport.push_ok(describe_xml(&[], None));
+    transport.push_err(Error::upstream(anyhow::anyhow!("simulated lost RunInstances reply")));
+
+    let wake1 = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/v1/vms/{vm_id}/wake"))
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp1 = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(wake1))
+        .await
+        .expect("wake_vm must not deadlock with Ec2VmProvisioner")
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::BAD_GATEWAY);
+
+    // 2. Retry wake: DescribeInstances still empty, RunInstances succeeds using the EXACT same
+    // ClientToken and UserData (enrollment token), and mints no duplicate DB token row.
+    transport.push_ok(describe_xml(&[], None));
+    transport.push_ok("<RunInstancesResponse><instancesSet><item><instanceId>i-0retry1</instanceId></item></instancesSet></RunInstancesResponse>");
+
+    let wake2 = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/v1/vms/{vm_id}/wake"))
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp2 = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(wake2))
+        .await
+        .expect("retry wake_vm must not deadlock")
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2 = axum::body::to_bytes(resp2.into_body(), 1 << 20).await.unwrap();
+    let vm_after: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(vm_after["state"], "running");
+
+    let calls = transport.take_calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(param_val(&calls[1], "Action"), Some("RunInstances"));
+    assert_eq!(param_val(&calls[3], "Action"), Some("RunInstances"));
+    assert_eq!(
+        param_val(&calls[1], "ClientToken"),
+        param_val(&calls[3], "ClientToken"),
+        "retry must reuse the exact same ClientToken"
+    );
+    assert_eq!(
+        param_val(&calls[1], "UserData"),
+        param_val(&calls[3], "UserData"),
+        "retry must reuse the exact same UserData / enrollment token"
+    );
+
+    let tok_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM boat_enrollment_tokens WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(tok_count, 1, "retry must not mint a duplicate enrollment token");
 }

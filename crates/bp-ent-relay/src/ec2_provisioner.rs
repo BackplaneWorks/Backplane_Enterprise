@@ -21,10 +21,11 @@ use bp_ent_core::{audit, Db, Error, Result, Secret, TenantId};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const CLOUD_INIT_TMPL: &str = include_str!("../../../infra/boat/cloud-init/user-data.yaml.tmpl");
@@ -608,18 +609,31 @@ fn parse_describe_instances(xml: &str) -> Result<(Vec<Ec2InstanceInfo>, Option<S
     Ok((out, next_token))
 }
 
+#[derive(Clone)]
+struct PendingLaunch {
+    client_token: Uuid,
+    enrollment_token: Secret<String>,
+    expires_at: OffsetDateTime,
+}
+
 /// Real AWS EC2 `VmProvisioner` for isolated managed remote hub VMs.
 pub struct Ec2VmProvisioner {
     db: Db,
     cfg: Ec2Config,
     transport: Arc<dyn Ec2Transport>,
+    pending_launches: Mutex<HashMap<(TenantId, Uuid), PendingLaunch>>,
 }
 
 impl Ec2VmProvisioner {
     pub fn new(db: Db, cfg: Ec2Config) -> anyhow::Result<Self> {
         cfg.validate()?;
         let transport = Arc::new(HttpsEc2Transport::new(cfg.aws_region.clone())?);
-        Ok(Self { db, cfg, transport })
+        Ok(Self {
+            db,
+            cfg,
+            transport,
+            pending_launches: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn with_transport(
@@ -628,7 +642,12 @@ impl Ec2VmProvisioner {
         transport: Arc<dyn Ec2Transport>,
     ) -> anyhow::Result<Self> {
         cfg.validate()?;
-        Ok(Self { db, cfg, transport })
+        Ok(Self {
+            db,
+            cfg,
+            transport,
+            pending_launches: Mutex::new(HashMap::new()),
+        })
     }
 
     async fn describe_vm_instances(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<Vec<Ec2InstanceInfo>> {
@@ -663,7 +682,11 @@ impl Ec2VmProvisioner {
         Ok(all)
     }
 
-    async fn mint_enrollment_token(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<Secret<String>> {
+    async fn mint_enrollment_token(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+    ) -> Result<(Secret<String>, OffsetDateTime)> {
         let mut tx = self.db.tenant_tx(tenant_id).await?;
         let vm_state: Option<String> =
             sqlx::query_scalar("SELECT state FROM boat_vms WHERE tenant_id = $1 AND id = $2")
@@ -698,11 +721,56 @@ impl Ec2VmProvisioner {
         )
         .await?;
         tx.commit().await?;
-        Ok(Secret::new(token))
+        Ok((Secret::new(token), expires_at))
+    }
+
+    async fn get_or_prepare_launch(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+    ) -> Result<(Uuid, Secret<String>)> {
+        let now = OffsetDateTime::now_utc();
+        let min_valid = now + time::Duration::seconds(60);
+        {
+            let mut guard = self.pending_launches.lock().await;
+            guard.retain(|_, v| v.expires_at > min_valid);
+            if let Some(p) = guard.get(&(tenant_id, vm_id)) {
+                return Ok((p.client_token, p.enrollment_token.clone()));
+            }
+        }
+        let (enrollment_token, expires_at) = self.mint_enrollment_token(tenant_id, vm_id).await?;
+        let client_token = Uuid::new_v4();
+        let mut guard = self.pending_launches.lock().await;
+        if let Some(existing) = guard.get(&(tenant_id, vm_id)) {
+            if existing.expires_at > min_valid {
+                return Ok((existing.client_token, existing.enrollment_token.clone()));
+            }
+        }
+        if guard.len() >= 1024 {
+            guard.retain(|_, v| v.expires_at > min_valid);
+            if guard.len() >= 1024 {
+                if let Some(k) = guard.keys().next().copied() {
+                    guard.remove(&k);
+                }
+            }
+        }
+        guard.insert(
+            (tenant_id, vm_id),
+            PendingLaunch {
+                client_token,
+                enrollment_token: enrollment_token.clone(),
+                expires_at,
+            },
+        );
+        Ok((client_token, enrollment_token))
+    }
+
+    async fn clear_pending_launch(&self, tenant_id: TenantId, vm_id: Uuid) {
+        self.pending_launches.lock().await.remove(&(tenant_id, vm_id));
     }
 
     async fn launch_instance(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
-        let token = self.mint_enrollment_token(tenant_id, vm_id).await?;
+        let (client_token, token) = self.get_or_prepare_launch(tenant_id, vm_id).await?;
         let user_data = render_vm_cloud_init(&self.cfg, tenant_id, vm_id, token.expose())?;
         drop(token);
         let user_data_b64 = B64.encode(user_data.as_bytes());
@@ -714,7 +782,7 @@ impl Ec2VmProvisioner {
             ("InstanceType".into(), self.cfg.instance_type.clone()),
             ("MinCount".into(), "1".into()),
             ("MaxCount".into(), "1".into()),
-            ("ClientToken".into(), Uuid::new_v4().to_string()),
+            ("ClientToken".into(), client_token.to_string()),
             ("NetworkInterface.1.DeviceIndex".into(), "0".into()),
             ("NetworkInterface.1.SubnetId".into(), self.cfg.subnet_id.clone()),
             (
@@ -750,6 +818,7 @@ impl Ec2VmProvisioner {
         }
 
         let _ = self.transport.call(params).await?;
+        self.clear_pending_launch(tenant_id, vm_id).await;
         tracing::info!(%tenant_id, %vm_id, region = %self.cfg.aws_region, "launched dedicated EC2 remote hub VM");
         Ok(())
     }
@@ -759,6 +828,9 @@ impl Ec2VmProvisioner {
 impl VmProvisioner for Ec2VmProvisioner {
     async fn start_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
         let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
+        if !existing.is_empty() {
+            self.clear_pending_launch(tenant_id, vm_id).await;
+        }
         if existing
             .iter()
             .any(|i| matches!(i.state.as_str(), "pending" | "running"))
@@ -781,6 +853,7 @@ impl VmProvisioner for Ec2VmProvisioner {
     }
 
     async fn stop_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+        self.clear_pending_launch(tenant_id, vm_id).await;
         let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
         let ids: Vec<String> = existing
             .into_iter()
@@ -800,6 +873,7 @@ impl VmProvisioner for Ec2VmProvisioner {
     }
 
     async fn terminate_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+        self.clear_pending_launch(tenant_id, vm_id).await;
         let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
         let ids: Vec<String> = existing
             .into_iter()

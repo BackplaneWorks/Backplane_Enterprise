@@ -510,7 +510,7 @@ async fn wake_vm(
 ) -> Result<Json<BoatVmDto>> {
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     let row = sqlx::query(
-        "SELECT assigned_user_id, state FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        "SELECT assigned_user_id, state FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
     )
     .bind(principal.tenant_id.0)
     .bind(vm_id)
@@ -1033,7 +1033,7 @@ async fn desktop_ws_connect(
 ) -> Result<impl IntoResponse> {
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     let row = sqlx::query(
-        "SELECT assigned_user_id, state FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        "SELECT assigned_user_id, state FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
     )
     .bind(principal.tenant_id.0)
     .bind(vm_id)

@@ -83,12 +83,26 @@ enroll_cert() {
     curl_ca=(--cacert "${ENROLL_CA_CERT}")
   fi
 
-  curl --fail --silent --show-error \
-    "${curl_ca[@]}" \
-    -X POST "${api_url%/}/v1/relay/boat/enroll" \
-    -H "Content-Type: application/json" \
-    --data-binary "@${req_json}" \
-    -o "${resp_json}"
+  local max_attempts="${ENROLL_MAX_ATTEMPTS:-5}"
+  local retry_delay="${ENROLL_RETRY_DELAY_SECS:-5}"
+  local attempt=1
+  while true; do
+    if curl --fail --silent --show-error \
+      "${curl_ca[@]}" \
+      -X POST "${api_url%/}/v1/relay/boat/enroll" \
+      -H "Content-Type: application/json" \
+      --data-binary "@${req_json}" \
+      -o "${resp_json}"; then
+      break
+    fi
+    if (( attempt >= max_attempts )); then
+      echo "vm-relay-agent: enrollment failed after ${attempt} attempts; preserving ${ENROLL_ENV_FILE} for retry" >&2
+      exit 1
+    fi
+    echo "vm-relay-agent: enrollment attempt ${attempt}/${max_attempts} failed; retrying in ${retry_delay}s" >&2
+    attempt=$((attempt + 1))
+    sleep "${retry_delay}"
+  done
 
   jq -er '.caCertPem' "${resp_json}" > "${CA_CERT}"
   jq -er '.certPem' "${resp_json}" > "${DEVICE_CERT}"

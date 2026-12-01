@@ -145,6 +145,7 @@ build {
   }
 
   provisioner "shell" {
+    inline_shebang = "/bin/bash -e"
     environment_vars = [
       "BACKPLANE_HUB_VERSION=${var.backplane_hub_version}",
       "BACKPLANE_HUB_SHA256=${var.architecture == "arm64" ? var.backplane_hub_sha256_aarch64 : var.backplane_hub_sha256_x86_64}",
