@@ -259,7 +259,7 @@ test.describe('Live Console Workflows E2E (Approvals, Sharing, Library, Admin, S
       const mpn2 = `MPN-${ts}-B`;
 
       await page.locator('nav.nav').getByRole('button', { name: /Library/i }).click();
-      await page.getByRole('button', { name: '+ New Library Part' }).click();
+      await page.getByRole('button', { name: '+ New Library Part' }).first().click();
       await page.getByLabel(/Internal part #/i).fill(pn1);
       await page.getByLabel(/MPN \*/i).fill(mpn1);
       await page.getByLabel(/Manufacturer \*/i).fill('AcmeSemi');

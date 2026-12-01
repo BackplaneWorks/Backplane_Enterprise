@@ -423,7 +423,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
 
       // 4. Library: confirm + New Library Part does NOT prefill fabricated part#/price/datasheet
       await page.locator('nav.nav').getByRole('button', { name: /Library/i }).click();
-      await page.getByRole('button', { name: '+ New Library Part' }).click();
+      await page.getByRole('button', { name: '+ New Library Part' }).first().click();
       await expect(page.getByLabel(/Internal part #/i)).toHaveValue('');
       await expect(page.getByLabel('Unit price (USD)')).toHaveValue('');
       await expect(page.getByLabel('Datasheet URL (https only)')).toHaveValue('');
