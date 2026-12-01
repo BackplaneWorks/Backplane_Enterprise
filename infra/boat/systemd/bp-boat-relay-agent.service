@@ -1,5 +1,5 @@
 [Unit]
-Description=Backplane Enterprise Boat Outbound mTLS Relay Agent
+Description=Backplane Enterprise VM Outbound mTLS Relay Agent
 After=network-online.target
 Wants=network-online.target
 

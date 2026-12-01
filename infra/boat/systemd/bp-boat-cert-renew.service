@@ -1,5 +1,5 @@
 [Unit]
-Description=Renew Backplane Enterprise Boat <=24h mTLS Device Certificate
+Description=Renew Backplane Enterprise VM <=24h mTLS Device Certificate
 After=network-online.target
 
 [Service]
