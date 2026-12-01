@@ -18,6 +18,7 @@ Checked:
   6  a message written while the remote hub is restarting arrives once after it is back
   7  a message written while the VM's agent is down arrives once after it is back
   8  the VM renews its device certificate; the agent takes the new one by itself and messages keep arriving
+  9  a desktop whose old connection went silent (open, answering nothing) is let back in within seconds
 
   run.py --hub PATH/backplane-hub --backplane-repo PATH/Backplane [--api-bin ..] [--relay-bin ..] [--psql ..]
          [--base-port 18080] [--keep] [--over-link]
@@ -120,7 +121,7 @@ def main():
     ext = bool(o.api_url); pg_admin = os.environ.get("BP_TEST_ADMIN_DATABASE_URL", "")  # (never an argument: a URL with a password in it)
     if not bun or not (pg_admin or ext) or (ext and not (o.token_file and o.mtls_url)):
         report("relay loop", "not run", "needs bun, and BP_TEST_ADMIN_DATABASE_URL or --api-url with --token-file and --mtls-url"); finish(); return 2  # (nothing ran: never a pass)
-    P_API, P_MTLS, P_DHUB, P_VHUB, P_DDOOR, P_VDOOR = (o.base_port + i for i in range(6))
+    P_API, P_MTLS, P_DHUB, P_VHUB, P_DDOOR, P_VDOOR = (o.base_port + i for i in range(6))  # (+6: a second desktop bridge, check 9)
     api = o.api_url.rstrip("/") if ext else f"http://127.0.0.1:{P_API}"
     mtls = o.mtls_url.rstrip("/") if ext else f"https://localhost:{P_MTLS}"
     root = tempfile.mkdtemp(prefix="bpe-relay-loop-")
@@ -400,8 +401,29 @@ def main():
         s2, b2 = http("GET", f"{api}/v1/vms/{vm}", token)
         check("8 the control plane still shows the VM connected over mTLS", s2 == 200 and json.loads(b2).get("tunnelState") == "connected_mtls", b2[:160].decode("utf-8", "replace"))
 
+        # 9 ---- the desktop's connection goes dead without closing (its network changed, it slept): the socket stays open on the
+        #        relay's side and nothing answers. A bridge that connects then is let in within seconds, not after the idle timeout.
+        if ext:
+            report("9 a desktop whose old connection went silent gets back in", "not run", "needs the relay build under test (the one that already runs may be older)")
+        else:
+            door2 = f"http://127.0.0.1:{o.base_port + 6}"
+            os.killpg(PROCS["desktop-bridge"].pid, signal.SIGSTOP)  # open sockets, a process that answers nothing
+            try:
+                spawn("desktop-bridge-2", [o.relay_bin, "desktop-bridge", "--api-url", api, "--vm-id", vm, "--token-file", f"{root}/user.token",
+                                           "--local-hub", f"http://127.0.0.1:{P_DHUB}", "--peer-listen", f"127.0.0.1:{o.base_port + 6}"],
+                      {"PATH": os.environ["PATH"], "HOME": root, "RUST_LOG": "info"}, log("desktop-bridge-2"))
+                t0 = time.time(); inside = until(lambda: http("GET", door2 + "/hello", timeout=3)[0] == 200, 40)
+                check("9 a desktop whose old connection went silent gets back in within seconds", bool(inside) and time.time() - t0 < 20, f"{time.time() - t0:.1f}s")
+            finally:
+                os.killpg(PROCS["desktop-bridge"].pid, signal.SIGCONT)
+            # the old one, awake again, finds itself closed and asks again: the one that answers keeps the VM (no taking turns)
+            time.sleep(8)
+            check("9 the connection that answers keeps the VM when the old one wakes up", http("GET", door2 + "/hello", timeout=3)[0] == 200)
+            stop("desktop-bridge-2")
+            check("9 and the first bridge is back in once the other is gone", bool(until(lambda: http("GET", door_d + "/hello", timeout=3)[0] == 200, 60)))
+
         # ---- nothing secret in what the pieces logged
-        logs = "".join(open(log(n), errors="replace").read() for n in ("api", "vm-agent", "desktop-bridge") if os.path.exists(log(n)))
+        logs = "".join(open(log(n), errors="replace").read() for n in ("api", "vm-agent", "desktop-bridge", "desktop-bridge-2") if os.path.exists(log(n)))
         check("no user token, enrollment token or hub token in the control plane and bridge logs", not any(s and s in logs for s in (token, enroll, A.root, B.root)))
         check("the bridges say when they connect (an operator can see what the tunnel is doing)", "connected to enterprise relay" in logs)
     except Done: pass  # a check that the rest depends on failed, or there was nothing more to run

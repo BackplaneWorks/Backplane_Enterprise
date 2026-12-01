@@ -8,7 +8,7 @@ use crate::lifecycle::{
     VmProvisioner, VmState,
 };
 use crate::protocol::{RelayChannel, RelayFrame, MAX_WS_MESSAGE_BYTES};
-use crate::registry::{TunnelPacket, TunnelRegistry};
+use crate::registry::{ClientProbe, TunnelPacket, TunnelRegistry};
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path, State, WebSocketUpgrade};
 use axum::response::IntoResponse;
@@ -30,6 +30,11 @@ const ACTIVITY_TOUCH_THROTTLE: Duration = Duration::from_secs(60);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a VM's attached desktop session has to answer a ping when another connect arrives
+/// for the same VM. A session that answers keeps its slot; one that does not is a dead socket
+/// (the desktop changed network, slept, or lost power) and gives way at once instead of after
+/// `WS_IDLE_TIMEOUT`.
+const CLIENT_PROBE_WAIT: Duration = Duration::from_secs(3);
 const MAX_FRAMES_PER_MIN: u32 = 12_000;
 const MAX_BYTES_PER_MIN: u64 = 64 * 1024 * 1024;
 const ENROLL_TOKEN_TTL_SECS: i64 = 15 * 60;
@@ -1048,9 +1053,7 @@ async fn desktop_ws_connect(
         return Err(Error::NotFound);
     }
 
-    if state.registry.has_active_client(principal.tenant_id, vm_id).await {
-        return Err(Error::conflict("boat vm already has an active desktop session"));
-    }
+    let contested = state.registry.has_active_client(principal.tenant_id, vm_id).await;
 
     let now = OffsetDateTime::now_utc();
     if vm_state != VmState::Running {
@@ -1075,6 +1078,27 @@ async fn desktop_ws_connect(
     }
 
     tx.commit().await?;
+
+    // One desktop session per VM. A caller allowed on this VM (checked above) who finds the slot
+    // taken does not hijack a live session: the incumbent is pinged and keeps the slot if it
+    // answers. Only a session whose peer is gone gives way. (Probed after the row lock is released.)
+    if contested {
+        match state
+            .registry
+            .probe_active_client(principal.tenant_id, vm_id, CLIENT_PROBE_WAIT)
+            .await
+        {
+            ClientProbe::Alive => {
+                return Err(Error::conflict("this VM already has an active desktop session"));
+            }
+            ClientProbe::Silent(stale) => {
+                if state.registry.evict_client(principal.tenant_id, vm_id, stale).await {
+                    tracing::info!(tenant_id = %principal.tenant_id, %vm_id, "replaced a desktop session whose peer no longer answers");
+                }
+            }
+            ClientProbe::Free => {}
+        }
+    }
 
     let session_id = Uuid::new_v4();
     Ok(ws
@@ -1221,9 +1245,9 @@ async fn handle_desktop_socket(
         let _ = tokio::time::timeout(state.config.wake_timeout, notify.notified()).await;
     }
 
-    let (to_vm_tx, mut from_vm_rx, mut shutdown_rx) = match state
+    let (to_vm_tx, mut from_vm_rx, mut shutdown_rx, mut control) = match state
         .registry
-        .attach_client(tenant_id, vm_id, session_id)
+        .attach_client_with_control(tenant_id, vm_id, session_id)
         .await
     {
         Ok(tuple) => tuple,
@@ -1252,6 +1276,9 @@ async fn handle_desktop_socket(
     let mut last_activity_touch: Option<Instant> = None;
     let mut last_rx = Instant::now();
     let mut rate = FrameRateLimiter::new(MAX_FRAMES_PER_MIN, MAX_BYTES_PER_MIN);
+    // A newcomer's liveness probe waiting for this peer's next frame (see `CLIENT_PROBE_WAIT`).
+    let mut probe_ack: Option<tokio::sync::oneshot::Sender<()>> = None;
+    let mut close_reason = "closed";
 
     loop {
         tokio::select! {
@@ -1268,7 +1295,25 @@ async fn handle_desktop_socket(
                     break;
                 }
             }
+            Some(ack) = control.probe_rx.recv() => {
+                // Any frame this peer sends from now on (the pong, or traffic) answers the probe.
+                probe_ack = Some(ack);
+                if !send_ws_timed(&mut ws_tx, Message::Ping(b"probe".to_vec().into())).await {
+                    break;
+                }
+            }
+            _ = control.kick.notified() => {
+                close_reason = "replaced";
+                let _ = send_ws_timed(&mut ws_tx, Message::Close(None)).await;
+                break;
+            }
             maybe_msg = ws_rx.next() => {
+                if matches!(maybe_msg, Some(Ok(_))) {
+                    control.heard();
+                    if let Some(ack) = probe_ack.take() {
+                        let _ = ack.send(());
+                    }
+                }
                 match maybe_msg {
                     Some(Ok(Message::Binary(bytes))) => {
                         last_rx = Instant::now();
@@ -1362,7 +1407,7 @@ async fn handle_desktop_socket(
         .detach_client(tenant_id, vm_id, session_id)
         .await;
 
-    close_desktop_session_record(&state, &principal, vm_id, session_id, "closed").await;
+    close_desktop_session_record(&state, &principal, vm_id, session_id, close_reason).await;
 }
 
 /// Boat VM outbound mTLS tunnel endpoint.
