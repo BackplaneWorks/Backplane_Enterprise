@@ -8,7 +8,7 @@
 -- A row is valid only while ALL of this still holds (checked at every use,
 -- in `bp_ent_push::vm_token`): not revoked, not expired, the VM is running,
 -- it was not stopped and started again since (`vm_started_at`), it is still
--- assigned to `user_id`, that person and the workspace are active, and the
+-- assigned to `user_id` in the same tenure (`assignment_gen`), that person and the workspace are active, and the
 -- device certificate it was issued to (`cert_serial`) is unrevoked and
 -- unexpired. Only a SHA-256 of the token is stored.
 --
@@ -21,6 +21,8 @@ CREATE TABLE vm_push_tokens (
   user_id        uuid NOT NULL,
   cert_serial    text NOT NULL CHECK (length(cert_serial) BETWEEN 8 AND 64),
   vm_started_at  timestamptz NOT NULL,
+  -- boat_vms.assignment_gen when issued: A -> B -> A does not bring it back.
+  assignment_gen bigint NOT NULL,
   token_hash     bytea NOT NULL UNIQUE CHECK (octet_length(token_hash) = 32),
   created_at     timestamptz NOT NULL DEFAULT now(),
   expires_at     timestamptz NOT NULL,

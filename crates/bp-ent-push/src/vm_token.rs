@@ -12,7 +12,8 @@
 //! its identity with its device certificate) and hands the VM its token.
 //! [`verify`] re-checks, at every use, everything the token was issued on:
 //! the VM is running and was not restarted since, it is still assigned to
-//! the same active person in an active workspace, and the certificate it
+//! the same active person in the same tenure of that assignment (giving the
+//! VM to someone else and back is a new tenure), in an active workspace, and the certificate it
 //! was issued to is neither revoked nor expired. A stop and wake, a
 //! reassignment, a certificate revocation or a suspension each end it; none
 //! of them can be undone into reviving an old token.
@@ -43,7 +44,7 @@ pub struct VmSender {
 /// `vm_push_tokens t`, `boat_vms b`, `users u`, `tenants o`, `boat_device_certs c`.
 const LIVE: &str = "t.revoked_at IS NULL AND t.expires_at > now() \
     AND b.state IN ('provisioning', 'running') AND b.started_at IS NOT NULL AND b.started_at = t.vm_started_at \
-    AND b.assigned_user_id = t.user_id AND u.status = 'active' AND o.status = 'active' \
+    AND b.assigned_user_id = t.user_id AND b.assignment_gen = t.assignment_gen AND u.status = 'active' AND o.status = 'active' \
     AND c.revoked_at IS NULL AND c.expires_at > now()";
 
 const FROM: &str = "FROM vm_push_tokens t \
@@ -96,7 +97,7 @@ pub struct Issued {
 /// `(tenant, vm)` over mutual TLS and that it is unrevoked.
 pub async fn ensure(tx: &mut Tx, tenant: TenantId, vm: Uuid, cert_serial: &str, have: Option<Uuid>) -> Result<Option<Issued>> {
     let row = sqlx::query(
-        "SELECT b.assigned_user_id, b.started_at, c.expires_at \
+        "SELECT b.assigned_user_id, b.assignment_gen, b.started_at, c.expires_at \
          FROM boat_vms b \
          JOIN boat_device_certs c ON c.tenant_id = b.tenant_id AND c.vm_id = b.id AND c.serial_hex = $3 \
          JOIN users u ON u.tenant_id = b.tenant_id AND u.id = b.assigned_user_id \
@@ -114,6 +115,7 @@ pub async fn ensure(tx: &mut Tx, tenant: TenantId, vm: Uuid, cert_serial: &str, 
         return Ok(None);
     };
     let user: Uuid = row.get("assigned_user_id");
+    let generation: i64 = row.get("assignment_gen");
     let started: time::OffsetDateTime = row.get("started_at");
     let expires: time::OffsetDateTime = row.get("expires_at");
 
@@ -138,8 +140,8 @@ pub async fn ensure(tx: &mut Tx, tenant: TenantId, vm: Uuid, cert_serial: &str, 
     let token = format!("{PREFIX}{}_{}", tenant.0.simple(), random_token(32));
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO vm_push_tokens (id, tenant_id, vm_id, user_id, cert_serial, vm_started_at, token_hash, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO vm_push_tokens (id, tenant_id, vm_id, user_id, cert_serial, vm_started_at, token_hash, expires_at, assignment_gen) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(id)
     .bind(tenant.0)
@@ -149,6 +151,7 @@ pub async fn ensure(tx: &mut Tx, tenant: TenantId, vm: Uuid, cert_serial: &str, 
     .bind(started)
     .bind(sha256(token.as_bytes()).as_slice())
     .bind(expires)
+    .bind(generation)
     .execute(&mut **tx)
     .await?;
     audit::append_system(

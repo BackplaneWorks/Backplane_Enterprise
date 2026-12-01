@@ -14,6 +14,8 @@
 //! - Granting needs both halves: the caller must be allowed to use this remote hub
 //!   (the same rule as connecting a desktop to it) AND be able to reveal the
 //!   secret themselves. Nobody can hand a remote hub something they cannot read.
+//! - A grant belongs to one tenure of the remote hub's assignment: giving
+//!   the hub to someone else and back does not bring earlier grants back.
 //! - A grant keeps working only while both stay true. Every sync re-checks
 //!   that the granter is still active, still the remote hub's person, and can
 //!   still reveal the secret; otherwise the secret silently drops out and
@@ -186,7 +188,8 @@ struct SyncPush {
 /// A grant row joined with its secret, its granter and its remote hub.
 const GRANT_COLS: &str = "g.secret_id, g.granted_by, g.created_at AS granted_at, g.synced_version, g.synced_at, \
     v.scope, v.owner_user_id, v.name, v.allowed_roles, v.version, v.value_enc, \
-    u.status AS granter_status, u.role AS granter_role, u.email AS granter_email, b.assigned_user_id";
+    u.status AS granter_status, u.role AS granter_role, u.email AS granter_email, b.assigned_user_id, \
+    g.assignment_gen, b.assignment_gen AS vm_assignment_gen";
 
 const GRANT_FROM: &str = "FROM vm_secret_grants g \
     JOIN vault_secrets v ON v.tenant_id = g.tenant_id AND v.id = g.secret_id \
@@ -199,6 +202,11 @@ const GRANT_FROM: &str = "FROM vm_secret_grants g \
 fn grant_live(row: &sqlx::postgres::PgRow) -> bool {
     let granter: Uuid = row.get("granted_by");
     if row.get::<String, _>("granter_status") != "active" {
+        return false;
+    }
+    // Made under an earlier tenure of the VM's assignment (it was given to
+    // someone else since, even if it is back with the granter now).
+    if row.get::<i64, _>("assignment_gen") != row.get::<i64, _>("vm_assignment_gen") {
         return false;
     }
     let Ok(role) = Role::parse(&row.get::<String, _>("granter_role")) else { return false };
@@ -247,9 +255,9 @@ async fn grant_rows(tx: &mut Tx, tenant: bp_ent_core::TenantId, vm: Uuid, lock: 
 
 /// The remote hub `vm`, if the caller may use it (else 404 / 403 exactly as for a
 /// desktop connection).
-async fn usable_vm(tx: &mut Tx, p: &Principal, vm: Uuid) -> Result<()> {
+async fn usable_vm(tx: &mut Tx, p: &Principal, vm: Uuid) -> Result<i64> {
     require_vault(p)?;
-    let row = sqlx::query("SELECT assigned_user_id, state FROM boat_vms WHERE tenant_id = $1 AND id = $2")
+    let row = sqlx::query("SELECT assigned_user_id, state, assignment_gen FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR SHARE")
         .bind(p.tenant_id.0)
         .bind(vm)
         .fetch_optional(&mut **tx)
@@ -259,7 +267,7 @@ async fn usable_vm(tx: &mut Tx, p: &Principal, vm: Uuid) -> Result<()> {
     if row.get::<String, _>("state") == "terminated" {
         return Err(Error::NotFound);
     }
-    Ok(())
+    Ok(row.get("assignment_gen"))
 }
 
 // ---------------------------------------------------------------- handlers
@@ -302,7 +310,7 @@ async fn list_grants(State(st): State<GrantState>, p: Principal, Path(vm): Path<
 
 async fn grant(State(st): State<GrantState>, p: Principal, Path((vm, secret)): Path<(Uuid, Uuid)>) -> Result<StatusCode> {
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
-    usable_vm(&mut tx, &p, vm).await?;
+    let generation = usable_vm(&mut tx, &p, vm).await?;
     let row = sqlx::query("SELECT scope, owner_user_id, name, allowed_roles, version FROM vault_secrets WHERE tenant_id = $1 AND id = $2 FOR SHARE")
         .bind(p.tenant_id.0)
         .bind(secret)
@@ -324,17 +332,19 @@ async fn grant(State(st): State<GrantState>, p: Principal, Path((vm, secret)): P
     if held >= MAX_GRANTS_PER_VM {
         return Err(Error::conflict(format!("a remote hub can be given at most {MAX_GRANTS_PER_VM} secrets")));
     }
-    // Granting again (say, by the remote hub's new person) takes the grant over and
-    // makes the remote hub fetch the value afresh.
+    // Granting again (by the remote hub's new person, or by the same person
+    // in a new tenure) takes the grant over and makes the hub fetch afresh.
     let fresh = sqlx::query(
-        "INSERT INTO vm_secret_grants (tenant_id, vm_id, secret_id, granted_by) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (tenant_id, vm_id, secret_id) DO UPDATE SET granted_by = EXCLUDED.granted_by \
-           WHERE vm_secret_grants.granted_by <> EXCLUDED.granted_by",
+        "INSERT INTO vm_secret_grants (tenant_id, vm_id, secret_id, granted_by, assignment_gen) VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (tenant_id, vm_id, secret_id) DO UPDATE \
+           SET granted_by = EXCLUDED.granted_by, assignment_gen = EXCLUDED.assignment_gen, created_at = now(), synced_version = NULL, synced_at = NULL \
+           WHERE vm_secret_grants.granted_by <> EXCLUDED.granted_by OR vm_secret_grants.assignment_gen <> EXCLUDED.assignment_gen",
     )
     .bind(p.tenant_id.0)
     .bind(vm)
     .bind(secret)
     .bind(p.user_id.0)
+    .bind(generation)
     .execute(&mut *tx)
     .await?
     .rows_affected();

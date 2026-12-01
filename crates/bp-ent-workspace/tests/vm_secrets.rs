@@ -282,6 +282,25 @@ async fn a_vm_only_ever_gets_what_its_own_person_could_reveal() {
     assert!(names(&r).is_empty(), "ann's secrets do not follow the VM to bob");
     sqlx::query("UPDATE boat_vms SET assigned_user_id = $2 WHERE id = $1").bind(ann_vm).bind(ann.user_id.0).execute(db.admin_pool()).await.unwrap();
 
+    // ...and back to ann: a new tenure. What she granted in the earlier one does not return by itself.
+    let (_, r) = sync(&mtls, Some(&ann_cert), json!({})).await;
+    assert!(names(&r).is_empty(), "A -> B -> A does not bring the earlier grants back");
+    let (_, r) = call(&app, Method::GET, &format!("/v1/vms/{ann_vm}/secrets"), &ann_s, None).await;
+    assert!(r.as_array().unwrap().iter().all(|g| g["status"] == "blocked"), "{r}");
+    // The assignment counter cannot be rewound to revive them.
+    sqlx::query("UPDATE boat_vms SET assignment_gen = 0 WHERE id = $1").bind(ann_vm).execute(db.admin_pool()).await.unwrap();
+    let gen: i64 = sqlx::query_scalar("SELECT assignment_gen FROM boat_vms WHERE id = $1").bind(ann_vm).fetch_one(db.admin_pool()).await.unwrap();
+    assert_eq!(gen, 2);
+    // She gives it again, knowingly: delivered afresh.
+    let (s, _) = call(&app, Method::PUT, &format!("/v1/vms/{ann_vm}/secrets/{ann_key}"), &ann_s, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    // (The VM dropped it when it was withdrawn, so it holds nothing and asks afresh.)
+    let (_, r) = sync(&mtls, Some(&ann_cert), json!({})).await;
+    assert_eq!(names(&r), vec![("GH_TOKEN".to_string(), Some("ghp-ann-canary".to_string()))]);
+    let (_, r) = call(&app, Method::GET, &format!("/v1/vms/{ann_vm}/secrets"), &ann_s, None).await;
+    let st: Vec<(&str, &str)> = r.as_array().unwrap().iter().map(|g| (g["name"].as_str().unwrap(), g["status"].as_str().unwrap())).collect();
+    assert_eq!(st, [("digikey-api-key", "blocked"), ("gh-token", "delivered")], "only what she gave again");
+
     // A revoked or unknown certificate, and a stopped or terminated VM, get nothing.
     let unknown = VerifiedBoatIdentity { serial_hex: "deadbeefdeadbeef".into(), ..ann_cert.clone() };
     let (s, _) = sync(&mtls, Some(&unknown), json!({})).await;
@@ -486,6 +505,17 @@ async fn a_vm_can_alert_its_persons_phones_and_do_nothing_else() {
     assert_eq!(push_send(&push, &tok5).await.0, StatusCode::OK);
     assert_eq!(sent(&apns), vec![bob_phone.clone()]);
 
+    // Back to ann with no sync and no restart in between: her earlier credential stays dead.
+    sqlx::query("UPDATE boat_vms SET assigned_user_id = $2 WHERE id = $1").bind(vm_id).bind(ann.user_id.0).execute(db.admin_pool()).await.unwrap();
+    assert_eq!(push_send(&push, &tok4).await.0, StatusCode::UNAUTHORIZED, "A -> B -> A does not revive A's credential");
+    assert_eq!(push_send(&push, &tok5).await.0, StatusCode::UNAUTHORIZED, "nor keep B's");
+    sqlx::query("UPDATE boat_vms SET assigned_user_id = $2 WHERE id = $1").bind(vm_id).bind(bob.user_id.0).execute(db.admin_pool()).await.unwrap();
+    assert_eq!(push_send(&push, &tok5).await.0, StatusCode::UNAUTHORIZED, "B -> A -> B neither");
+    let r = pull(&cert2, None).await;
+    let tok5 = r["push"]["token"].as_str().unwrap().to_string();
+    assert_eq!(push_send(&push, &tok5).await.0, StatusCode::OK);
+    sent(&apns);
+
     // Bob is suspended: dead, and the sync hands out none. Unassigned: none.
     sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1").bind(bob.user_id.0).execute(db.admin_pool()).await.unwrap();
     assert_eq!(push_send(&push, &tok5).await.0, StatusCode::UNAUTHORIZED);
@@ -500,9 +530,9 @@ async fn a_vm_can_alert_its_persons_phones_and_do_nothing_else() {
     // Only a hash is stored; issuing and sending are audited, without the credential.
     let all = [&tok1, &tok2, &tok3, &tok4, &tok5];
     let stored: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT token_hash FROM vm_push_tokens").fetch_all(db.admin_pool()).await.unwrap();
-    assert_eq!(stored.len(), 5);
+    assert_eq!(stored.len(), 6);
     let log = audit(&db, t).await;
-    assert_eq!(log.iter().filter(|(a, k, _)| a == "push.vm_credential_issued" && k == "system").count(), 5);
+    assert_eq!(log.iter().filter(|(a, k, _)| a == "push.vm_credential_issued" && k == "system").count(), 6);
     assert!(log.iter().any(|(a, k, d)| a == "push.sent" && k == "system" && d.contains(&vm_id.to_string())));
     assert!(!log.iter().any(|(_, _, d)| all.iter().any(|t| d.contains(t.as_str()))));
 }
