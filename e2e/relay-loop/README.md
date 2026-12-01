@@ -22,7 +22,8 @@ What it proves (each line of output is one check; exit 1 when any failed):
 1. the tunnel answers in both directions and its door refuses every path, method and query off the allowlist
 2. the hubs pair through the tunnel (code, check code, approval)
 3. a message from the desktop reaches the remote hub's uberbot, the agent runs **there**, the answer is back on the
-   desktop, and the hubs hold one live socket through the relay (replies stream over it)
+   desktop, the hubs hold one live socket through the relay, and the reply reaches the desktop's client piece by
+   piece while the remote agent is still writing
 4. – 7. a message written while the desktop bridge / the relay itself / the remote hub / the VM's agent is down is
    held, arrives **exactly once** by itself afterwards, and is answered
 8. no user token, enrollment token or hub token is in the control plane's or the bridges' logs

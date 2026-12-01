@@ -180,7 +180,7 @@ def main():
             env = {"PATH": f"{root}/bin:/usr/bin:/bin", "HOME": f"{root}/{name}", "BACKPLANE_NO_UPDATE": "1", "BACKPLANE_AGENTS": f"{root}/bin",
                    "BACKPLANE_ORDER_SERVER": "http://127.0.0.1:9", "BACKPLANE_KEYRING_LOCKED": "0", "BACKPLANE_PEERS": f"http://127.0.0.1:{peer_door}",
                    "BACKPLANE_URL": f"http://127.0.0.1:{seen_at}", "BACKPLANE_NAME": name, "FAKE_LOG": f"{root}/{name}/standin.log",
-                   "BP_STANDIN_MODE": "stream", "BP_STREAM_N": "2", "BP_STREAM_MS": "50"}
+                   "BP_STANDIN_MODE": "stream", "BP_STREAM_N": "6", "BP_STREAM_MS": "300"}
             if o.over_link and name == "desktop": del env["BACKPLANE_URL"]; env["BACKPLANE_PEERS"] = ""
             if name == "vm" and o.vm_hub_env_file:  # a real agent on the remote hub, signed in by nothing but what that file hands it
                 env["PATH"] = os.environ["PATH"]; del env["BACKPLANE_AGENTS"]
@@ -302,6 +302,23 @@ def main():
 
         held_socket("3")
         t0 = time.time(); say("3", "hello bub from the desktop", "m-loop-1"); print(f"         (3 round trip {time.time() - t0:.1f}s incl. 3s settle)")
+
+        # the reply streams: the desktop's client is sent the text piece by piece while the agent on the remote hub is still writing
+        live = Data(A, A.root)
+        try:
+            live.ok("subscribe", {"topic": "thread", "thread": fth})
+            rpc(A, "turn.start", {"thread": fth, "text": "now watch this stream", "msg": "m-loop-live"})
+            pieces, t_end = [], None; end = time.time() + (240 if o.vm_hub_env_file else 60)
+            while time.time() < end and not (t_end and time.time() > t_end + 1):
+                n = len(live.pushes); live.pump(0.2)
+                for q in live.pushes[n:]:
+                    if q.get("k") == "text" and q.get("thread") == fth and q.get("append"): pieces.append((time.time(), q["append"]))
+                if not t_end and answer_after("now watch this stream"): t_end = time.time()
+            spread = (pieces[-1][0] - pieces[0][0]) if pieces else 0
+            check("3 the reply streams to the desktop piece by piece while the remote agent is still writing", len(pieces) >= 2 and (o.vm_hub_env_file or spread >= 0.6),
+                  f"{len(pieces)} pieces over {spread:.1f}s" + (f", first {t_end - pieces[0][0]:.1f}s before the answer was whole" if pieces and t_end else ""))
+        finally:
+            live.close()
 
         if o.vm_hub_env_file:  # a real model answers: one turn proves the sign-in; the outages below are the transport's, proven with the stand-in
             report("4-7 messages written during outages", "not run", "not repeated with a real agent")
