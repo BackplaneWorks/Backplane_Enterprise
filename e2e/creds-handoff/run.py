@@ -137,13 +137,21 @@ def mode(path):
 
 
 def cleanup():
-    for p in procs:
-        if p.poll() is None:
-            p.send_signal(signal.SIGTERM)
+    # Ask all, then wait for each to be really gone (killed if it must be): a hub still
+    # writing would put the folder back after it is removed below.
+    live = [p for p in reversed(procs) if p.poll() is None]
+    for p in live:
+        p.send_signal(signal.SIGTERM)
+    deadline = time.time() + 5
+    for p in live:
+        try:
+            p.wait(timeout=max(0.1, deadline - time.time()))
+        except Exception:
+            p.kill()
             try:
                 p.wait(timeout=5)
             except Exception:
-                p.kill()
+                pass
     try:
         psql(ADMIN_PG, f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{DB}' AND pid <> pg_backend_pid();")
         psql(ADMIN_PG, f'DROP DATABASE IF EXISTS "{DB}";')
@@ -686,6 +694,17 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     check(audit.count("vault.secret_revealed") >= 4 and "vm_sync" in audit and "vault.secret_granted_to_vm" in audit and "vault.secret_revoked_from_vm" in audit,
           "every handoff, disclosure and revocation is in the audit log")
 
+
+def _stopped(signum, _frame):
+    # A timeout or a cut-off run sends SIGTERM/SIGHUP, which would otherwise end Python without `finally`:
+    # the API, hubs, agents and the database would be left behind.
+    for s_ in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s_, signal.SIG_IGN)   # `timeout` signals twice (the child, then its group): the second must not cut the cleanup short
+    raise SystemExit(128 + signum)
+
+
+for _sig in (signal.SIGTERM, signal.SIGHUP):
+    signal.signal(_sig, _stopped)
 
 try:
     main()
