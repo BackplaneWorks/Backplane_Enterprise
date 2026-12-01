@@ -1,0 +1,32 @@
+name: VM image validation
+
+on:
+  push:
+    branches: [main]
+    paths: ["infra/boat/**", ".github/workflows/vm-image.yml"]
+  pull_request:
+    paths: ["infra/boat/**", ".github/workflows/vm-image.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Packer
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location \
+            https://releases.hashicorp.com/packer/1.11.2/packer_1.11.2_linux_amd64.zip -o packer.zip
+          echo 'ced13efc257d0255932d14b8ae8f38863265133739a007c430cae106afcfc45a  packer.zip' | sha256sum --check -
+          unzip -q packer.zip packer
+      - name: Validate the VM image template
+        run: |
+          template=infra/boat/packer/boat-vm.pkr.hcl
+          "$RUNNER_TEMP/packer" init "$template"
+          "$RUNNER_TEMP/packer" validate "$template"
