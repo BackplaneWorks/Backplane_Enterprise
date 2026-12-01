@@ -143,6 +143,7 @@ pub fn client_router_with_state(state: RelayState) -> Router {
             .route("/v1/vms/{id}/enroll", post(mint_enrollment_token))
             .route("/v1/machines/desktop/link", post(desktop_link))
             .route("/v1/machines/desktop/{id}/unlink", post(desktop_unlink))
+            .route("/v1/machines/desktop/allow", post(desktop_allow))
             .route("/v1/relay/desktop/connect/{vm_id}", get(desktop_ws_connect))
             .with_state(state.clone()),
         &state.ctx,
@@ -1131,6 +1132,19 @@ pub struct DesktopLinkRequest {
     pub device_id: String,
     pub name: String,
     pub csr_pem: String,
+    /// The owner asks, on that desktop, for a hub they unlinked in the portal
+    /// to be linked again. Never lifts an admin's unlink.
+    #[serde(default)]
+    pub relink: bool,
+}
+
+/// 409 with a `reason` the desktop can act on (`unlinked`, `unlinked_by_admin`).
+fn link_blocked(reason: &'static str, message: &'static str) -> axum::response::Response {
+    (
+        axum::http::StatusCode::CONFLICT,
+        Json(serde_json::json!({ "error": { "code": "conflict", "reason": reason, "message": message } })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Serialize)]
@@ -1160,7 +1174,7 @@ async fn desktop_link(
     State(state): State<RelayState>,
     principal: Principal,
     Json(req): Json<DesktopLinkRequest>,
-) -> Result<Json<DesktopLinkResponse>> {
+) -> Result<axum::response::Response> {
     if !state.desktop_autolink {
         return Err(Error::NotFound);
     }
@@ -1186,6 +1200,37 @@ async fn desktop_link(
         .bind(format!("desktop-link|{}|{}", principal.tenant_id.0, principal.user_id.0))
         .execute(&mut *tx)
         .await?;
+
+    // An Unlink from the portal sticks until it is taken back.
+    let blocks: Vec<String> = sqlx::query_scalar(
+        "SELECT blocked_by FROM desktop_link_blocks \
+         WHERE tenant_id = $1 AND user_id = $2 AND device_id IN ('', $3)",
+    )
+    .bind(principal.tenant_id.0)
+    .bind(principal.user_id.0)
+    .bind(&req.device_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if blocks.iter().any(|b| b == "admin") {
+        return Ok(link_blocked(
+            "unlinked_by_admin",
+            "an admin unlinked this account's desktop hub; ask an admin to allow it again",
+        ));
+    }
+    if !blocks.is_empty() {
+        if !req.relink {
+            return Ok(link_blocked(
+                "unlinked",
+                "this desktop hub was unlinked; link it again from the desktop",
+            ));
+        }
+        sqlx::query("DELETE FROM desktop_link_blocks WHERE tenant_id = $1 AND user_id = $2 AND device_id = $3")
+            .bind(principal.tenant_id.0)
+            .bind(principal.user_id.0)
+            .bind(&req.device_id)
+            .execute(&mut *tx)
+            .await?;
+    }
 
     let existing = sqlx::query(
         "SELECT id, assigned_user_id FROM boat_vms \
@@ -1323,15 +1368,56 @@ async fn desktop_link(
         ca_cert_pem: signed.ca_cert_pem,
         expires_at: fmt_rfc3339(signed.expires_at),
         relay_url: state.desktop_relay_url.clone().unwrap_or_default(),
-    }))
+    })
+    .into_response())
 }
 
-/// Unlink a desktop hub: its owner (signing out) or an admin. Revokes its
-/// certificates, drops its tunnel and retires the machine. Safe to repeat.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DesktopUnlinkRequest {
+    /// The desktop itself is signing out: unlink and leave no block, so the
+    /// next sign-in there links again. Only the owner may say so.
+    #[serde(default)]
+    pub sign_out: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DesktopAllowRequest {
+    pub user_id: Uuid,
+}
+
+async fn retire_desktop_machine(tx: &mut bp_ent_core::Tx, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+    sqlx::query("UPDATE boat_vms SET state = 'terminated', stopped_at = now() WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "UPDATE boat_device_certs SET revoked_at = now() \
+         WHERE tenant_id = $1 AND vm_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(tenant_id.0)
+    .bind(vm_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Unlink a desktop hub. Revokes its certificates, drops its tunnel and
+/// retires the machine. Safe to repeat.
+///
+/// - The desktop signing out (`signOut`, owner only): nothing else; the next
+///   sign-in there links again.
+/// - The owner, from the portal: that desktop stays unlinked until the owner
+///   links it again on the desktop itself.
+/// - An admin, on someone else's desktop hub: every desktop hub of that person
+///   is retired and they link none until an admin allows it again.
 async fn desktop_unlink(
     State(state): State<RelayState>,
     principal: Principal,
     Path(vm_id): Path<Uuid>,
+    body: Option<Json<DesktopUnlinkRequest>>,
 ) -> Result<Json<serde_json::Value>> {
     if !state.desktop_autolink {
         return Err(Error::NotFound);
@@ -1339,9 +1425,10 @@ async fn desktop_unlink(
     if principal.auth == AuthKind::DeviceToken {
         return Err(Error::Forbidden);
     }
+    let sign_out = body.map(|Json(b)| b.sign_out).unwrap_or(false);
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     let row = sqlx::query(
-        "SELECT assigned_user_id, state, link_token_id FROM boat_vms \
+        "SELECT assigned_user_id, state, device_id FROM boat_vms \
          WHERE tenant_id = $1 AND id = $2 AND kind = 'desktop' FOR UPDATE",
     )
     .bind(principal.tenant_id.0)
@@ -1351,43 +1438,117 @@ async fn desktop_unlink(
     .ok_or(Error::NotFound)?;
 
     let owner: Option<Uuid> = row.get("assigned_user_id");
+    let device_id: Option<String> = row.get("device_id");
     let is_owner = owner == Some(principal.user_id.0) && principal.can(Permission::VmUse);
     if !is_owner && !principal.can(Permission::VmManage) {
         return Err(Error::NotFound);
     }
+    if sign_out && !is_owner {
+        return Err(Error::invalid("only the desktop's own account can sign it out"));
+    }
 
     let was_live = row.get::<String, _>("state") != "terminated";
+    let mut dropped: Vec<Uuid> = Vec::new();
     if was_live {
-        sqlx::query(
-            "UPDATE boat_vms SET state = 'terminated', stopped_at = now() WHERE tenant_id = $1 AND id = $2",
-        )
-        .bind(principal.tenant_id.0)
-        .bind(vm_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE boat_device_certs SET revoked_at = now() \
-             WHERE tenant_id = $1 AND vm_id = $2 AND revoked_at IS NULL",
-        )
-        .bind(principal.tenant_id.0)
-        .bind(vm_id)
-        .execute(&mut *tx)
-        .await?;
+        retire_desktop_machine(&mut tx, principal.tenant_id, vm_id).await?;
+        dropped.push(vm_id);
         audit::append(
             &mut tx,
             &principal,
             "desktop_machine.unlinked",
             &format!("vm:{vm_id}"),
-            serde_json::json!({ "by_owner": is_owner }),
+            serde_json::json!({ "by_owner": is_owner, "sign_out": sign_out }),
+        )
+        .await?;
+
+        if is_owner && !sign_out {
+            if let Some(device) = device_id.as_deref() {
+                sqlx::query(
+                    "INSERT INTO desktop_link_blocks (tenant_id, user_id, device_id, blocked_by, created_by) \
+                     VALUES ($1, $2, $3, 'owner', $2) ON CONFLICT DO NOTHING",
+                )
+                .bind(principal.tenant_id.0)
+                .bind(principal.user_id.0)
+                .bind(device)
+                .execute(&mut *tx)
+                .await?;
+            }
+        } else if !is_owner {
+            if let Some(member) = owner {
+                sqlx::query(
+                    "INSERT INTO desktop_link_blocks (tenant_id, user_id, device_id, blocked_by, created_by) \
+                     VALUES ($1, $2, '', 'admin', $3) ON CONFLICT DO NOTHING",
+                )
+                .bind(principal.tenant_id.0)
+                .bind(member)
+                .bind(principal.user_id.0)
+                .execute(&mut *tx)
+                .await?;
+                // The person's other desktop hubs go with it.
+                let others: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT id FROM boat_vms WHERE tenant_id = $1 AND kind = 'desktop' \
+                     AND assigned_user_id = $2 AND state <> 'terminated' FOR UPDATE",
+                )
+                .bind(principal.tenant_id.0)
+                .bind(member)
+                .fetch_all(&mut *tx)
+                .await?;
+                for other in others {
+                    retire_desktop_machine(&mut tx, principal.tenant_id, other).await?;
+                    dropped.push(other);
+                }
+                audit::append(
+                    &mut tx,
+                    &principal,
+                    "desktop_machine.blocked",
+                    &format!("user:{member}"),
+                    serde_json::json!({ "machines": dropped.len() }),
+                )
+                .await?;
+            }
+        }
+    }
+    tx.commit().await?;
+
+    for id in dropped {
+        state.registry.force_disconnect_vm(principal.tenant_id, id).await;
+    }
+    Ok(Json(serde_json::json!({ "unlinked": true, "id": vm_id })))
+}
+
+/// An admin lets a person link desktop hubs again after an admin unlink.
+async fn desktop_allow(
+    State(state): State<RelayState>,
+    principal: Principal,
+    Json(req): Json<DesktopAllowRequest>,
+) -> Result<Json<serde_json::Value>> {
+    if !state.desktop_autolink {
+        return Err(Error::NotFound);
+    }
+    if principal.auth == AuthKind::DeviceToken {
+        return Err(Error::Forbidden);
+    }
+    principal.require(Permission::VmManage)?;
+    let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
+    let res = sqlx::query(
+        "DELETE FROM desktop_link_blocks WHERE tenant_id = $1 AND user_id = $2 AND device_id = ''",
+    )
+    .bind(principal.tenant_id.0)
+    .bind(req.user_id)
+    .execute(&mut *tx)
+    .await?;
+    if res.rows_affected() > 0 {
+        audit::append(
+            &mut tx,
+            &principal,
+            "desktop_machine.allowed",
+            &format!("user:{}", req.user_id),
+            serde_json::json!({}),
         )
         .await?;
     }
     tx.commit().await?;
-
-    if was_live {
-        state.registry.force_disconnect_vm(principal.tenant_id, vm_id).await;
-    }
-    Ok(Json(serde_json::json!({ "unlinked": true, "id": vm_id })))
+    Ok(Json(serde_json::json!({ "allowed": true, "userId": req.user_id })))
 }
 
 // ------------------------------------------------------ WebSocket Bridges

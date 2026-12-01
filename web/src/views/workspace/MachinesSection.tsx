@@ -228,7 +228,13 @@ export const MachinesSection: React.FC = () => {
       if (!sandboxMode) await api.unlinkDesktopHub(vm.id);
       setBoatVms((prev) => prev.filter((v) => v.id !== vm.id));
       recordAudit('desktop_machine.unlinked', vm.name);
-      notify('success', `${vm.name} unlinked. It links again the next time its owner signs in there.`);
+      const own = !!vm.assignedUserEmail && vm.assignedUserEmail.toLowerCase() === (principal?.email ?? '').toLowerCase();
+      notify(
+        'success',
+        own
+          ? `${vm.name} unlinked. It stays unlinked until you link it again in Backplane on that computer.`
+          : `${vm.name} unlinked. ${vm.assignedUserEmail || 'Its owner'} cannot link a desktop hub until an admin allows it again.`,
+      );
     } catch (err) {
       notify('error', errText(err, 'Could not unlink the desktop hub'));
     } finally {

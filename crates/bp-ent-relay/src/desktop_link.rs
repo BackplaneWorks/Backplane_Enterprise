@@ -34,6 +34,7 @@ pub const EXIT_AUTH: i32 = 3;
 pub const EXIT_DISABLED: i32 = 4;
 pub const EXIT_CONFLICT: i32 = 5;
 pub const EXIT_NO_RELAY_URL: i32 = 6;
+pub const EXIT_UNLINKED: i32 = 7;
 
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
@@ -53,6 +54,10 @@ pub struct LinkOpts {
     pub peer_listen: SocketAddr,
     pub ca_cert: Option<PathBuf>,
     pub relay_url: Option<String>,
+    /// The person asked on this desktop to link again a hub they unlinked in
+    /// the portal: link at once, saying so. Said once per run, so a later
+    /// Unlink in the portal still sticks while this process lives.
+    pub relink: bool,
 }
 
 pub struct UnlinkOpts {
@@ -232,7 +237,7 @@ fn read_token(path: &Path) -> Result<Secret<String>, Stop> {
 /// Make a fresh key, ask the server to link this desktop hub to the signed-in
 /// account, and store the answer. The key is written only after the server
 /// has signed it.
-async fn link_now(opts: &LinkOpts, api: &str, token: &Secret<String>, device: &str) -> Result<LinkFile, LinkError> {
+async fn link_now(opts: &LinkOpts, api: &str, token: &Secret<String>, device: &str, relink: bool) -> Result<LinkFile, LinkError> {
     let retry = |e: anyhow::Error| LinkError::Retry(bridge::scrub_err(&format!("{e:#}")));
     let key = rcgen::KeyPair::generate().map_err(|e| retry(e.into()))?;
     let csr = rcgen::CertificateParams::default()
@@ -243,7 +248,11 @@ async fn link_now(opts: &LinkOpts, api: &str, token: &Secret<String>, device: &s
     let resp = client
         .post(format!("{api}/v1/machines/desktop/link"))
         .bearer_auth(token.expose())
-        .json(&json!({ "deviceId": device, "name": opts.name, "csrPem": csr }))
+        .json(&if relink {
+            json!({ "deviceId": device, "name": opts.name, "csrPem": csr, "relink": true })
+        } else {
+            json!({ "deviceId": device, "name": opts.name, "csrPem": csr })
+        })
         .send()
         .await
         .map_err(|e| LinkError::Retry(format!("could not reach the server ({})", e.without_url())))?;
@@ -265,13 +274,17 @@ async fn link_now(opts: &LinkOpts, api: &str, token: &Secret<String>, device: &s
             }))
         }
         409 => {
-            let msg = resp
-                .json::<Value>()
-                .await
-                .ok()
-                .and_then(|v| v["error"]["message"].as_str().or(v["message"].as_str()).map(str::to_string))
+            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+            let msg = body["error"]["message"]
+                .as_str()
+                .map(str::to_string)
                 .unwrap_or_else(|| "this desktop hub cannot be linked to this account".into());
-            return Err(LinkError::Stop(Stop { code: EXIT_CONFLICT, reason: "conflict", message: bridge::scrub_err(&msg) }));
+            let (code, reason) = match body["error"]["reason"].as_str() {
+                Some("unlinked") => (EXIT_UNLINKED, "unlinked"),
+                Some("unlinked_by_admin") => (EXIT_UNLINKED, "unlinked_by_admin"),
+                _ => (EXIT_CONFLICT, "conflict"),
+            };
+            return Err(LinkError::Stop(Stop { code, reason, message: bridge::scrub_err(&msg) }));
         }
         c => return Err(LinkError::Retry(format!("the server answered {c}"))),
     }
@@ -330,7 +343,8 @@ pub async fn run_desktop_link(opts: LinkOpts) -> anyhow::Result<Stop> {
 
     let mut backoff = RETRY_MIN;
     // Set when the relay keeps refusing the certificate we hold: ask for a new one.
-    let mut force_link = false;
+    let mut force_link = opts.relink;
+    let mut relink = opts.relink;
     let mut failures = 0u32;
     loop {
         let token = match read_token(&opts.token_file) {
@@ -344,9 +358,10 @@ pub async fn run_desktop_link(opts: LinkOpts) -> anyhow::Result<Stop> {
             Some(link) => link,
             None => {
                 emit(json!({ "event": "linking" }));
-                match link_now(&opts, &api, &token, &device).await {
+                match link_now(&opts, &api, &token, &device, relink).await {
                     Ok(link) => {
                         force_link = false;
+                        relink = false;
                         emit(json!({
                             "event": "linked",
                             "machineId": link.machine_id,
@@ -447,7 +462,13 @@ pub async fn run_desktop_unlink(opts: UnlinkOpts) -> anyhow::Result<()> {
         let token = crate::login::read_token_file(&opts.token_file).ok();
         if let (Some(api), Some(token), Ok(id)) = (api, token, uuid::Uuid::parse_str(&link.machine_id)) {
             if let Ok(client) = http(opts.ca_cert.as_ref()) {
-                match client.post(format!("{api}/v1/machines/desktop/{id}/unlink")).bearer_auth(token.expose()).send().await {
+                match client
+                    .post(format!("{api}/v1/machines/desktop/{id}/unlink"))
+                    .bearer_auth(token.expose())
+                    // This desktop is signing out: leave no block, so signing in here links again.
+                    .json(&json!({ "signOut": true }))
+                    .send()
+                    .await {
                     // 404: already gone (or the server has the feature off): nothing left there.
                     Ok(r) if r.status().is_success() || r.status().as_u16() == 404 => on_server = true,
                     Ok(r) => tracing::warn!(status = r.status().as_u16(), "desktop-unlink: the server refused"),

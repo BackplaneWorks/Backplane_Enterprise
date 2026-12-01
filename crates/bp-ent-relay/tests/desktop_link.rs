@@ -301,7 +301,75 @@ async fn a_signed_in_person_links_their_own_desktop_hub_and_nobody_elses() {
     assert_ne!(fresh["machine"]["id"], first["machine"]["id"]);
     // An admin may unlink (but, as the relay test shows, not connect).
     let fresh_id = fresh["machine"]["id"].as_str().unwrap();
+    // Signing a desktop out is the owner's alone to say.
+    let (st, _) = call(&app, Method::POST, &format!("/v1/machines/desktop/{fresh_id}/unlink"), &tok_admin, Some(json!({ "signOut": true }))).await;
+    assert!(st.is_client_error() && st != StatusCode::NOT_FOUND, "{st}");
     assert_eq!(call(&app, Method::POST, &format!("/v1/machines/desktop/{fresh_id}/unlink"), &tok_admin, None).await.0, StatusCode::OK);
+
+    // --- Unlink sticks -----------------------------------------------------
+    let link_with = |tok: String, device: &'static str, relink: bool| {
+        let app = app.clone();
+        async move {
+            let mut body = json!({ "deviceId": device, "name": "desk", "csrPem": csr() });
+            if relink {
+                body["relink"] = json!(true);
+            }
+            call(&app, Method::POST, "/v1/machines/desktop/link", &tok, Some(body)).await
+        }
+    };
+    // The owner unlinked DEV_A in the portal above: the desktop does not link itself back...
+    let (st, body) = link_with(tok1b.clone(), DEV_A, false).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["reason"], "unlinked", "{body}");
+    let live: i64 = sqlx::query_scalar("SELECT count(*) FROM boat_vms WHERE kind = 'desktop' AND device_id = $1 AND tenant_id = $2 AND state <> 'terminated'")
+        .bind(DEV_A)
+        .bind(tenant.0)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(live, 0);
+    // ...the owner's other desktops are not affected...
+    assert_eq!(link_with(tok1b.clone(), "desk-extra-0-xxxxxxxxxxxxxx", false).await.0, StatusCode::OK);
+    // ...and asking for it again on the desktop brings it back, for good.
+    let (st, back) = link_with(tok1b.clone(), DEV_A, true).await;
+    assert_eq!(st, StatusCode::OK, "{back}");
+    assert_eq!(link_with(tok1b.clone(), DEV_A, false).await.0, StatusCode::OK, "the block is gone, not just skipped");
+    // The desktop signing out leaves no block: signing in there links again.
+    let back_id = back["machine"]["id"].as_str().unwrap().to_string();
+    let sign_out = format!("/v1/machines/desktop/{back_id}/unlink");
+    assert_eq!(call(&app, Method::POST, &sign_out, &tok1b, Some(json!({ "signOut": true }))).await.0, StatusCode::OK);
+    assert_eq!(call(&app, Method::POST, &sign_out, &tok1b, None).await.0, StatusCode::OK, "a repeat on a retired machine blocks nothing");
+    assert_eq!(link_with(tok1b.clone(), DEV_A, false).await.0, StatusCode::OK);
+
+    // An admin unlinked Eng Two's desktop above: Eng Two links nothing, whatever the device, relink or not...
+    for (device, relink) in [(DEV_A, false), (DEV_A, true), ("desk-brand-new-device-xxxx", false), ("desk-brand-new-device-xxxx", true)] {
+        let (st, body) = link_with(tok2.clone(), device, relink).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["reason"], "unlinked_by_admin", "{body}");
+    }
+    // ...their other desktop hub went with it...
+    let live2: i64 = sqlx::query_scalar("SELECT count(*) FROM boat_vms WHERE kind = 'desktop' AND assigned_user_id = $1 AND state <> 'terminated'")
+        .bind(eng2.user_id.0)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(live2, 0);
+    // ...a new sign-in does not get round it...
+    let tok2b = tdb.token(&eng2, AuthKind::UserToken).await;
+    assert_eq!(link_with(tok2b.clone(), "desk-brand-new-device-xxxx", true).await.1["error"]["reason"], "unlinked_by_admin");
+    // ...and only an admin lifts it.
+    let allow = json!({ "userId": eng2.user_id.0 });
+    assert_eq!(call(&app, Method::POST, "/v1/machines/desktop/allow", &tok2b, Some(allow.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, Method::POST, "/v1/machines/desktop/allow", &tok_rival, Some(allow.clone())).await.0, StatusCode::OK, "another workspace's admin changes nothing here");
+    assert_eq!(link_with(tok2b.clone(), "desk-brand-new-device-xxxx", false).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&app, Method::POST, "/v1/machines/desktop/allow", &tok_admin, Some(allow)).await.0, StatusCode::OK);
+    assert_eq!(link_with(tok2b.clone(), "desk-brand-new-device-xxxx", false).await.0, StatusCode::OK);
+    let acts: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_log WHERE tenant_id = $1 AND action IN ('desktop_machine.blocked', 'desktop_machine.allowed') ORDER BY seq")
+        .bind(tenant.0)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(acts, vec!["desktop_machine.blocked", "desktop_machine.allowed"]);
     tdb.cleanup().await;
 }
 
@@ -356,6 +424,7 @@ async fn the_real_client_links_connects_is_reachable_by_its_owner_only_and_stops
         peer_listen: free_port(),
         ca_cert: None,
         relay_url: Some(format!("wss://localhost:{}/v1/relay/boat/connect", mtls_addr.port())),
+        relink: false,
     };
     let mut client = tokio::spawn(run_desktop_link(opts()));
 

@@ -83,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
                 peer_listen: one(&f, "peer-listen")?.parse().context("invalid --peer-listen")?,
                 ca_cert: f.get("ca-cert").filter(|v| !v.is_empty()).map(PathBuf::from),
                 relay_url: f.get("relay-url").filter(|v| !v.is_empty()).cloned(),
+                relink: f.contains_key("relink"),
             })
             .await?;
             bp_ent_relay::desktop_link::finish(stop)
@@ -288,7 +289,7 @@ fn parse_flags(args: &[String]) -> anyhow::Result<HashMap<String, String>> {
             .strip_prefix("--")
             .with_context(|| format!("unexpected argument {:?}", args[i]))?;
         // A switch (`--no-browser`) stands alone; anything else takes a value.
-        if matches!(key, "no-browser" | "exit-on-provider-change" | "pair" | "no-over-link") {
+        if matches!(key, "no-browser" | "exit-on-provider-change" | "pair" | "no-over-link" | "relink") {
             out.insert(key.to_string(), "true".to_string());
             i += 1;
             continue;

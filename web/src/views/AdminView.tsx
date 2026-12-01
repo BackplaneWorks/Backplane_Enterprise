@@ -49,7 +49,10 @@ export const AdminView: React.FC = () => {
       if (!sandboxMode) await api.unlinkDesktopHub(vm.id);
       setBoatVms((prev) => prev.filter((v) => v.id !== vm.id));
       recordAudit('desktop_machine.unlinked', vm.name);
-      notify('success', `${vm.name} unlinked.`);
+      notify(
+        'success',
+        `${vm.name} unlinked. It stays unlinked until its owner links it again there, or, if it is not yours, until an admin allows it again.`,
+      );
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Could not unlink desktop hub');
     } finally {
