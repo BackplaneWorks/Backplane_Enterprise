@@ -117,6 +117,8 @@ describe('credentials on a remote hub', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Credentials' }));
     await waitFor(() => expect(screen.getByText('CLAUDE_CODE_OAUTH_TOKEN')).toBeInTheDocument());
     expect(screen.getByText('delivered')).toBeInTheDocument();
+    // No table inside the detail row (it inherits the detail row's cell rules and lays out off-screen).
+    expect(screen.getByText('CLAUDE_CODE_OAUTH_TOKEN').closest('tr.ws-detail table')).toBeNull();
 
     // Only what is not already there is offered; no value is ever on the page.
     const pick = screen.getByLabelText('Secret to give pat-hub') as HTMLSelectElement;
@@ -132,8 +134,7 @@ describe('credentials on a remote hub', () => {
     expect(screen.getByText('pending')).toBeInTheDocument();
     expect(writes).toEqual([{ method: 'PUT', path: `/v1/vms/${VM}/secrets/s-gh` }]);
 
-    const row = screen.getByText('CLAUDE_CODE_OAUTH_TOKEN').closest('tr') as HTMLElement;
-    fireEvent.click(within(row).getByRole('button', { name: 'Take back' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Take back claude-code-oauth-token' }));
     await waitFor(() => expect(screen.queryByText('CLAUDE_CODE_OAUTH_TOKEN')).not.toBeInTheDocument());
     expect(writes[1]).toEqual({ method: 'DELETE', path: `/v1/vms/${VM}/secrets/s-claude` });
   });

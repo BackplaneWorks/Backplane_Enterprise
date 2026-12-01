@@ -90,58 +90,45 @@ const VmCredentials: React.FC<{ vmId: string; vmName: string }> = ({ vmId, vmNam
         Agents on this remote hub get each one as an environment variable. Values stay encrypted in the vault and are
         fetched only by this machine. Changing a secret in the vault updates it here.
       </span>
+      {/* Rows, not a nested table: a table inside a detail row inherits the detail row's cell rules. */}
       {given.length > 0 && (
-        <table className="tbl">
-          <thead>
-            <tr>
-              <th>Secret</th>
-              <th>Available as</th>
-              <th>Status</th>
-              <th className="shrink" aria-label="Actions" />
-            </tr>
-          </thead>
-          <tbody>
-            {given.map((c) => {
-              const st = CREDENTIAL[c.status] ?? CREDENTIAL.pending;
-              return (
-                <tr key={c.secretId}>
-                  <td>
-                    <div className="cell-main mono">{c.name}</div>
-                    <div className="cell-sub">
-                      {c.scope === 'org' ? 'shared' : 'personal'}
-                      {c.grantedBy ? ` · given by ${c.grantedBy}` : ''}
-                    </div>
-                  </td>
-                  <td className="mono">{c.envName}</td>
-                  <td>
-                    <span title={st.hint}>
-                      <Status tone={st.tone}>{st.label}</Status>
-                    </span>
-                    {c.syncedAt && <div className="cell-sub mono">fetched {fmtTime(c.syncedAt)}</div>}
-                  </td>
-                  <td className="shrink">
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={busy === c.secretId}
-                      onClick={() => void takeBack(c)}
-                    >
-                      Take back
-                    </button>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+        <ul className="ws-cred-list" aria-label={`Credentials on ${vmName}`}>
+          {given.map((c) => {
+            const st = CREDENTIAL[c.status] ?? CREDENTIAL.pending;
+            return (
+              <li key={c.secretId} className="ws-cred">
+                <div className="grow">
+                  <div className="cell-main mono">{c.envName}</div>
+                  <div className="cell-sub">
+                    from {c.scope === 'org' ? 'shared' : 'personal'} secret <span className="mono">{c.name}</span>
+                    {c.grantedBy ? ` · given by ${c.grantedBy}` : ''}
+                    {c.syncedAt ? ` · fetched ${fmtTime(c.syncedAt)}` : ''}
+                  </div>
+                </div>
+                <span title={st.hint}>
+                  <Status tone={st.tone}>{st.label}</Status>
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  aria-label={`Take back ${c.name}`}
+                  disabled={busy === c.secretId}
+                  onClick={() => void takeBack(c)}
+                >
+                  Take back
+                </button>
+              </li>
+            );
+          })}
+        </ul>
       )}
       {!load.loading && given.length === 0 && (
         <span className="faint">Nothing given yet: agents here cannot sign in to a model provider or use your API keys.</span>
       )}
       {available.length > 0 ? (
-        <form className="inset-form" onSubmit={(e) => void give(e)}>
+        <form className="row nowrap" onSubmit={(e) => void give(e)}>
           <select
-            className="input"
+            className="input grow"
             aria-label={`Secret to give ${vmName}`}
             value={pick}
             onChange={(e) => setPick(e.target.value)}

@@ -90,3 +90,22 @@
   width: calc(100cqw - 24px);
   max-width: calc(100cqw - 24px);
 }
+
+/* What a remote hub was given: one line each, name left, status and action right. */
+.ws-cred-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+}
+
+.ws-cred {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 10px;
+}
+
+.ws-cred + .ws-cred {
+  border-top: 1px solid var(--line);
+}
