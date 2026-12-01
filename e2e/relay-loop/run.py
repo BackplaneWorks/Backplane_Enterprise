@@ -19,6 +19,8 @@ Checked:
   7  a message written while the VM's agent is down arrives once after it is back
   8  the VM renews its device certificate; the agent takes the new one by itself and messages keep arriving
   9  a desktop whose old connection went silent (open, answering nothing) is let back in within seconds
+ 10  a room on the remote hub is listed on the desktop; posts from the desktop and from a phone client land in it once
+     each, and its posts read back on the desktop
 
   run.py --hub PATH/backplane-hub --backplane-repo PATH/Backplane [--api-bin ..] [--relay-bin ..] [--psql ..]
          [--base-port 18080] [--keep] [--over-link]
@@ -305,6 +307,12 @@ def main():
         held_socket("3")
         t0 = time.time(); say("3", "hello bub from the desktop", "m-loop-1"); print(f"         (3 round trip {time.time() - t0:.1f}s incl. 3s settle)")
 
+        # the other way in: what a phone or web client of the desktop hub sends (data/1 message.send)
+        r = d.ok("message.send", {"thread": fth, "text": "hello bub from the phone", "clientId": "loop-phone-1"})
+        got = until(lambda: count("hello bub from the phone") >= 1, 90); ans = until(lambda: answer_after("hello bub from the phone"), 90) if got else None
+        time.sleep(3)
+        check("3 a phone or web client's message (data/1 message.send) reaches the remote uberbot once and is answered", "_error" not in r and count("hello bub from the phone") == 1 and bool(ans), json.dumps(r)[:160])
+
         # the reply streams: the desktop's client is sent the text piece by piece while the agent on the remote hub is still writing
         live = Data(A, A.root)
         try:
@@ -421,6 +429,23 @@ def main():
             check("9 the connection that answers keeps the VM when the old one wakes up", http("GET", door2 + "/hello", timeout=3)[0] == 200)
             stop("desktop-bridge-2")
             check("9 and the first bridge is back in once the other is gone", bool(until(lambda: http("GET", door_d + "/hello", timeout=3)[0] == 200, 60)))
+
+        # 10 ---- a room on the remote hub, used from the desktop and from a phone client. Last on purpose: each post to a room the
+        # uberbot sits in opens a mailroom lane for it, which the stand-in agent never closes; a hub restart after that hands the
+        # lanes back to the uberbot mid-turn and the stand-in never ends that turn (seen: steps 6-8 then get no answer).
+        rr = rpc(B, "bots.room", {"room": "rloop", "name": "loop", "members": bub}); rpc(B, "bots.post", {"room": "rloop", "text": "hello from the remote hub"})
+        froom = f"{link}~rloop"
+        listed = until(lambda: any(x.get("id") == froom for x in d.ok("bots.list").get("rooms", [])), 90)
+        r1 = rpc(A, "bots.post", {"room": froom, "text": "hello room from the desktop"}) if listed else {}
+        r2 = d.ok("room.post", {"room": froom, "text": "hello room from the phone", "clientId": "loop-room-1"}) if listed else {"_error": "room not listed"}
+        landed = lambda t: sum(1 for e in bots.log_of(vhome) if e.get("$") == "RoomPosted" and e.get("room") == "rloop" and e.get("text") == t)  # noqa: E731
+        both = until(lambda: landed("hello room from the desktop") >= 1 and landed("hello room from the phone") >= 1, 90)
+        time.sleep(2)
+        check("10 the desktop sees the remote hub's room, and posts from the desktop and from a phone client land in it once each",
+              rr.get("ok") is True and bool(listed) and bool(both) and landed("hello room from the desktop") == 1 and landed("hello room from the phone") == 1 and r1.get("ok") is True and "_error" not in r2,
+              json.dumps([bool(listed), r1, r2])[:200])
+        back = until(lambda: any(x.get("text") == "hello from the remote hub" for x in (d.ok("room.posts", {"room": froom}).get("posts") or [])), 60) if listed else None
+        check("10 and the room's posts made on the remote hub read back on the desktop", bool(back))
 
         # ---- nothing secret in what the pieces logged
         logs = "".join(open(log(n), errors="replace").read() for n in ("api", "vm-agent", "desktop-bridge", "desktop-bridge-2") if os.path.exists(log(n)))
