@@ -382,6 +382,9 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
         # BP_E2E_OVER_LINK=1 (needs a hub + CLI with reverse-link pairing, Backplane #1878): the desktop hub is
         # told NO address for itself; the remote hub reaches it over the desktop's own outbound requests.
         over_link = os.environ.get("BP_E2E_OVER_LINK") == "1"
+        door_of = lambda v: 41000 + uuid.UUID(v["id"]).int % 9000  # noqa: E731  (connect's own port for that remote hub)
+        if over_link:
+            desk_door = door_of(vm)   # and connect --pair below is given no --peer-listen
 
         def start_hub(name, home_dir, port, seen_at, logname):
             # `seen_at`: the address the OTHER hub is to use for this one (its bridge door on the other machine); None = say nothing.
@@ -414,7 +417,7 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
         pair_log = os.path.join(TMP, "connect-pair.log")
         # (--no-over-link: this hub build predates the reverse link; each hub is told the other's bridge door instead.)
         cp = subprocess.Popen([RELAY, "connect", "--home", desk, "--pair", *([] if over_link else ["--no-over-link"]), "--backplane-bin", cli_bin,
-                               "--local-hub", f"http://127.0.0.1:{p_desk}", "--peer-listen", f"127.0.0.1:{desk_door}"],
+                               "--local-hub", f"http://127.0.0.1:{p_desk}", *([] if over_link else ["--peer-listen", f"127.0.0.1:{desk_door}"])],
                               env=dict(CLIENT_ENV, HOME=TMP), stdout=open(pair_log, "w"), stderr=subprocess.STDOUT)
         procs.append(cp)
         said = ""
@@ -463,6 +466,50 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
         # already-paired desktop is refused by the hub outright, so it cannot be shown here.)
         cp.send_signal(signal.SIGTERM)
         cp.wait(timeout=10)
+
+        if over_link:
+            # A second remote hub of the same person, paired from the same desktop. Each gets its own local
+            # port from connect; on one shared port the desktop's hub refused the second as already linked.
+            st, vm2 = api("POST", "/v1/vms", tok["admin"], {"name": "ann-hub-2", "assignedUserId": ann_id})
+            assert st in (200, 201), f"create second vm {st} {vm2}"
+            certs2 = enroll(vm2["id"], tok["admin"], "vm-c")
+            vm2_hub_home = os.path.join(TMP, "vm-c", "hubhome")
+            os.makedirs(vm2_hub_home)
+            p_vm2 = free_port()
+            two = [start_hub("vmhub2", vm2_hub_home, p_vm2, door_of(vm2), "vm2-hub.log")]
+            vm2_side = dict(CLIENT_ENV, HOME=os.path.join(TMP, "vm-c"))
+            mtls2 = ["--ca-cert", f"{certs2}/ca.pem", "--client-cert", f"{certs2}/device.crt", "--client-key", f"{certs2}/device.key"]
+            two.append(subprocess.Popen([RELAY, "boat-agent", "--relay-url", f"wss://127.0.0.1:{MTLS_PORT}/v1/relay/boat/connect", *mtls2, "--local-hub", f"http://127.0.0.1:{p_vm2}",
+                                         "--peer-listen", f"127.0.0.1:{free_port()}"], env=vm2_side, stdout=open(os.path.join(TMP, "agent3.log"), "w"), stderr=subprocess.STDOUT))
+            two.append(subprocess.Popen([RELAY, "vm-pairing", "--api-url", MTLS_API, *mtls2, "--home", vm2_hub_home, "--backplane-bin", cli_bin, "--watch", "2"],
+                                        env=vm2_side, stdout=open(os.path.join(TMP, "vm2-pairing.log"), "w"), stderr=subprocess.STDOUT))
+            pair2_log = os.path.join(TMP, "connect-pair2.log")
+            cp2 = subprocess.Popen([RELAY, "connect", "--home", desk, "--vm", "ann-hub-2", "--pair", "--backplane-bin", cli_bin, "--local-hub", f"http://127.0.0.1:{p_desk}"],
+                                   env=dict(CLIENT_ENV, HOME=TMP), stdout=open(pair2_log, "w"), stderr=subprocess.STDOUT)
+            two.append(cp2)
+            procs.extend(two)
+            said2 = ""
+            for _ in range(240):
+                said2 = open(pair2_log).read()
+                if "Paired with" in said2 or "not paired" in said2 or cp2.poll() is not None:
+                    break
+                time.sleep(0.5)
+            OUTPUTS.append(said2)
+            check(door_of(vm2) != door_of(vm) and f"http://127.0.0.1:{door_of(vm2)} " in said2 and "Paired with vmhub2." in said2 and "not paired" not in said2,
+                  "a second remote hub of the same person pairs from the same desktop, on its own local port")
+            both = False
+            for _ in range(40):
+                if {"vmhub", "vmhub2"} <= peer_names(desk) and "deskhub" in peer_names(vm2_hub_home):
+                    both = True
+                    break
+                time.sleep(0.5)
+            check(both, "the desktop hub now records both remote hubs, and the second records the desktop")
+            for pr in reversed(two):
+                pr.send_signal(signal.SIGTERM)
+            for pr in two:
+                pr.wait(timeout=10)
+            st, _ = api("DELETE", f"/v1/vms/{vm2['id']}", tok["admin"])
+            assert st in (200, 204), f"delete second vm {st}"
     else:
         print("SKIP headless pairing: backplane-hub / backplane not found (set BP_HUB_BIN, BP_BACKPLANE_BIN)", flush=True)
 
