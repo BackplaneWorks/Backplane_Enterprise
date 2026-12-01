@@ -17,6 +17,7 @@ Checked:
      reconnect by themselves
   6  a message written while the remote hub is restarting arrives once after it is back
   7  a message written while the VM's agent is down arrives once after it is back
+  8  the VM renews its device certificate; the agent takes the new one by itself and messages keep arriving
 
   run.py --hub PATH/backplane-hub --backplane-repo PATH/Backplane [--api-bin ..] [--relay-bin ..] [--psql ..]
          [--base-port 18080] [--keep] [--over-link]
@@ -383,6 +384,21 @@ def main():
         check("7 and it is answered, and the answer is back", bool(ans) and bool(until(lambda: mirrored(ans["text"]), 90)))
 
         held_socket("7")
+
+        # 8 ---- the VM renews its device certificate (a new key, a CSR over mTLS): the agent takes the new one by itself
+        before = open(f"{root}/certs/vm/device.crt").read()
+        sh(["bash", agent_sh, "renew"], env=vm_env)
+        after = open(f"{root}/certs/vm/device.crt").read()
+        check("8 the VM renews its certificate over mTLS with a new key", after != before and "BEGIN CERTIFICATE" in after)
+        took = until(lambda: "detected rotated client cert" in open(log("vm-agent"), errors="replace").read(), 40)
+        check("8 the agent notices the new certificate and reconnects with it", bool(took) and bool(until(tunnel, 60)))
+        r = rpc(A, "turn.start", {"thread": fth, "text": "written after the certificate changed", "msg": "m-loop-6"})
+        got = until(lambda: count("written after the certificate changed") >= 1, 120)
+        ans = until(lambda: answer_after("written after the certificate changed"), 90)
+        time.sleep(3)
+        check("8 a message after the change arrives exactly once and is answered", isinstance(r, dict) and r.get("ok") is True and bool(got) and count("written after the certificate changed") == 1 and bool(ans))
+        s2, b2 = http("GET", f"{api}/v1/vms/{vm}", token)
+        check("8 the control plane still shows the VM connected over mTLS", s2 == 200 and json.loads(b2).get("tunnelState") == "connected_mtls", b2[:160].decode("utf-8", "replace"))
 
         # ---- nothing secret in what the pieces logged
         logs = "".join(open(log(n), errors="replace").read() for n in ("api", "vm-agent", "desktop-bridge") if os.path.exists(log(n)))

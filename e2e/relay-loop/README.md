@@ -26,7 +26,8 @@ What it proves (each line of output is one check; exit 1 when any failed):
    piece while the remote agent is still writing
 4. – 7. a message written while the desktop bridge / the relay itself / the remote hub / the VM's agent is down is
    held, arrives **exactly once** by itself afterwards, and is answered
-8. no user token, enrollment token or hub token is in the control plane's or the bridges' logs
+8. the VM renews its device certificate over mTLS; the agent takes the new one by itself and messages keep arriving
+9. no user token, enrollment token or hub token is in the control plane's or the bridges' logs
 
 ## Against a control plane that already runs
 
