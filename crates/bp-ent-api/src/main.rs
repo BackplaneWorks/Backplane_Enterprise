@@ -432,6 +432,9 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
         }
         let client_relay_router = bp_ent_relay::client_router_with_state(state.clone());
         let mtls_relay_router = bp_ent_relay::mtls_router_with_state(state.clone());
+        // Credential handoff: a Boat fetches the vault secrets it was granted.
+        #[cfg(feature = "workspace")]
+        let mtls_relay_router = mtls_relay_router.merge(bp_ent_workspace::vm_secrets::vm_mtls_router(ctx.clone()));
 
         // Boat VMs dial in over mutual TLS on their own port.
         let mtls_addr: SocketAddr = bp_ent_core::config::env_parse("BP_RELAY_MTLS_ADDR", SocketAddr::from(([0, 0, 0, 0], 8443)))?;

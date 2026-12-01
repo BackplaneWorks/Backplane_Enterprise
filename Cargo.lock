@@ -900,6 +900,7 @@ dependencies = [
  "anyhow",
  "axum",
  "bp-ent-core",
+ "bp-ent-relay",
  "hex",
  "http 1.5.0",
  "http-body-util",

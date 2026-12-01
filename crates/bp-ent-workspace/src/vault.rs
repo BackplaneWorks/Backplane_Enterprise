@@ -56,7 +56,7 @@ pub(crate) fn router(ctx: AppCtx, reveal_rate_per_min: u32) -> Router {
         .with_state(state)
 }
 
-fn require_vault(p: &Principal) -> Result<()> {
+pub(crate) fn require_vault(p: &Principal) -> Result<()> {
     if p.auth == AuthKind::DeviceToken {
         return Err(Error::Forbidden);
     }
@@ -82,12 +82,12 @@ fn check_value(v: &Secret<String>) -> Result<()> {
     Ok(())
 }
 
-fn aad(id: Uuid) -> Vec<u8> {
+pub(crate) fn aad(id: Uuid) -> Vec<u8> {
     format!("vault_secrets|{id}|value").into_bytes()
 }
 
 /// May `p` reveal the secret in this row?
-fn can_reveal(p: &Principal, scope: &str, owner: Option<Uuid>, allowed_roles: &[String]) -> bool {
+pub(crate) fn can_reveal(p: &Principal, scope: &str, owner: Option<Uuid>, allowed_roles: &[String]) -> bool {
     match scope {
         "user" => owner == Some(p.user_id.0),
         _ => p.role == Role::OrgAdmin || allowed_roles.iter().any(|r| r == p.role.as_str()),

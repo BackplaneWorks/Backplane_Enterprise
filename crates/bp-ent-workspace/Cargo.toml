@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 bp-ent-core.workspace = true
+bp-ent-relay = { path = "../bp-ent-relay" }
 anyhow.workspace = true
 axum.workspace = true
 hex.workspace = true

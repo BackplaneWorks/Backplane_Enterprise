@@ -8,11 +8,14 @@
 //! - [`vault`]: the secrets vault. Org secrets are shared by role, personal
 //!   secrets are private to their owner; values are write-only except through
 //!   an audited, rate-limited reveal.
+//! - [`vm_secrets`]: credential handoff. A person grants their remote hub (remote
+//!   hub) vault secrets; the remote hub fetches them over its mTLS identity.
 //! - [`bots`]: shared org bots, checked against the org LLM policy and the
 //!   `enable_external_mcp` approval gate.
 
 #![forbid(unsafe_code)]
 
+pub mod vm_secrets;
 pub mod bots;
 mod common;
 pub mod settings;
@@ -36,6 +39,7 @@ pub fn router_with_limits(ctx: AppCtx, reveal_rate_per_min: u32) -> Router {
     let routes = Router::new()
         .merge(settings::router(ctx.clone()))
         .merge(vault::router(ctx.clone(), reveal_rate_per_min))
-        .merge(bots::router(ctx.clone()));
+        .merge(bots::router(ctx.clone()))
+        .merge(vm_secrets::router(ctx.clone()));
     bp_ent_core::http::with_auth(routes, &ctx)
 }
