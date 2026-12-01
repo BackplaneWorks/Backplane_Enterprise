@@ -165,7 +165,7 @@ build {
     inline = [
       "set -euo pipefail",
       "sudo apt-get update",
-      "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl jq openssl git xvfb socat websocat ufw unattended-upgrades",
+      "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl jq openssl git xvfb socat ufw unattended-upgrades",
       # Install SHA-256 verified backplane-hub binary (fail closed if pin is missing or mismatched).
       "test -n \"$${BACKPLANE_HUB_SHA256}\" || { echo 'backplane_hub_sha256_<arch> must be pinned' >&2; exit 1; }",
       "HUB_BIN=\"backplane-hub-$${BACKPLANE_HUB_VERSION}-linux-$${TARGET_ARCH}\"",
