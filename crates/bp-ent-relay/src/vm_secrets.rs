@@ -24,7 +24,11 @@
 //! Crash safety: the record of which names are ours is written BEFORE any
 //! value reaches a file, so a run killed half-way never leaves a granted
 //! value looking like one the person typed (which would survive revocation).
-//! One sync runs at a time per home. A value an environment file cannot
+//! With `--applied-stamp` the restart request is "the hub runs with
+//! something other than this file" (the supervisor records what it started
+//! the hub with, [`mark_applied`]), so a restart owed to a killed run is
+//! asked for again until it has happened.
+//! One sync runs at a time per home (an OS-held lock). A value an environment file cannot
 //! hold (a line break, edge whitespace) is reported by name and not loaded,
 //! never silently changed.
 
@@ -65,6 +69,12 @@ pub struct SyncConfig {
     /// The hub's home on this VM.
     pub home: PathBuf,
     pub provider_env: Option<PathBuf>,
+    /// Where the supervisor records which provider environment the running
+    /// hub was started with ([`mark_applied`]). With it, "the hub must be
+    /// restarted" means "the file differs from what the hub was started
+    /// with", which survives this command being killed at any point. Without
+    /// it, only a change made by this very run is reported.
+    pub applied_stamp: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -228,37 +238,48 @@ fn secrets_dir(home: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// One sync at a time per home: two interleaved runs could each write files
-/// from the other's half-finished record. A lock left by a killed run is
-/// taken over once it is older than [`LOCK_STALE`].
+/// from the other's half-finished record. The lock is held by the operating
+/// system on an open file, so it ends exactly when its holder does (killed,
+/// crashed or done) and can never be taken over from a holder that is merely
+/// slow or suspended.
 #[derive(Debug)]
-struct SyncLock(PathBuf);
-
-const LOCK_STALE: Duration = Duration::from_secs(120);
+struct SyncLock(#[allow(dead_code)] std::fs::File);
 
 impl SyncLock {
     fn take(dir: &Path) -> anyhow::Result<SyncLock> {
         let path = dir.join(".enterprise-vm-secrets.lock");
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(SyncLock(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > LOCK_STALE);
-                    if !stale {
-                        bail!("another credential sync is running for this home");
-                    }
-                    let _ = std::fs::remove_file(&path);
-                }
-                Err(e) => return Err(e).with_context(|| format!("lock {}", path.display())),
-            }
+        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path).with_context(|| format!("open {}", path.display()))?;
+        #[cfg(unix)]
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(e) if e == rustix::io::Errno::WOULDBLOCK => bail!("another credential sync is running for this home"),
+            Err(e) => return Err(std::io::Error::from(e)).with_context(|| format!("lock {}", path.display())),
         }
-        bail!("another credential sync is running for this home")
+        Ok(SyncLock(file))
     }
 }
 
-impl Drop for SyncLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// What a provider environment file holds, as a digest (never its content).
+fn provider_digest(path: &Path) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(hex::encode(Sha256::digest(&bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("none".to_string()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
+}
+
+/// The supervisor calls this right before it starts the hub with
+/// `provider_env`: it records which environment the hub is running with.
+pub fn mark_applied(provider_env: &Path, stamp: &Path) -> anyhow::Result<()> {
+    write_private(stamp, &format!("{}\n", provider_digest(provider_env)?))
+}
+
+/// Does the hub run with something other than what `provider_env` now holds?
+fn restart_needed(provider_env: &Path, stamp: &Path) -> anyhow::Result<bool> {
+    let applied = read_or_empty(stamp)?;
+    let applied = if applied.trim().is_empty() { "none" } else { applied.trim() };
+    Ok(provider_digest(provider_env)? != applied)
 }
 
 // ---------------------------------------------------------------- the sync
@@ -402,6 +423,17 @@ fn apply(cfg: &SyncConfig, state: &State, wire: Vec<WireSecret>) -> anyhow::Resu
             write_private(p, &provider_text)?;
             report.provider_changed = true;
         }
+        #[cfg(test)]
+        if tests::KILL_AFTER_PROVIDER.with(|k| k.get()) {
+            bail!("killed after writing the provider environment (test)");
+        }
+    }
+    // With a stamp, the question is not "did this run change the file" but
+    // "does the hub run with something else": a run killed right after the
+    // rename above (or a supervisor that never got to restart the hub) is
+    // then caught by the next run, however often it takes.
+    if let (Some(p), Some(stamp)) = (&cfg.provider_env, &cfg.applied_stamp) {
+        report.provider_changed = restart_needed(p, stamp)?;
     }
     // Last, the record of what the files now hold.
     let final_text = encode(&next)?;
@@ -476,6 +508,7 @@ mod tests {
             client_key: PathBuf::new(),
             home: home.to_path_buf(),
             provider_env: provider.then(|| home.join("provider.env")),
+            applied_stamp: None,
         }
     }
 
@@ -628,12 +661,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    thread_local! {
+        pub(super) static KILL_AFTER_PROVIDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A sign-in credential is revoked; the run that removes it from the
+    /// provider environment is killed before it can ask for the hub restart.
+    /// The hub still runs with the revoked token: the next run must say so.
+    #[test]
+    fn a_restart_owed_to_a_killed_run_is_still_asked_for() {
+        let home = tmp("stamp");
+        let mut c = cfg(&home, true);
+        let (prov, stamp) = (home.join("provider.env"), home.join("provider.applied"));
+        c.applied_stamp = Some(stamp.clone());
+        let a = Uuid::new_v4();
+
+        // Nothing granted, hub started with nothing: no restart.
+        assert!(!step(&c, vec![]).unwrap().provider_changed);
+        // Granted: restart asked, and asked again until the supervisor says the hub has it.
+        assert!(step(&c, vec![w(a, "ANTHROPIC_API_KEY", 1, Some("sk-ant-1"))]).unwrap().provider_changed);
+        assert!(step(&c, vec![w(a, "ANTHROPIC_API_KEY", 1, None)]).unwrap().provider_changed, "not acknowledged yet");
+        mark_applied(&prov, &stamp).unwrap();
+        assert!(!std::fs::read_to_string(&stamp).unwrap().contains("sk-ant"), "the stamp is a digest");
+        assert!(!step(&c, vec![w(a, "ANTHROPIC_API_KEY", 1, None)]).unwrap().provider_changed);
+
+        // Revoked; killed right after provider.env was replaced.
+        KILL_AFTER_PROVIDER.with(|k| k.set(true));
+        assert!(apply(&c, &load_state(&home), vec![]).is_err());
+        KILL_AFTER_PROVIDER.with(|k| k.set(false));
+        assert!(!prov.exists(), "the file no longer holds the revoked token");
+        // The next run changes no byte of it, and still asks for the restart.
+        let r = step(&c, vec![]).unwrap();
+        assert!(r.provider_changed, "the hub still runs with the revoked token");
+        mark_applied(&prov, &stamp).unwrap();
+        assert!(!step(&c, vec![]).unwrap().provider_changed);
+
+        // Without a stamp only this run's own change is reported (the weaker, older behaviour).
+        c.applied_stamp = None;
+        assert!(step(&c, vec![w(a, "ANTHROPIC_API_KEY", 2, Some("sk-ant-2"))]).unwrap().provider_changed);
+        assert!(!step(&c, vec![w(a, "ANTHROPIC_API_KEY", 2, None)]).unwrap().provider_changed);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn one_sync_at_a_time_and_private_exclusive_writes() {
         let home = tmp("lock");
         let dir = secrets_dir(&home).unwrap();
         let first = SyncLock::take(&dir).unwrap();
         assert!(SyncLock::take(&dir).unwrap_err().to_string().contains("another credential sync"));
+        // Held by the OS for as long as its holder lives: however old the
+        // lock file is, it is not taken over.
+        let lock_file = dir.join(".enterprise-vm-secrets.lock");
+        let old = std::time::SystemTime::now() - Duration::from_secs(24 * 3600);
+        std::fs::File::options().write(true).open(&lock_file).unwrap().set_modified(old).unwrap();
+        assert!(SyncLock::take(&dir).is_err(), "a slow or suspended holder keeps its lock");
         drop(first);
         drop(SyncLock::take(&dir).unwrap());
         // Nothing is left behind next to the file, and a planted temp name is not reused.

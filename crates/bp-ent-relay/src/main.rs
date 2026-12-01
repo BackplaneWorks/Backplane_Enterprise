@@ -5,6 +5,7 @@
 //! - `login` / `status` / `logout`: sign a Backplane hub in to Enterprise (browser, no files to edit)
 //! - `connect`: bridge this machine's hub to the person's remote hub with that sign-in
 //! - `vm-secrets-sync`: on a remote hub, fetch the credentials its person granted it
+//! - `vm-secrets-applied`: on a remote hub, record which sign-in the hub was started with
 
 #![forbid(unsafe_code)]
 
@@ -114,6 +115,13 @@ async fn main() -> anyhow::Result<()> {
             )
             .await;
         }
+        // The supervisor runs this right before it starts the hub: it records
+        // which provider environment the hub is running with.
+        Some("vm-secrets-applied") => {
+            let f = parse_flags(&args[1..])?;
+            vm_secrets::mark_applied(&PathBuf::from(one(&f, "provider-env")?), &PathBuf::from(one(&f, "applied-stamp")?))?;
+            return Ok(());
+        }
         Some("vm-secrets-sync") => {
             let f = parse_flags(&args[1..])?;
             let cfg = vm_secrets::SyncConfig {
@@ -123,6 +131,7 @@ async fn main() -> anyhow::Result<()> {
                 client_key: PathBuf::from(one(&f, "client-key")?),
                 home: PathBuf::from(one(&f, "home")?),
                 provider_env: f.get("provider-env").filter(|v| !v.is_empty()).map(PathBuf::from),
+                applied_stamp: f.get("applied-stamp").filter(|v| !v.is_empty()).map(PathBuf::from),
             };
             let every = match f.get("watch") {
                 Some(s) => Some(Duration::from_secs(s.parse::<u64>().context("--watch takes seconds")?.max(5))),
@@ -132,7 +141,7 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(code);
         }
         Some("serve") | None => {}
-        Some(other) => bail!("unknown subcommand {other:?} (expected serve | login | status | connect | logout | boat-agent | desktop-bridge | vm-secrets-sync)"),
+        Some(other) => bail!("unknown subcommand {other:?} (expected serve | login | status | connect | logout | boat-agent | desktop-bridge | vm-secrets-sync | vm-secrets-applied)"),
     }
 
     let ctx = AppCtx::from_env().await?;

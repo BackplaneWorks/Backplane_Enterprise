@@ -54,5 +54,9 @@ rustls-pki-types = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 x509-parser = "0.16"
 
+# An OS-held advisory lock (flock) through a safe API: this crate forbids unsafe code.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+
 [dev-dependencies]
 bp-ent-core = { path = "../bp-ent-core", features = ["testkit"] }

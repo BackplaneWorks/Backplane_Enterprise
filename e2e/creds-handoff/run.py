@@ -389,6 +389,21 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     else:
         print("SKIP real agent turn: BP_E2E_AGENT_TOKEN not set", flush=True)
 
+    # A restart owed is asked for until the supervisor says the hub has the new sign-in.
+    stamp = prov + ".applied"
+    def sync_stamped(expect):
+        out = run([RELAY, "vm-secrets-sync", "--api-url", MTLS_API, "--ca-cert", f"{certs}/ca.pem", "--client-cert", f"{certs}/device.crt", "--client-key", f"{certs}/device.key",
+                   "--home", home, "--provider-env", prov, "--applied-stamp", stamp, "--exit-on-provider-change"])
+        OUTPUTS.append(out.stdout + out.stderr)
+        assert out.returncode == expect, f"stamped sync exit {out.returncode}, wanted {expect}: {out.stderr[-200:]}"
+    sync_stamped(10)
+    sync_stamped(10)
+    r = run([RELAY, "vm-secrets-applied", "--provider-env", prov, "--applied-stamp", stamp])
+    assert r.returncode == 0, r.stderr[-200:]
+    sync_stamped(0)
+    check(all(c not in open(stamp).read() for c in CANARIES) and mode(stamp) == 0o600,
+          "with a stamp, the hub restart is asked for (exit 10) on every sync until it is acknowledged; the stamp is a digest")
+
     # ---------------------------------------------------------------- revoke
     st, _ = api("DELETE", f"/v1/vms/{vm['id']}/secrets/{ids['claude-code-oauth-token']}", desk_tok)
     assert st == 204

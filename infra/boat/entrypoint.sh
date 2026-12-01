@@ -34,6 +34,7 @@ secrets_sync() {
     --client-key "${CERT_DIR}/device.key" \
     --home "${BOAT_HOME}" \
     --provider-env "${PROVIDER_ENV_FILE}" \
+    --applied-stamp "${PROVIDER_ENV_FILE}.applied" \
     --exit-on-provider-change "$@"
 }
 if [[ -n "${RELAY_MTLS_API_URL}" ]]; then
@@ -45,6 +46,11 @@ if [[ -n "${RELAY_MTLS_API_URL}" ]]; then
     source "${PROVIDER_ENV_FILE}"
     set +a
   fi
+  # Record what the hub is about to start with. Until this matches the file,
+  # every sync asks for a restart, so one owed to a killed sync is not lost.
+  bp-ent-relay vm-secrets-applied \
+    --provider-env "${PROVIDER_ENV_FILE}" \
+    --applied-stamp "${PROVIDER_ENV_FILE}.applied"
 fi
 
 backplane-hub \
