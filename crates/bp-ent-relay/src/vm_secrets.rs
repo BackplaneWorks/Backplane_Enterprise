@@ -20,6 +20,13 @@
 //! A credential that is revoked, deleted, or whose grant stopped holding is
 //! removed from both files at the next run. Values are never logged or
 //! printed, and files are replaced atomically with owner-only permissions.
+//!
+//! Crash safety: the record of which names are ours is written BEFORE any
+//! value reaches a file, so a run killed half-way never leaves a granted
+//! value looking like one the person typed (which would survive revocation).
+//! One sync runs at a time per home. A value an environment file cannot
+//! hold (a line break, edge whitespace) is reported by name and not loaded,
+//! never silently changed.
 
 use anyhow::{bail, Context};
 use bp_ent_core::Secret;
@@ -67,6 +74,8 @@ pub struct SyncReport {
     pub updated: usize,
     pub removed: usize,
     pub provider_changed: bool,
+    /// Names granted but not usable as an environment variable (see [`unsupported`]).
+    pub skipped: Vec<String>,
 }
 
 impl std::fmt::Display for SyncReport {
@@ -74,6 +83,9 @@ impl std::fmt::Display for SyncReport {
         write!(f, "{} credential(s) on this remote hub ({} new, {} updated, {} removed)", self.total, self.added, self.updated, self.removed)?;
         if self.provider_changed {
             write!(f, "; agent sign-in changed: restart the hub to apply it")?;
+        }
+        for n in &self.skipped {
+            write!(f, "\n{n} was not loaded: its value has a line break or starts or ends with a space, which an environment file cannot hold. Store it without them")?;
         }
         Ok(())
     }
@@ -83,8 +95,16 @@ impl std::fmt::Display for SyncReport {
 #[serde(rename_all = "camelCase")]
 struct Held {
     id: Uuid,
+    /// The version whose value is in the files; [`UNKNOWN_VERSION`] while a
+    /// write is under way (the journal), so an interrupted run fetches again.
     version: i32,
+    /// Granted, but its value cannot be an environment variable: no line.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skipped: bool,
 }
+
+/// Never a real version (they start at 1): "owned by us, value not known to be written".
+const UNKNOWN_VERSION: i32 = -1;
 
 /// `envName -> what is held`. No values.
 #[derive(Serialize, Deserialize, Default, Debug)]
@@ -126,14 +146,21 @@ fn line_name(l: &str) -> &str {
     }
 }
 
-/// Single quotes, each `'` written `'\''`, line breaks dropped (the hub's
-/// own quoting).
+/// Why a value cannot be a line of an environment file: the hub's `api.env`
+/// (and systemd's) are one `NAME='value'` per line and trim the ends, so a
+/// line break or edge whitespace would be silently changed. Such a value is
+/// reported and not loaded, never altered.
+fn unsupported(v: &str) -> bool {
+    v.is_empty() || v.contains(['\n', '\r', '\0']) || v.trim() != v
+}
+
+/// Single quotes, each `'` written `'\''` (the hub's own quoting). Only for
+/// values that passed [`unsupported`].
 fn quote(v: &str) -> String {
     let mut o = String::from("'");
-    for c in v.trim().chars() {
+    for c in v.chars() {
         match c {
             '\'' => o.push_str("'\\''"),
-            '\n' | '\r' => {}
             _ => o.push(c),
         }
     }
@@ -160,10 +187,12 @@ fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
     }
     let dir = path.parent().context("path has no folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let tmp = dir.join(format!(".{}.{}.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("file"), std::process::id()));
+    // A fresh, unguessable name opened exclusively: never follows or reuses
+    // something another process left (or planted) there.
+    let tmp = dir.join(format!(".{}.{}.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("file"), Uuid::new_v4().simple()));
     let res = (|| -> anyhow::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -196,6 +225,40 @@ fn secrets_dir(home: &Path) -> anyhow::Result<PathBuf> {
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
     Ok(dir)
+}
+
+/// One sync at a time per home: two interleaved runs could each write files
+/// from the other's half-finished record. A lock left by a killed run is
+/// taken over once it is older than [`LOCK_STALE`].
+#[derive(Debug)]
+struct SyncLock(PathBuf);
+
+const LOCK_STALE: Duration = Duration::from_secs(120);
+
+impl SyncLock {
+    fn take(dir: &Path) -> anyhow::Result<SyncLock> {
+        let path = dir.join(".enterprise-vm-secrets.lock");
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(SyncLock(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > LOCK_STALE);
+                    if !stale {
+                        bail!("another credential sync is running for this home");
+                    }
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(e) => return Err(e).with_context(|| format!("lock {}", path.display())),
+            }
+        }
+        bail!("another credential sync is running for this home")
+    }
+}
+
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 // ---------------------------------------------------------------- the sync
@@ -270,49 +333,81 @@ fn apply(cfg: &SyncConfig, state: &State, wire: Vec<WireSecret>) -> anyhow::Resu
         Some(p) => read_or_empty(p)?,
         None => String::new(),
     };
+    // Pass 1: decide every line without writing anything.
+    let mut new_lines: Vec<String> = Vec::new();
     for s in wire {
         if !valid_env_name(&s.env_name) || next.secrets.contains_key(&s.env_name) {
             continue;
         }
         let held = state.secrets.get(&s.env_name);
+        let same = held.map(|h| (h.id, h.version)) == Some((s.id, s.version));
         let line = match (&s.value, ours.get(&s.env_name)) {
-            (Some(v), _) => format!("{}={}", s.env_name, quote(v.expose())),
-            (None, Some(l)) if held.map(|h| (h.id, h.version)) == Some((s.id, s.version)) => l.clone(),
+            (Some(v), _) if unsupported(v.expose()) => None,
+            (Some(v), _) => Some(format!("{}={}", s.env_name, quote(v.expose()))),
+            (None, _) if same && held.is_some_and(|h| h.skipped) => None,
+            (None, Some(l)) if same => Some(l.clone()),
             _ => return Ok(None),
         };
         match held {
             None => report.added += 1,
-            Some(h) if h.id != s.id || h.version != s.version => report.updated += 1,
+            Some(_) if !same => report.updated += 1,
             Some(_) => {}
         }
-        // A name the person also set by hand: the granted one replaces it.
-        lines.retain(|l| line_name(l) != s.env_name);
-        if PROVIDER_VARS.contains(&s.env_name.as_str()) {
-            let quoted = line.split_once('=').map(|(_, v)| v.to_string()).unwrap_or_default();
-            // systemd's EnvironmentFile has no `'\''`: such a value stays in api.env only.
-            if !quoted.contains("'\\''") {
-                provider.insert(s.env_name.clone(), quoted);
+        if let Some(line) = &line {
+            if PROVIDER_VARS.contains(&s.env_name.as_str()) {
+                let quoted = line.split_once('=').map(|(_, v)| v.to_string()).unwrap_or_default();
+                // systemd's EnvironmentFile has no `'\''`: such a value stays in api.env only.
+                if !quoted.contains("'\\''") {
+                    provider.insert(s.env_name.clone(), quoted);
+                }
             }
+            new_lines.push(line.clone());
+        } else {
+            report.skipped.push(s.env_name.clone());
         }
-        lines.push(line);
-        next.secrets.insert(s.env_name, Held { id: s.id, version: s.version });
+        next.secrets.insert(s.env_name, Held { id: s.id, version: s.version, skipped: line.is_none() });
     }
-    report.total = next.secrets.len();
+    // A name the person also set by hand: the granted one replaces it.
+    lines.retain(|l| !next.secrets.contains_key(line_name(l)));
+    lines.extend(new_lines);
+    report.total = next.secrets.len() - report.skipped.len();
     report.removed = state.secrets.keys().filter(|n| !next.secrets.contains_key(*n)).count();
 
+    // Pass 2: write. First the journal: every name we are about to own (and
+    // every name we still own) is recorded BEFORE its value reaches a file,
+    // at a version that matches nothing. A run killed after this point leaves
+    // lines that are known to be ours, so the next run rewrites or removes
+    // them; a granted value can never be mistaken for one the person typed
+    // and so survive its revocation.
+    let state_path = dir.join(STATE_FILE);
+    let encode = |st: &State| -> anyhow::Result<String> { Ok(if st.secrets.is_empty() { String::new() } else { format!("{}\n", serde_json::to_string_pretty(st)?) }) };
     let new_api = if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) };
-    if new_api != old_api {
-        write_private(&api_path, &new_api)?;
-    }
-    if let Some(p) = &cfg.provider_env {
-        let text: String = provider.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-        if text != old_provider {
-            write_private(p, &text)?;
+    let provider_text: String = provider.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    let provider_differs = cfg.provider_env.is_some() && provider_text != old_provider;
+    if new_api != old_api || provider_differs {
+        let mut journal = State { v: 1, secrets: state.secrets.clone() };
+        for (name, held) in &next.secrets {
+            let unchanged = state.secrets.get(name) == Some(held);
+            journal.secrets.insert(name.clone(), if unchanged { held.clone() } else { Held { version: UNKNOWN_VERSION, ..held.clone() } });
+        }
+        write_private(&state_path, &encode(&journal)?)?;
+        if new_api != old_api {
+            write_private(&api_path, &new_api)?;
+        }
+        #[cfg(test)]
+        if tests::KILL_AFTER_VALUES.with(|k| k.get()) {
+            bail!("killed after writing values (test)");
+        }
+        if let (Some(p), true) = (&cfg.provider_env, provider_differs) {
+            write_private(p, &provider_text)?;
             report.provider_changed = true;
         }
     }
-    let state_text = if next.secrets.is_empty() { String::new() } else { format!("{}\n", serde_json::to_string_pretty(&next)?) };
-    write_private(&dir.join(STATE_FILE), &state_text)?;
+    // Last, the record of what the files now hold.
+    let final_text = encode(&next)?;
+    if final_text != read_or_empty(&state_path)? {
+        write_private(&state_path, &final_text)?;
+    }
     Ok(Some(report))
 }
 
@@ -326,8 +421,10 @@ fn load_state(home: &Path) -> State {
 
 /// One sync. Safe to run as often as wanted: it only writes on a change.
 pub async fn sync_once(cfg: &SyncConfig) -> anyhow::Result<SyncReport> {
+    let _lock = SyncLock::take(&secrets_dir(&cfg.home)?)?;
     let state = load_state(&cfg.home);
-    let have: BTreeMap<Uuid, i32> = state.secrets.values().map(|h| (h.id, h.version)).collect();
+    // Only what is known to be written counts as held.
+    let have: BTreeMap<Uuid, i32> = state.secrets.values().filter(|h| h.version != UNKNOWN_VERSION).map(|h| (h.id, h.version)).collect();
     let wire = fetch(cfg, &have).await?;
     if let Some(r) = apply(cfg, &state, wire)? {
         return Ok(r);
@@ -346,7 +443,7 @@ pub async fn run(cfg: SyncConfig, every: Option<Duration>, exit_on_provider_chan
             Ok(r) => {
                 failures = 0;
                 if r.added + r.updated + r.removed > 0 || r.provider_changed || every.is_none() {
-                    tracing::info!(total = r.total, added = r.added, updated = r.updated, removed = r.removed, provider_changed = r.provider_changed, "vm-secrets-sync");
+                    tracing::info!(total = r.total, added = r.added, updated = r.updated, removed = r.removed, skipped = r.skipped.len(), provider_changed = r.provider_changed, "vm-secrets-sync");
                     println!("{r}");
                 }
                 if r.provider_changed && exit_on_provider_change {
@@ -406,7 +503,7 @@ mod tests {
         let (a, g, d) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 
         let r = step(&c, vec![w(a, "ANTHROPIC_API_KEY", 1, Some("sk-ant-1")), w(g, "GH_TOKEN", 1, Some("ghp_1")), w(d, "DIGIKEY_API_KEY", 3, Some("it's"))]).unwrap();
-        assert_eq!(r, SyncReport { total: 3, added: 3, updated: 0, removed: 0, provider_changed: true });
+        assert_eq!(r, SyncReport { total: 3, added: 3, updated: 0, removed: 0, provider_changed: true, ..Default::default() });
         let t = std::fs::read_to_string(&api).unwrap();
         assert_eq!(t, "# mine\nMY_OWN='keep-me'\nANTHROPIC_API_KEY='sk-ant-1'\nGH_TOKEN='ghp_1'\nDIGIKEY_API_KEY='it'\\''s'\n");
         assert_eq!(std::fs::read_to_string(home.join("provider.env")).unwrap(), "ANTHROPIC_API_KEY='sk-ant-1'\nGH_TOKEN='ghp_1'\n", "only agent sign-in variables");
@@ -427,7 +524,7 @@ mod tests {
 
         // A rotation, and a revocation.
         let r = step(&c, vec![w(a, "ANTHROPIC_API_KEY", 2, Some("sk-ant-2")), w(d, "DIGIKEY_API_KEY", 3, None)]).unwrap();
-        assert_eq!(r, SyncReport { total: 2, added: 0, updated: 1, removed: 1, provider_changed: true });
+        assert_eq!(r, SyncReport { total: 2, added: 0, updated: 1, removed: 1, provider_changed: true, ..Default::default() });
         let t = std::fs::read_to_string(&api).unwrap();
         assert!(t.contains("ANTHROPIC_API_KEY='sk-ant-2'") && !t.contains("sk-ant-1") && !t.contains("GH_TOKEN") && t.contains("MY_OWN='keep-me'"), "{t}");
         assert_eq!(std::fs::read_to_string(home.join("provider.env")).unwrap(), "ANTHROPIC_API_KEY='sk-ant-2'\n");
@@ -438,7 +535,7 @@ mod tests {
 
         // Everything revoked: our lines and files go, the person's stay.
         let r = step(&c, vec![]).unwrap();
-        assert_eq!(r, SyncReport { total: 0, added: 0, updated: 0, removed: 2, provider_changed: true });
+        assert_eq!(r, SyncReport { total: 0, added: 0, updated: 0, removed: 2, provider_changed: true, ..Default::default() });
         assert_eq!(std::fs::read_to_string(&api).unwrap(), "# mine\nMY_OWN='keep-me'\n");
         assert!(!home.join("provider.env").exists() && !home.join("secrets").join(STATE_FILE).exists());
         let _ = std::fs::remove_dir_all(&home);
@@ -462,9 +559,90 @@ mod tests {
     fn bad_names_and_duplicates_are_ignored() {
         let home = tmp("names");
         let c = cfg(&home, false);
-        let r = step(&c, vec![w(Uuid::new_v4(), "lower", 1, Some("x")), w(Uuid::new_v4(), "A B", 1, Some("x")), w(Uuid::new_v4(), "OK", 1, Some("x\ny")), w(Uuid::new_v4(), "OK", 1, Some("z"))]).unwrap();
+        let r = step(&c, vec![w(Uuid::new_v4(), "lower", 1, Some("x")), w(Uuid::new_v4(), "A B", 1, Some("x")), w(Uuid::new_v4(), "OK", 1, Some("x y")), w(Uuid::new_v4(), "OK", 1, Some("z"))]).unwrap();
         assert_eq!(r.total, 1);
-        assert_eq!(std::fs::read_to_string(home.join("secrets/api.env")).unwrap(), "OK='xy'\n");
+        assert_eq!(std::fs::read_to_string(home.join("secrets/api.env")).unwrap(), "OK='x y'\n");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_value_an_environment_file_cannot_hold_is_reported_not_altered() {
+        let home = tmp("unsupported");
+        let c = cfg(&home, true);
+        let (pem, ok, sp) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let r = step(&c, vec![w(pem, "DEPLOY_KEY", 1, Some("-----BEGIN-----\nabc\n-----END-----")), w(ok, "GH_TOKEN", 1, Some("ghp_1")), w(sp, "PADDED", 1, Some(" x "))]).unwrap();
+        assert_eq!((r.total, r.added, r.skipped.clone()), (1, 3, vec!["DEPLOY_KEY".to_string(), "PADDED".to_string()]));
+        assert!(r.to_string().contains("DEPLOY_KEY was not loaded") && !r.to_string().contains("BEGIN"), "names only, never the value");
+        assert_eq!(std::fs::read_to_string(home.join("secrets/api.env")).unwrap(), "GH_TOKEN='ghp_1'\n");
+        // Held as skipped: the next sync neither asks for the value again nor reports a change.
+        let st = load_state(&home);
+        assert!(st.secrets["DEPLOY_KEY"].skipped && st.secrets["DEPLOY_KEY"].version == 1);
+        let r = step(&c, vec![w(pem, "DEPLOY_KEY", 1, None), w(ok, "GH_TOKEN", 1, None), w(sp, "PADDED", 1, None)]).unwrap();
+        assert_eq!((r.added, r.updated, r.removed, r.provider_changed), (0, 0, 0, false));
+        // Stored again without the line break, it loads.
+        let r = step(&c, vec![w(pem, "DEPLOY_KEY", 2, Some("abc")), w(ok, "GH_TOKEN", 1, None), w(sp, "PADDED", 1, None)]).unwrap();
+        assert_eq!((r.total, r.updated), (2, 1));
+        assert!(std::fs::read_to_string(home.join("secrets/api.env")).unwrap().contains("DEPLOY_KEY='abc'"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    thread_local! {
+        pub(super) static KILL_AFTER_VALUES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The run is killed right after a first grant's value reached api.env.
+    /// The grant is then revoked. The value must not outlive that.
+    #[test]
+    fn a_run_killed_mid_write_still_removes_the_value_once_revoked() {
+        let home = tmp("journal");
+        let c = cfg(&home, true);
+        let api = home.join("secrets/api.env");
+        std::fs::create_dir_all(home.join("secrets")).unwrap();
+        std::fs::write(&api, "MY_OWN='keep-me'\n").unwrap();
+        let a = Uuid::new_v4();
+
+        KILL_AFTER_VALUES.with(|k| k.set(true));
+        let killed = apply(&c, &load_state(&home), vec![w(a, "ANTHROPIC_API_KEY", 1, Some("sk-ant-1"))]);
+        KILL_AFTER_VALUES.with(|k| k.set(false));
+        assert!(killed.is_err());
+        assert!(std::fs::read_to_string(&api).unwrap().contains("sk-ant-1"), "the value did reach the file");
+        let st = load_state(&home);
+        assert_eq!(st.secrets["ANTHROPIC_API_KEY"].version, UNKNOWN_VERSION, "and it was recorded as ours before that");
+
+        // Not counted as held: the next sync would ask for the value again...
+        assert!(st.secrets.values().all(|h| h.version == UNKNOWN_VERSION));
+        // ...and, the grant having been revoked meanwhile, removes the leftover.
+        let r = step(&c, vec![]).unwrap();
+        assert_eq!(r.removed, 1);
+        assert_eq!(std::fs::read_to_string(&api).unwrap(), "MY_OWN='keep-me'\n");
+        assert!(!home.join("secrets").join(STATE_FILE).exists());
+
+        // Killed during a rotation instead: the next run with the grant intact rewrites it.
+        step(&c, vec![w(a, "ANTHROPIC_API_KEY", 1, Some("sk-ant-1"))]).unwrap();
+        KILL_AFTER_VALUES.with(|k| k.set(true));
+        assert!(apply(&c, &load_state(&home), vec![w(a, "ANTHROPIC_API_KEY", 2, Some("sk-ant-2"))]).is_err());
+        KILL_AFTER_VALUES.with(|k| k.set(false));
+        assert!(step(&c, vec![w(a, "ANTHROPIC_API_KEY", 2, None)]).is_none(), "a value-less answer is not trusted after a killed run");
+        let r = step(&c, vec![w(a, "ANTHROPIC_API_KEY", 2, Some("sk-ant-2"))]).unwrap();
+        assert!(r.provider_changed && std::fs::read_to_string(home.join("provider.env")).unwrap().contains("sk-ant-2"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn one_sync_at_a_time_and_private_exclusive_writes() {
+        let home = tmp("lock");
+        let dir = secrets_dir(&home).unwrap();
+        let first = SyncLock::take(&dir).unwrap();
+        assert!(SyncLock::take(&dir).unwrap_err().to_string().contains("another credential sync"));
+        drop(first);
+        drop(SyncLock::take(&dir).unwrap());
+        // Nothing is left behind next to the file, and a planted temp name is not reused.
+        let f = dir.join("api.env");
+        std::fs::write(dir.join(format!(".api.env.{}.tmp", std::process::id())), "planted").unwrap();
+        write_private(&f, "A='1'\n").unwrap();
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names.iter().filter(|n| n.ends_with(".tmp")).count(), 1, "only the planted one: {names:?}");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "A='1'\n");
         let _ = std::fs::remove_dir_all(&home);
     }
 }
