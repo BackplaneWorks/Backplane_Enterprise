@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Zero-Docker native full-stack E2E runner for Backplane Enterprise + Remote Hub (VM).
 # Requires BP_TEST_ADMIN_DATABASE_URL, built candidate binaries, and built web/dist.
-# Uses a per-run throwaway database + per-run unprivileged app role (never mutates shared bp_app).
+# Uses a per-run throwaway database + per-run unprivileged app role (never mutates shared bp_app)
+# and strict execvpe env allowlists (values passed via envp only, never env(1)/process argv).
 # Never touches DISPLAY :0, never passes passwords/URLs on CLI argv, never prints tokens/secrets.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,6 +40,8 @@ BP_API_BIN="${BP_API_BIN:-${TARGET_DIR}/debug/bp-ent-api}"
 BP_RELAY_BIN="${BP_RELAY_BIN:-${TARGET_DIR}/debug/bp-ent-relay}"
 BP_HUB_BIN="${BP_HUB_BIN:-$(command -v backplane-hub 2>/dev/null || true)}"
 WEB_DIST_DIR="${BP_WEB_DIR:-${ROOT_DIR}/web/dist}"
+CUSTOM_CHROME_PATH="${CHROME_PATH:-}"
+RUST_LOG_LEVEL="${RUST_LOG:-info}"
 
 if [[ ! -x "${BP_API_BIN}" ]]; then
   echo "error: candidate bp-ent-api binary missing or not executable: ${BP_API_BIN}" >&2
@@ -63,6 +66,26 @@ fi
 
 TMP_DIR="$(mktemp -d /tmp/bp-vm-e2e.XXXXXX)"
 chmod 0700 "${TMP_DIR}"
+for sub in api-home pw-home; do
+  mkdir -p "${TMP_DIR}/${sub}"
+  chmod 0700 "${TMP_DIR}/${sub}"
+done
+
+# Launcher that builds an allowlisted envp from variable names only and execs in place,
+# avoiding any NAME=value exposure in /usr/bin/env argv.
+umask 077
+ISOLATE_LAUNCHER="${TMP_DIR}/run_isolated.py"
+cat > "${ISOLATE_LAUNCHER}" <<'PY'
+import os
+import sys
+
+sep = sys.argv.index("--")
+allow = set(sys.argv[1:sep])
+cmd = sys.argv[sep + 1 :]
+clean_env = {k: os.environ[k] for k in allow if k in os.environ}
+os.execvpe(cmd[0], cmd, clean_env)
+PY
+chmod 0600 "${ISOLATE_LAUNCHER}"
 
 RAND_ID="$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 DB_NAME="bp_vm_e2e_${RAND_ID}"
@@ -70,8 +93,8 @@ APP_ROLE_NAME="bp_e2e_app_${RAND_ID}"
 APP_PW="$(openssl rand -hex 24)"
 KEK_VAL="v1:$(openssl rand -base64 32)"
 
-# Parse connection details strictly from environment variables (never argv) into a 0600 env file.
-umask 077
+# Parse connection details strictly from environment variables (never argv) into a 0600 env file,
+# then unset BP_TEST_ADMIN_DATABASE_URL so no subprocess can inherit it.
 BP_E2E_DB_NAME="${DB_NAME}" \
 BP_E2E_APP_ROLE="${APP_ROLE_NAME}" \
 BP_E2E_APP_PW="${APP_PW}" \
@@ -109,9 +132,27 @@ fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as f:
     f.write("\n".join(lines) + "\n")
 PY
+unset BP_TEST_ADMIN_DATABASE_URL ADMIN_PG_URL
+
+# Load DB settings as unexported shell variables (never exported globally).
 # shellcheck disable=SC1091
 source "${TMP_DIR}/db.env"
-export PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE DATABASE_ADMIN_URL DATABASE_URL
+
+psql_admin() {
+  local target_db="${1}"
+  shift
+  PATH="${PATH}" \
+  HOME="${TMP_DIR}" \
+  TMPDIR="${TMP_DIR}" \
+  PGHOST="${PGHOST}" \
+  PGPORT="${PGPORT}" \
+  PGUSER="${PGUSER}" \
+  PGPASSWORD="${PGPASSWORD}" \
+  PGDATABASE="${target_db}" \
+  python3 "${ISOLATE_LAUNCHER}" \
+    PATH HOME TMPDIR PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE -- \
+    "${PSQL_BIN}" "$@"
+}
 
 API_PID=""
 cleanup() {
@@ -121,14 +162,14 @@ cleanup() {
     kill "${API_PID}" 2>/dev/null
     wait "${API_PID}" 2>/dev/null || true
   fi
-  "${PSQL_BIN}" -v ON_ERROR_STOP=0 -q >/dev/null 2>&1 <<SQL
+  psql_admin "${PGDATABASE}" -v ON_ERROR_STOP=0 -q >/dev/null 2>&1 <<SQL
 SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${DB_NAME}' AND pid <> pg_backend_pid();
 DROP DATABASE IF EXISTS "${DB_NAME}";
 DROP ROLE IF EXISTS "${APP_ROLE_NAME}";
 SQL
   if [[ $rc -ne 0 && -f "${TMP_DIR}/bp-ent-api.log" ]]; then
     echo "=== bp-ent-api log tail (on failure) ===" >&2
-    tail -n 80 "${TMP_DIR}/bp-ent-api.log" >&2 || true
+    sed -E 's/bpe_[a-z]_[A-Za-z0-9_=-]+/[REDACTED]/g' "${TMP_DIR}/bp-ent-api.log" | tail -n 80 >&2 || true
   fi
   rm -rf "${TMP_DIR}"
   exit "${rc}"
@@ -136,7 +177,7 @@ SQL
 trap cleanup EXIT INT TERM
 
 # Create throwaway DB + per-run unprivileged login role inheriting bp_app (shared bp_app untouched).
-"${PSQL_BIN}" -v ON_ERROR_STOP=1 -q <<SQL
+psql_admin "${PGDATABASE}" -v ON_ERROR_STOP=1 -q <<SQL
 SELECT pg_advisory_lock(7262696573656374);
 DO \$\$
 BEGIN
@@ -164,42 +205,56 @@ PY
 
 API_ORIGIN="http://127.0.0.1:${API_PORT}"
 
-export BP_PUBLIC_ORIGIN="${API_ORIGIN}"
-export BP_API_BASE_URL="${API_ORIGIN}"
-export BP_INSECURE_COOKIES=1
-export BP_KEK="${KEK_VAL}"
-export BP_BOAT_CA_EPHEMERAL=1
-export BP_RELAY_MTLS_ADDR="127.0.0.1:${MTLS_PORT}"
-export BP_RELAY_MTLS_HOST="localhost,127.0.0.1"
-export BP_BIND="127.0.0.1:${API_PORT}"
-export BP_HTTP_ALLOW_PRIVATE=1
-export BP_LOG_FORMAT=text
-export BP_WEB_DIR="${WEB_DIST_DIR}"
-export RUST_LOG="${RUST_LOG:-info}"
+api_setup() {
+  PATH="${PATH}" \
+  HOME="${TMP_DIR}/api-home" \
+  TMPDIR="${TMP_DIR}" \
+  DATABASE_ADMIN_URL="${DATABASE_ADMIN_URL}" \
+  DATABASE_URL="${DATABASE_URL}" \
+  BP_KEK="${KEK_VAL}" \
+  BP_PUBLIC_ORIGIN="${API_ORIGIN}" \
+  BP_API_BASE_URL="${API_ORIGIN}" \
+  BP_INSECURE_COOKIES=1 \
+  BP_HTTP_ALLOW_PRIVATE=1 \
+  RUST_LOG="${RUST_LOG_LEVEL}" \
+  python3 "${ISOLATE_LAUNCHER}" \
+    PATH HOME TMPDIR DATABASE_ADMIN_URL DATABASE_URL BP_KEK BP_PUBLIC_ORIGIN BP_API_BASE_URL \
+    BP_INSECURE_COOKIES BP_HTTP_ALLOW_PRIVATE RUST_LOG -- \
+    "${BP_API_BIN}" "$@"
+}
 
-"${BP_API_BIN}" migrate >/dev/null
-"${BP_API_BIN}" tenant create --name "Acme Hardware" --slug acme --admin-email admin@acme.test >/dev/null
-"${BP_API_BIN}" tenant create --name "Beta Robotics" --slug beta --admin-email admin@beta.test >/dev/null
+api_setup migrate >/dev/null
+api_setup tenant create --name "Acme Hardware" --slug acme --admin-email admin@acme.test >/dev/null
+api_setup tenant create --name "Beta Robotics" --slug beta --admin-email admin@beta.test >/dev/null
 
 # Seed an active engineer user in acme in the throwaway DB.
-PGDATABASE="${DB_NAME}" "${PSQL_BIN}" -v ON_ERROR_STOP=1 -q <<'SQL'
+psql_admin "${DB_NAME}" -v ON_ERROR_STOP=1 -q <<'SQL'
 INSERT INTO users (id, tenant_id, email, name, role, status)
 SELECT gen_random_uuid(), id, 'eng@acme.test', 'Acme Engineer', 'engineer', 'active'
 FROM tenants WHERE slug = 'acme';
 SQL
 
-ADMIN_TOK="$("${BP_API_BIN}" token issue --slug acme --email admin@acme.test --name e2e-admin --ttl-days 1 --activate)"
-ENG_TOK="$("${BP_API_BIN}" token issue --slug acme --email eng@acme.test --name e2e-eng --ttl-days 1 --activate)"
-BETA_TOK="$("${BP_API_BIN}" token issue --slug beta --email admin@beta.test --name e2e-beta --ttl-days 1 --activate)"
+ADMIN_TOK="$(api_setup token issue --slug acme --email admin@acme.test --name e2e-admin --ttl-days 1 --activate)"
+ENG_TOK="$(api_setup token issue --slug acme --email eng@acme.test --name e2e-eng --ttl-days 1 --activate)"
+BETA_TOK="$(api_setup token issue --slug beta --email admin@beta.test --name e2e-beta --ttl-days 1 --activate)"
 
 printf '%s\n' "${ADMIN_TOK}" > "${TMP_DIR}/admin.token"
 chmod 0600 "${TMP_DIR}/admin.token"
 
 # Mint a real interactive browser session cookie (`bpe_s_...`) in the throwaway DB
 # without exposing tokens on CLI argv or stdout.
-BP_E2E_SESSION_OUT="${TMP_DIR}/admin.session" \
+PATH="${PATH}" \
+HOME="${TMP_DIR}" \
+TMPDIR="${TMP_DIR}" \
+PGHOST="${PGHOST}" \
+PGPORT="${PGPORT}" \
+PGUSER="${PGUSER}" \
+PGPASSWORD="${PGPASSWORD}" \
 PGDATABASE="${DB_NAME}" \
-python3 - "${PSQL_BIN}" <<'PY'
+BP_E2E_SESSION_OUT="${TMP_DIR}/admin.session" \
+python3 "${ISOLATE_LAUNCHER}" \
+  PATH HOME TMPDIR PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE BP_E2E_SESSION_OUT -- \
+  python3 - "${PSQL_BIN}" <<'PY'
 import base64, hashlib, os, secrets, subprocess, uuid
 
 psql_bin = os.sys.argv[1]
@@ -235,7 +290,28 @@ PY
 chmod 0600 "${TMP_DIR}/admin.session"
 SESSION_TOK="$(<"${TMP_DIR}/admin.session")"
 
-"${BP_API_BIN}" serve >"${TMP_DIR}/bp-ent-api.log" 2>&1 &
+# Launch bp-ent-api serve with unprivileged DATABASE_URL only (no DATABASE_ADMIN_URL, no PGPASSWORD).
+PATH="${PATH}" \
+HOME="${TMP_DIR}/api-home" \
+TMPDIR="${TMP_DIR}" \
+DATABASE_URL="${DATABASE_URL}" \
+BP_PUBLIC_ORIGIN="${API_ORIGIN}" \
+BP_API_BASE_URL="${API_ORIGIN}" \
+BP_INSECURE_COOKIES=1 \
+BP_KEK="${KEK_VAL}" \
+BP_BOAT_CA_EPHEMERAL=1 \
+BP_RELAY_MTLS_ADDR="127.0.0.1:${MTLS_PORT}" \
+BP_RELAY_MTLS_HOST="localhost,127.0.0.1" \
+BP_BIND="127.0.0.1:${API_PORT}" \
+BP_HTTP_ALLOW_PRIVATE=1 \
+BP_LOG_FORMAT=text \
+BP_WEB_DIR="${WEB_DIST_DIR}" \
+RUST_LOG="${RUST_LOG_LEVEL}" \
+python3 "${ISOLATE_LAUNCHER}" \
+  PATH HOME TMPDIR DATABASE_URL BP_PUBLIC_ORIGIN BP_API_BASE_URL BP_INSECURE_COOKIES \
+  BP_KEK BP_BOAT_CA_EPHEMERAL BP_RELAY_MTLS_ADDR BP_RELAY_MTLS_HOST BP_BIND \
+  BP_HTTP_ALLOW_PRIVATE BP_LOG_FORMAT BP_WEB_DIR RUST_LOG -- \
+  "${BP_API_BIN}" serve >"${TMP_DIR}/bp-ent-api.log" 2>&1 &
 API_PID=$!
 
 for _ in $(seq 1 60); do
@@ -252,23 +328,39 @@ done
 curl -fsS "${API_ORIGIN}/readyz" >/dev/null
 curl -fsS "${API_ORIGIN}/v1/relay/health" >/dev/null
 
-export BP_BASE_URL="${API_ORIGIN}"
-export BP_MTLS_URL="wss://127.0.0.1:${MTLS_PORT}/v1/relay/boat/connect"
-export BP_MTLS_API_URL="https://127.0.0.1:${MTLS_PORT}"
-export BP_ADMIN_TOKEN="${ADMIN_TOK}"
-export BP_ENGINEER_TOKEN="${ENG_TOK}"
-export BP_TENANT_B_TOKEN="${BETA_TOK}"
-export BP_SESSION_COOKIE="${SESSION_TOK}"
-export BP_ADMIN_TOKEN_FILE="${TMP_DIR}/admin.token"
-export BP_RELAY_BIN
-export BP_HUB_BIN
-export BP_VM_AGENT_SCRIPT="${ROOT_DIR}/infra/boat/agent/boat-relay-agent.sh"
-export BP_E2E_TMP="${TMP_DIR}"
-export DISPLAY=""
+PW_ALLOW=(
+  PATH HOME TMPDIR XDG_CONFIG_HOME XDG_CACHE_HOME DISPLAY
+  BP_BASE_URL BP_MTLS_URL BP_MTLS_API_URL
+  BP_ADMIN_TOKEN BP_ENGINEER_TOKEN BP_TENANT_B_TOKEN BP_SESSION_COOKIE BP_ADMIN_TOKEN_FILE
+  BP_RELAY_BIN BP_HUB_BIN BP_VM_AGENT_SCRIPT BP_E2E_TMP
+)
+if [[ -n "${CUSTOM_CHROME_PATH}" ]]; then
+  PW_ALLOW+=(CHROME_PATH)
+fi
+
+PW_ARGS=("$@")
+if [[ "${#PW_ARGS[@]}" -eq 0 ]]; then
+  PW_ARGS=(tests/vm-remote-hub-e2e.spec.mjs)
+fi
 
 cd "${E2E_DIR}"
-if [[ "$#" -gt 0 ]]; then
-  DISPLAY= npx playwright test "$@"
-else
-  DISPLAY= npx playwright test tests/vm-remote-hub-e2e.spec.mjs
-fi
+PATH="${PATH}" \
+HOME="${TMP_DIR}/pw-home" \
+TMPDIR="${TMP_DIR}" \
+XDG_CONFIG_HOME="${TMP_DIR}/pw-home/.config" \
+XDG_CACHE_HOME="${TMP_DIR}/pw-home/.cache" \
+DISPLAY="" \
+BP_BASE_URL="${API_ORIGIN}" \
+BP_MTLS_URL="wss://127.0.0.1:${MTLS_PORT}/v1/relay/boat/connect" \
+BP_MTLS_API_URL="https://127.0.0.1:${MTLS_PORT}" \
+BP_ADMIN_TOKEN="${ADMIN_TOK}" \
+BP_ENGINEER_TOKEN="${ENG_TOK}" \
+BP_TENANT_B_TOKEN="${BETA_TOK}" \
+BP_SESSION_COOKIE="${SESSION_TOK}" \
+BP_ADMIN_TOKEN_FILE="${TMP_DIR}/admin.token" \
+BP_RELAY_BIN="${BP_RELAY_BIN}" \
+BP_HUB_BIN="${BP_HUB_BIN}" \
+BP_VM_AGENT_SCRIPT="${ROOT_DIR}/infra/boat/agent/boat-relay-agent.sh" \
+BP_E2E_TMP="${TMP_DIR}" \
+CHROME_PATH="${CUSTOM_CHROME_PATH}" \
+python3 "${ISOLATE_LAUNCHER}" "${PW_ALLOW[@]}" -- npx playwright test "${PW_ARGS[@]}"

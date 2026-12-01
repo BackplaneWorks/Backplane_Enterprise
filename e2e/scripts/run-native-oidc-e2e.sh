@@ -302,6 +302,36 @@ FROM tenants, (VALUES
 WHERE slug = 'acme';
 SQL
 
+ADMIN_TOK=""
+ENG_TOK=""
+LIB_TOK=""
+BUYER_TOK=""
+REV_TOK=""
+BETA_TOK=""
+NEED_API_TOKENS=0
+PW_MODE="default"
+if [[ "${1:-}" == "--security" ]]; then
+  PW_MODE="security"
+  NEED_API_TOKENS=1
+  shift
+elif [[ "${1:-}" == "--all" ]]; then
+  PW_MODE="all"
+  NEED_API_TOKENS=1
+  shift
+elif [[ "$#" -gt 0 ]]; then
+  PW_MODE="custom"
+  NEED_API_TOKENS=1
+fi
+
+if [[ "${NEED_API_TOKENS}" -eq 1 ]]; then
+  ADMIN_TOK="$(api_setup token issue --slug acme --email admin@acme.test --name e2e-admin --ttl-days 1 --activate)"
+  ENG_TOK="$(api_setup token issue --slug acme --email eng@acme.test --name e2e-eng --ttl-days 1 --activate)"
+  LIB_TOK="$(api_setup token issue --slug acme --email lib@acme.test --name e2e-lib --ttl-days 1 --activate)"
+  BUYER_TOK="$(api_setup token issue --slug acme --email buyer@acme.test --name e2e-buyer --ttl-days 1 --activate)"
+  REV_TOK="$(api_setup token issue --slug acme --email ext@acme.test --name e2e-ext --ttl-days 1 --activate)"
+  BETA_TOK="$(api_setup token issue --slug beta --email admin@beta.test --name e2e-beta --ttl-days 1 --activate)"
+fi
+
 # Launch bp-ent-api serve with unprivileged DATABASE_URL only (no DATABASE_ADMIN_URL, no PGPASSWORD).
 PATH="${PATH}" \
 HOME="${TMP_DIR}/api-home" \
@@ -414,14 +444,47 @@ PW_ALLOW=(
   BP_BASE_URL BP_LOCAL_OIDC BP_IGNORE_HTTPS_ERRORS NODE_EXTRA_CA_CERTS
   BP_SESSION_COOKIE BP_SESSION_CACHE_FILE
 )
+if [[ "${NEED_API_TOKENS}" -eq 1 ]]; then
+  PW_ALLOW+=(
+    BP_ADMIN_TOKEN BP_ENGINEER_TOKEN BP_LIBRARIAN_TOKEN
+    BP_PURCHASING_TOKEN BP_REVIEWER_TOKEN BP_TENANT_B_TOKEN
+  )
+fi
 if [[ -n "${CUSTOM_CHROME_PATH}" ]]; then
   PW_ALLOW+=(CHROME_PATH)
 fi
 
-PW_ARGS=("$@")
-if [[ "${#PW_ARGS[@]}" -eq 0 ]]; then
-  PW_ARGS=(tests/browser-e2e.spec.mjs tests/browser-rbac-matrix.spec.mjs tests/browser-workflows.spec.mjs)
-fi
+case "${PW_MODE}" in
+  security)
+    PW_ARGS=(
+      tests/api-security.spec.mjs
+      tests/security-pentest.spec.mjs
+      tests/api-desktop-auth.spec.mjs
+      tests/api-workspace.spec.mjs
+      tests/api-governance.spec.mjs
+      "$@"
+    )
+    ;;
+  all)
+    PW_ARGS=(
+      tests/browser-e2e.spec.mjs
+      tests/browser-rbac-matrix.spec.mjs
+      tests/browser-workflows.spec.mjs
+      tests/api-security.spec.mjs
+      tests/security-pentest.spec.mjs
+      tests/api-desktop-auth.spec.mjs
+      tests/api-workspace.spec.mjs
+      tests/api-governance.spec.mjs
+      "$@"
+    )
+    ;;
+  custom)
+    PW_ARGS=("$@")
+    ;;
+  *)
+    PW_ARGS=(tests/browser-e2e.spec.mjs tests/browser-rbac-matrix.spec.mjs tests/browser-workflows.spec.mjs)
+    ;;
+esac
 
 cd "${E2E_DIR}"
 PATH="${PATH}" \
@@ -436,5 +499,11 @@ BP_IGNORE_HTTPS_ERRORS=1 \
 NODE_EXTRA_CA_CERTS="${OIDC_CA_DIR}/ca.crt" \
 BP_SESSION_COOKIE="${SESSION_TOK}" \
 BP_SESSION_CACHE_FILE="${TMP_DIR}/session-cache.json" \
+BP_ADMIN_TOKEN="${ADMIN_TOK}" \
+BP_ENGINEER_TOKEN="${ENG_TOK}" \
+BP_LIBRARIAN_TOKEN="${LIB_TOK}" \
+BP_PURCHASING_TOKEN="${BUYER_TOK}" \
+BP_REVIEWER_TOKEN="${REV_TOK}" \
+BP_TENANT_B_TOKEN="${BETA_TOK}" \
 CHROME_PATH="${CUSTOM_CHROME_PATH}" \
 python3 "${ISOLATE_LAUNCHER}" "${PW_ALLOW[@]}" -- npx playwright test "${PW_ARGS[@]}"

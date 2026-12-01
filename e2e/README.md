@@ -35,10 +35,11 @@ Builds `web/` in sandbox mode to `/tmp/bp-e2e-sandbox-dist` and runs Playwright 
 ### 2. Zero-Docker Native Remote Hub, OIDC Browser & Credential Handoff E2E (disposable Postgres)
 Runs native processes against a disposable Postgres database (`BP_TEST_ADMIN_DATABASE_URL`):
 - `run-native-vm-e2e.sh`: `bp-ent-api` + mTLS relay + real `bp-ent-relay` (`boat-agent`, `desktop-bridge`, `vm-secrets-sync`, `login`) + real `backplane-hub` + headless Chromium (`vm-remote-hub-e2e.spec.mjs`).
-- `run-native-oidc-e2e.sh`: native HTTPS `local_oidc.py` (per-run CA) + `bp-ent-api` + headless Chromium live OIDC PKCE login, RBAC matrix, ECO four-eyes, approvals/library/reliability workflows, and dark-theme sweep (`browser-e2e.spec.mjs`, `browser-rbac-matrix.spec.mjs`, `browser-workflows.spec.mjs`).
+- `run-native-oidc-e2e.sh`: native HTTPS `local_oidc.py` (per-run CA) + `bp-ent-api` + headless Chromium live OIDC PKCE login, RBAC matrix, ECO four-eyes, approvals/library/reliability workflows, and dark-theme sweep (`browser-e2e.spec.mjs`, `browser-rbac-matrix.spec.mjs`, `browser-workflows.spec.mjs`). Pass `--security` to run `api-security`, `security-pentest`, `api-desktop-auth`, `api-workspace`, and `api-governance`, or `--all` for all eight suites.
 ```bash
 BP_TEST_ADMIN_DATABASE_URL="postgres://..." ./e2e/scripts/run-native-vm-e2e.sh
 BP_TEST_ADMIN_DATABASE_URL="postgres://..." ./e2e/scripts/run-native-oidc-e2e.sh
+BP_TEST_ADMIN_DATABASE_URL="postgres://..." ./e2e/scripts/run-native-oidc-e2e.sh --security
 python3 ./e2e/creds-handoff/run.py
 ```
 
