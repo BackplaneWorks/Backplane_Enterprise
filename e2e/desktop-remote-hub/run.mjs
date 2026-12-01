@@ -111,6 +111,17 @@ async function getFreePort() {
   throw new Error('failed to allocate a non-colliding free loopback port outside 41000..49999');
 }
 
+function isPortFree(port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', () => resolve(false));
+    srv.listen(port, '127.0.0.1', () => {
+      srv.close(() => resolve(true));
+    });
+  });
+}
+
 function scrub(text, secrets) {
   let out = String(text);
   for (const s of secrets) {
@@ -227,7 +238,7 @@ function connectHubWs(port, token) {
           ? JSON.parse(ev.data)
           : JSON.parse(Buffer.from(ev.data).toString('utf8'));
       if (data.t === 'd') {
-        pushes.push(data);
+        pushes.push({ at: Date.now(), frame: data });
       } else if (data.t === 'reply' && data.id != null && waiters.has(data.id)) {
         const w = waiters.get(data.id);
         waiters.delete(data.id);
@@ -691,8 +702,8 @@ async function run() {
           BACKPLANE_NAME: hubName,
           FAKE_LOG: standinLog,
           BP_STANDIN_MODE: 'stream',
-          BP_STREAM_N: '4',
-          BP_STREAM_MS: '150',
+          BP_STREAM_N: '5',
+          BP_STREAM_MS: '200',
         }
       );
       await waitForHttp(`http://127.0.0.1:${vmHubPort}/healthz`);
@@ -895,12 +906,20 @@ async function run() {
       throw new Error(`process ${pid} did not exit after disconnect`);
     };
 
-    // 10. Desktop enterprise-vm-connect (VM 1) -> deterministic port (or fallback if host port busy) + auto reverse-link pairing
+    // 10. Desktop enterprise-vm-connect (VM 1) -> deterministic port (verified strictly whenever free) + auto reverse-link pairing
     const vm1ExpectedDoor = doorOfVm(vm1.vmId);
+    const vm1DoorFree = await isPortFree(vm1ExpectedDoor);
     const conn1 = await pageAct('enterprise-vm-connect', vm1.vmId);
     assert.equal(conn1.ok, true, `enterprise-vm-connect VM 1 failed: ${JSON.stringify(conn1)}`);
     const peerListen1 = conn1.result?.peerListen;
     assert(peerListen1?.startsWith('http://127.0.0.1:'), `unexpected VM 1 peerListen: ${peerListen1}`);
+    if (vm1DoorFree) {
+      assert.equal(
+        peerListen1,
+        `http://127.0.0.1:${vm1ExpectedDoor}`,
+        `VM 1 should bind deterministic port ${vm1ExpectedDoor} when free, got ${peerListen1}`
+      );
+    }
     const vm1Port = new URL(peerListen1).port;
     assert(Number(vm1Port) >= 1024, `invalid VM 1 port: ${peerListen1}`);
     await waitForHttp(`${peerListen1}/hello`, { timeoutMs: 20_000 });
@@ -956,8 +975,9 @@ async function run() {
       label,
       text,
       clientId,
-      { requireStream = false, expectUber = false } = {}
+      { expectedTag, requireStream = false, expectUber = false } = {}
     ) {
+      assert(expectedTag, `${label}: expectedTag is required`);
       const peerSet = parseEvents(dHome)
         .reverse()
         .find((e) => e.$ === 'PeerSet' && e.name === vm.hubName && e.revoked === false && e.id);
@@ -997,8 +1017,9 @@ async function run() {
       assert.equal(sendRes.ok, true, `${label}: message.send failed: ${JSON.stringify(sendRes)}`);
 
       let ansText = null;
+      let ansDoneAt = null;
       let mirrored = false;
-      for (let i = 0; i < 120; i++) {
+      for (let i = 0; i < 400; i++) {
         const evs = parseEvents(vm.vmHome).filter(
           (e) => e.$ === 'MessagePosted' && e.thread === vm.bot.threadId
         );
@@ -1008,22 +1029,50 @@ async function run() {
         if (uIdx >= 0) {
           const ansEv = evs
             .slice(uIdx + 1)
-            .find((e) => e.role === 'assistant' && typeof e.text === 'string' && e.text.trim().length > 0);
+            .find(
+              (e) =>
+                e.role === 'assistant' &&
+                typeof e.text === 'string' &&
+                e.text.includes(expectedTag)
+            );
           if (ansEv) {
+            if (ansDoneAt === null) {
+              ansDoneAt = Date.now();
+            }
             ansText = ansEv.text;
             const thrRes = await hubWs.call('thread.entries', { thread: farThread });
             if (thrRes.ok && Array.isArray(thrRes.result?.entries)) {
-              if (thrRes.result.entries.some((entry) => entry.text === ansText)) {
+              const entries = thrRes.result.entries;
+              const uEntryIdx = entries.findIndex(
+                (entry) => entry.kind === 'user' && entry.text === text
+              );
+              if (
+                uEntryIdx >= 0 &&
+                entries
+                  .slice(uEntryIdx + 1)
+                  .some(
+                    (entry) =>
+                      entry.kind === 'assistant' &&
+                      entry.text === ansText &&
+                      entry.text.includes(expectedTag)
+                  )
+              ) {
                 mirrored = true;
                 break;
               }
             }
           }
         }
-        await new Promise((r2) => setTimeout(r2, 500));
+        await new Promise((r2) => setTimeout(r2, 150));
       }
-      assert(ansText, `${label}: remote uberbot ${vm.bot.botId} did not answer "${text}" within 60s`);
-      assert(mirrored, `${label}: Desktop thread.entries did not mirror answer "${ansText}" within 60s`);
+      assert(
+        ansText,
+        `${label}: remote uberbot ${vm.bot.botId} did not answer "${text}" with tag "${expectedTag}" within 60s`
+      );
+      assert(
+        mirrored,
+        `${label}: Desktop thread.entries did not mirror assistant reply after user message for "${expectedTag}"`
+      );
 
       await new Promise((r2) => setTimeout(r2, 1500));
       const userCount = parseEvents(vm.vmHome).filter(
@@ -1040,19 +1089,33 @@ async function run() {
           .slice(pushStart)
           .filter(
             (q) =>
-              q.k === 'text' &&
-              q.thread === farThread &&
-              typeof q.append === 'string' &&
-              q.append.length > 0
+              q.frame.k === 'text' &&
+              q.frame.thread === farThread &&
+              typeof q.frame.append === 'string' &&
+              q.frame.append.length > 0
           );
         assert(
           chunks.length >= 2,
           `${label}: expected >= 2 streamed text chunks, got ${chunks.length}`
         );
+        assert(
+          chunks[0].at < ansDoneAt,
+          `${label}: expected first chunk (${chunks[0].at}) to arrive before whole answer (${ansDoneAt})`
+        );
+        const spreadMs = chunks[chunks.length - 1].at - chunks[0].at;
+        assert(
+          spreadMs >= 150,
+          `${label}: expected streamed chunks spread >= 150ms, got ${spreadMs}ms`
+        );
+        assert(
+          chunks.map((c) => c.frame.append).join('').includes(expectedTag),
+          `${label}: streamed chunks did not contain tag "${expectedTag}"`
+        );
       }
     }
 
-    await verifyRemoteBotMessage(vm1, 'vm1-initial', 'hello vm1 bot from 1-click desktop', 'dhub-vm1-1', {
+    await verifyRemoteBotMessage(vm1, 'vm1-initial', 'hello vm1 bot from 1-click vm1tag1', 'dhub-vm1-1', {
+      expectedTag: 'vm1tag1',
       requireStream: true,
       expectUber: true,
     });
@@ -1069,10 +1132,19 @@ async function run() {
     assert.equal(refRes.ok, true);
     const vm2RowLabel = `Remote VM: ${vm2Name}`;
 
+    const vm2ExpectedDoor = doorOfVm(vm2.vmId);
+    const vm2DoorFree = vm2ExpectedDoor !== vm1ExpectedDoor ? await isPortFree(vm2ExpectedDoor) : false;
     const conn2 = await pageAct('enterprise-vm-connect', vm2.vmId);
     assert.equal(conn2.ok, true, `enterprise-vm-connect VM 2 failed: ${JSON.stringify(conn2)}`);
     const peerListen2 = conn2.result?.peerListen;
     assert(peerListen2?.startsWith('http://127.0.0.1:'), `unexpected VM 2 peerListen: ${peerListen2}`);
+    if (vm2DoorFree) {
+      assert.equal(
+        peerListen2,
+        `http://127.0.0.1:${vm2ExpectedDoor}`,
+        `VM 2 should bind deterministic port ${vm2ExpectedDoor} when free, got ${peerListen2}`
+      );
+    }
     const vm2Port = new URL(peerListen2).port;
     assert(Number(vm2Port) >= 1024, `invalid VM 2 port: ${peerListen2}`);
     assert.notEqual(
@@ -1118,7 +1190,9 @@ async function run() {
     );
     ok(`Second VM (vmhub2) auto-paired from same Desktop on ${peerListen2} (Desktop holds both vmhub1 & vmhub2)`);
 
-    await verifyRemoteBotMessage(vm2, 'vm2-initial', 'hello vm2 bot from multi-vm desktop', 'dhub-vm2-1');
+    await verifyRemoteBotMessage(vm2, 'vm2-initial', 'hello vm2 bot from multi-vm vm2tag2', 'dhub-vm2-1', {
+      expectedTag: 'vm2tag2',
+    });
     ok('Desktop discovered vmhub2 persistent bot and completed live message round-trip on second VM');
 
     // 12. Already-paired fast-path reconnect to VM 1: rebinds VM 1 persisted port, NO new escrow row created
@@ -1158,7 +1232,9 @@ async function run() {
     );
     ok('Already-paired VM 1 reconnect reused saved port & skipped escrow pairing exchange');
 
-    await verifyRemoteBotMessage(vm1, 'vm1-reconnect', 'hello vm1 bot after fast-path reconnect', 'dhub-vm1-2');
+    await verifyRemoteBotMessage(vm1, 'vm1-reconnect', 'hello vm1 bot after fast-path vm1tag3', 'dhub-vm1-2', {
+      expectedTag: 'vm1tag3',
+    });
     ok('Fast-path reconnect to VM 1 resumed live persistent-bot messaging over persisted port without re-pairing');
 
     // 13. Revoke secret via Desktop RPC -> sync removes value from disk
