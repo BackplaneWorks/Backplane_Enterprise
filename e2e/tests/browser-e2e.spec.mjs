@@ -99,7 +99,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       const adminTabs = [
         'LLM Policy & ZDR',
         'SSO & RBAC',
-        'Boat VMs',
+        'Remote VMs',
         'Approval Gates',
         'External Bridges',
         'Mail & Stripe Billing',
@@ -116,7 +116,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       await zdrSwitch.click();
       await expect(zdrSwitch).toHaveAttribute('aria-checked', 'true');
 
-      await page.getByRole('tab', { name: 'Boat VMs' }).click();
+      await page.getByRole('tab', { name: 'Remote VMs' }).click();
       const wakeBtn = page.getByRole('button', { name: 'Wake VM' }).first();
       if (await wakeBtn.isVisible()) {
         await wakeBtn.click();
@@ -293,7 +293,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       for (const tabLabel of [
         'LLM Policy & ZDR',
         'SSO & RBAC',
-        'Boat VMs',
+        'Remote VMs',
         'Approval Gates',
         'External Bridges',
         'Mail & Stripe Billing',

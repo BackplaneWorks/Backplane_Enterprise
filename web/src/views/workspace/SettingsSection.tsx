@@ -248,7 +248,7 @@ export const SettingsSection: React.FC = () => {
           }
         >
           <div className="panel-note">
-            Automatic backups from the desktop app and Boats. Encrypted and private to you.
+            Automatic backups from the desktop app and remote hubs. Encrypted and private to you.
           </div>
 
           {adding && (

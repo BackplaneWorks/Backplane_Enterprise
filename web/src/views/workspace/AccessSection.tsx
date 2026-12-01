@@ -89,7 +89,7 @@ export const AccessSection: React.FC = () => {
       }
     >
       <div className="panel-note">
-        Tokens for the desktop app, Boats, mobile app, and scripts.
+        Tokens for the desktop app, remote hubs, mobile app, and scripts.
       </div>
 
       {created && (

@@ -80,7 +80,7 @@ export const AccountSection: React.FC = () => {
         <div className="panel-note">
           Deletes your account, sessions, tokens, devices and settings backup. This cannot be undone. Records your
           organisation keeps (orders, parts, reviews) stay with the organisation without your name or address. If
-          you are the only member, your workspace is deleted too; cancel any subscription and stop your Boats
+          you are the only member, your workspace is deleted too; cancel any subscription and stop your remote hubs
           first. If you are the only admin of a team, make someone else an admin first.
         </div>
         {!deleting ? (

@@ -342,7 +342,7 @@ test.describe('Live RBAC Matrix, ECO Four-Eyes & Dark-Theme Full-App Audit (Zero
     }
   });
 
-  test('Admin sub-tabs interactive & visual audit: Boat VMs, Approval Gates edit/restore, External Bridges, and Mail & Stripe Billing', async ({
+  test('Admin sub-tabs interactive & visual audit: Remote VMs, Approval Gates edit/restore, External Bridges, and Mail & Stripe Billing', async ({
     browser,
   }) => {
     const adminSession = process.env.BP_SESSION_COOKIE;
@@ -358,11 +358,11 @@ test.describe('Live RBAC Matrix, ECO Four-Eyes & Dark-Theme Full-App Audit (Zero
       await expect(page.getByText('live session')).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Admin' })).toBeVisible();
 
-      // 1. Boat VMs sub-tab
-      await page.getByRole('tab', { name: 'Boat VMs', exact: true }).click();
+      // 1. Remote VMs sub-tab
+      await page.getByRole('tab', { name: 'Remote VMs', exact: true }).click();
       await expect(page.getByRole('heading', { name: 'Managed VM fleet' })).toBeVisible();
-      await assertNoHorizontalOverflow(page, 'admin-boat-vms');
-      await saveShot(page, 'live-admin-boat-vms');
+      await assertNoHorizontalOverflow(page, 'admin-remote-vms');
+      await saveShot(page, 'live-admin-remote-vms');
 
       // 2. Approval Gates sub-tab + live threshold edit & restore
       await page.getByRole('tab', { name: 'Approval Gates', exact: true }).click();

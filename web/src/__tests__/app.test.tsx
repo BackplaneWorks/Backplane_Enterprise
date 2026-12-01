@@ -113,7 +113,7 @@ describe('Backplane Enterprise Web Portal E2E Workflows', () => {
     expect(screen.getByText('ORD-2026-0901 transitioned to ordered.')).toBeInTheDocument();
   });
 
-  it('supports Org Admin ZDR toggle, Boat VM wake, approval queue, and KMS DEK rotation', async () => {
+  it('supports Org Admin ZDR toggle, Remote VM wake, approval queue, and KMS DEK rotation', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByText('Enter as Org Admin')).toBeInTheDocument();
@@ -128,10 +128,10 @@ describe('Backplane Enterprise Web Portal E2E Workflows', () => {
     fireEvent.click(screen.getByText('ZDR-Only Enforced: OFF'));
     expect(screen.getByText('ZDR-Only Enforced: ON')).toBeInTheDocument();
 
-    // Boat VMs wake
-    fireEvent.click(screen.getByText('Boat VMs'));
+    // Remote VMs wake
+    fireEvent.click(screen.getByText('Remote VMs'));
     fireEvent.click(screen.getByText('Wake VM'));
-    expect(screen.getByText(/Boat VM .* woken\./)).toBeInTheDocument();
+    expect(screen.getByText(/VM .* woken\./)).toBeInTheDocument();
 
     // Approval Gates
     fireEvent.click(screen.getByText('Approval Gates'));

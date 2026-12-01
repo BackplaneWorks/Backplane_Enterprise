@@ -1,6 +1,6 @@
 # Backplane Enterprise Quickstart
 
-Run the Enterprise control plane, enroll a Boat container (with zero inbound ports or Tailscale), link your Desktop hub through the Enterprise relay, and enable account-based mobile push.
+Run the Enterprise control plane, enroll a remote hub container (with zero inbound ports or Tailscale), link your Desktop hub through the Enterprise relay, and enable account-based mobile push.
 
 ## 0. Local Zero-AWS Full-Stack Evaluation
 
@@ -66,7 +66,7 @@ chmod 0700 ~/.backplane-enterprise-local
 
 Register `https://<your-origin>/v1/auth/callback` as an authorized redirect URI on your Google Cloud OAuth client.
 
-## 3. Create, Wake, and Enroll a Boat
+## 3. Create, Wake, and Enroll a Remote Hub VM
 
 ```bash
 TOKEN=$(cat ~/.backplane-enterprise-local/user.token)
@@ -76,7 +76,7 @@ API=https://enterprise.example.com
 VM_ID=$(curl -fsS -X POST "$API/v1/vms" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"name":"my-boat"}' | jq -r '.id')
+  -d '{"name":"my-remote-hub"}' | jq -r '.id')
 curl -fsS -X POST "$API/v1/vms/$VM_ID/wake" -H "Authorization: Bearer $TOKEN" >/dev/null
 
 # Mint a single-use enrollment token (valid 15m):
@@ -87,14 +87,14 @@ ENROLL_TOKEN=$(curl -fsS -X POST "$API/v1/vms/$VM_ID/enroll" \
 Stage `backplane-hub`, `bp-ent-relay`, `infra/boat/agent/boat-relay-agent.sh`, and `infra/boat/entrypoint.sh` into a Docker build context, build `infra/boat/Dockerfile`, and run it on the `docker_bp_internal` network with **no published ports**:
 
 ```bash
-docker run -d --name my-boat \
+docker run -d --name my-remote-hub \
   --network docker_bp_internal \
   -e VM_ID="$VM_ID" \
   -e ENROLLMENT_TOKEN="$ENROLL_TOKEN" \
   -e RELAY_API_URL=http://app:8080 \
   -e RELAY_MTLS_API_URL=https://app:8443 \
   -e RELAY_MTLS_URL=wss://app:8443/v1/relay/boat/connect \
-  backplane-boat:latest
+  backplane-vm:latest
 ```
 
 Confirm `"tunnelState": "connected_mtls"` via `GET $API/v1/vms/$VM_ID`.
@@ -112,18 +112,18 @@ bp-ent-relay desktop-bridge \
   --peer-listen 127.0.0.1:3796
 ```
 
-Now pair the Boat hub (`http://127.0.0.1:3799` inside the Boat reaches your Desktop hub) with your Desktop hub (`http://127.0.0.1:3796` on your workstation reaches the Boat hub) using Backplane's pairing flow (`POST /bots/pair/request`, `POST /bots/pair/poll`, and signed `POST /bots/link`). Both hubs sync projects, threads, and Uberbot ops over the Enterprise mTLS/WSS relay.
+Now pair the remote hub (`http://127.0.0.1:3799` inside the VM reaches your Desktop hub) with your Desktop hub (`http://127.0.0.1:3796` on your workstation reaches the remote hub) using Backplane's pairing flow (`POST /bots/pair/request`, `POST /bots/pair/poll`, and signed `POST /bots/link`). Both hubs sync projects, threads, and Uberbot ops over the Enterprise mTLS/WSS relay.
 
 ## 5. Enable Account-Based Mobile Push
 
 Any authenticated Enterprise account (no subscription required) can send pushes to its own registered devices:
 
-1. **On the Boat hub:** create `<boat-home>/secrets/enterprise.json` (`0600`) containing `{"url":"https://enterprise.example.com","token":"<your-user-token>"}`. When no local APNs `.p8` key is configured, the hub automatically delivers alerts through `POST /v1/push/send`.
+1. **On the remote hub:** create `<vm-home>/secrets/enterprise.json` (`0600`) containing `{"url":"https://enterprise.example.com","token":"<your-user-token>"}`. When no local APNs `.p8` key is configured, the hub automatically delivers alerts through `POST /v1/push/send`.
 2. **On iPhone:** open **Settings → Notifications**, enter your Enterprise URL and user token under **Enterprise Push**, and tap **Sign in**. Your APNs device token is registered under your Enterprise account only (`GET /v1/push/devices`, strictly isolated per user).
 
 ## 6. Shared Settings Backup
 
-With the same `<home>/secrets/enterprise.json` on any of your hubs (desktop or Boat), the hub backs up its **shared settings** to your Enterprise account automatically: theme, language, quiet hours, notifications, default and favorite models, and project pins, icons, colors and groups. Folders/paths, ports, KiCad/SolidCraft pane state, builds, accounts and secrets never leave the machine; the server refuses any other key.
+With the same `<home>/secrets/enterprise.json` on any of your hubs (desktop or remote hub), the hub backs up its **shared settings** to your Enterprise account automatically: theme, language, quiet hours, notifications, default and favorite models, and project pins, icons, colors and groups. Folders/paths, ports, KiCad/SolidCraft pane state, builds, accounts and secrets never leave the machine; the server refuses any other key.
 
 - The hub sends a backup a few seconds after you change a shared setting, at start, and every six hours (`PUT /v1/me/settings-backup`, merged per key, last write wins).
 - A new or reinstalled machine restores from it at start: a newer setting on the machine is never overwritten.

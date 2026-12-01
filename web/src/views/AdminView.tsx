@@ -11,7 +11,7 @@ import type { AdminSection } from '../types/domain';
 const SECTIONS: Array<[AdminSection, string]> = [
   ['llm', 'LLM Policy & ZDR'],
   ['sso', 'SSO & RBAC'],
-  ['vms', 'Boat VMs'],
+  ['vms', 'Remote VMs'],
   ['gates', 'Approval Gates'],
   ['bridges', 'External Bridges'],
   ['billing', 'Mail & Stripe Billing'],
@@ -54,7 +54,7 @@ export const AdminView: React.FC = () => {
           'success',
           action === 'wake'
             ? `Wake requested for ${updated.name ?? vmId}.`
-            : `Boat VM ${updated.name ?? vmId} stopped.`,
+            : `VM ${updated.name ?? vmId} stopped.`,
         );
         return;
       }
@@ -70,7 +70,7 @@ export const AdminView: React.FC = () => {
         ),
       );
       recordAudit(`vm.${action}`, vmId);
-      notify('success', `Boat VM ${vmId} ${action === 'wake' ? 'woken' : 'stopped'}.`);
+      notify('success', `VM ${vmId} ${action === 'wake' ? 'woken' : 'stopped'}.`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'VM action failed');
     }
@@ -161,7 +161,7 @@ export const AdminView: React.FC = () => {
       {subTab === 'vms' && (
         <>
           <div className="stats">
-            <Stat label="Enrolled" value={boatVms.length} sub="Boat VMs" />
+            <Stat label="Enrolled" value={boatVms.length} sub="Remote VMs" />
             <Stat
               label="Connected"
               value={vmsUp}
@@ -183,8 +183,8 @@ export const AdminView: React.FC = () => {
 
           <Panel title="Managed VM fleet">
             {boatVms.length === 0 ? (
-              <Empty title="No Boat VMs enrolled" icon="vm" variant="canvas">
-                Enrolled Boat VMs appear here with their status and usage.
+              <Empty title="No remote VMs enrolled" icon="vm" variant="canvas">
+                Enrolled remote VMs appear here with their status and usage.
               </Empty>
             ) : (
               <div className="tbl-wrap">

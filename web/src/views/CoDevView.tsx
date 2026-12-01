@@ -169,7 +169,7 @@ export const CoDevView: React.FC = () => {
                 )}
                 {canAccessTab(principal, 'admin') && (
                   <button type="button" className="btn" onClick={() => navigate('admin', 'vms')}>
-                    Enroll a Boat VM
+                    Enroll a remote VM
                   </button>
                 )}
               </>
@@ -412,7 +412,7 @@ export const CoDevView: React.FC = () => {
           value={kicadTarget}
           onChange={(e) => setKicadTarget(e.target.value as 'local' | 'boat_vm')}
         >
-          <option value="boat_vm">Boat VM</option>
+          <option value="boat_vm">Remote VM</option>
           <option value="local">Local KiCad</option>
         </select>
 

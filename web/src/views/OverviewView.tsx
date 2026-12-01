@@ -127,7 +127,7 @@ export const OverviewView: React.FC = () => {
         {
           key: 'vm',
           done: boatVms.length > 0,
-          label: 'Enroll a Boat VM',
+          label: 'Enroll a remote VM',
           detail: 'Managed KiCad workstation',
           tab: 'admin',
           section: 'vms',
@@ -206,7 +206,7 @@ export const OverviewView: React.FC = () => {
         )}
         {isAdmin && (
           <Stat
-            label="Boat VMs"
+            label="Remote VMs"
             value={
               <>
                 {vmsUp}

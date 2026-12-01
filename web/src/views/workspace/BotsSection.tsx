@@ -207,7 +207,7 @@ export const BotsSection: React.FC = () => {
       }
     >
       <div className="panel-note">
-        Team agents available in the desktop app and on Boats.
+        Team agents available in the desktop app and on remote hubs.
       </div>
 
       {editing !== null && (

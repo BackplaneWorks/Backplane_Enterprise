@@ -20,7 +20,7 @@ To report a vulnerability, see [§11](#11-reporting-a-vulnerability).
  Backplane desktop app ─HTTPS/WSS──┤            ┌──────────── PostgreSQL (RLS, role bp_app)
  KiCad (HTTP library) ──HTTPS──┼─► edge (ALB/nginx + WAF) ─► bp-ent-api ─┤
                                │                              bp-ent-httplib │──── S3 / MinIO (tenants/<id>/…)
- Boat VM ──outbound mTLS (8443)────────────────► bp-ent-relay ─┘            └──── KMS / local KEK
+ Remote VM ──outbound mTLS (8443)──────────────► bp-ent-relay ─┘            └──── KMS / local KEK
                                                      │
  Stripe ──signed webhook──► /v1/webhooks/stripe      └─► Gmail API · Microsoft Graph · Stripe API · IdPs (outbound)
  Chat platforms ──signed webhook──► /v1/bridges/{id}/inbound
@@ -31,14 +31,14 @@ To report a vulnerability, see [§11](#11-reporting-a-vulnerability).
 | B1 | Internet → edge | Anyone | Nothing |
 | B2 | Authenticated user → API | A member of one tenant | Only their tenant, only their role's permissions |
 | B3 | Tenant ↔ tenant | Another paying customer | Nothing. This is the boundary the product must never fail |
-| B4 | Boat VM → relay | A VM running customer-directed agents and builds | Only its own `(tenant, vm)` identity |
+| B4 | Remote VM → relay | A VM running customer-directed agents and builds | Only its own `(tenant, vm)` identity |
 | B5 | Service → database | Our own code, possibly buggy or injected | Only what role `bp_app` may do under RLS |
 | B6 | Third-party content → service | E-mail senders, chat users, Stripe, IdPs, LLM output | Nothing; it is data, never instructions |
 | B7 | Operator / cloud account | Whoever runs the deployment | Everything except undetected audit tampering |
 
-**Assets**, most valuable first: customer design IP (part libraries, schematics, BOMs, board files); order data (quotes, POs, addresses, vendor mail); credentials (mailbox refresh tokens, IdP client secrets, sessions, device tokens, the Boat CA key, the KEK); the audit trail; billing integrity; availability.
+**Assets**, most valuable first: customer design IP (part libraries, schematics, BOMs, board files); order data (quotes, POs, addresses, vendor mail); credentials (mailbox refresh tokens, IdP client secrets, sessions, device tokens, the VM CA key, the KEK); the audit trail; billing integrity; availability.
 
-**Out of scope for this review:** the Backplane desktop app and `Backplane_KiCad` themselves, the security of what agents do *inside* a Boat VM once commands reach it, and the customer's own IdP, mailbox and LLM provider accounts.
+**Out of scope for this review:** the Backplane desktop app and `Backplane_KiCad` themselves, the security of what agents do *inside* a remote VM once commands reach it, and the customer's own IdP, mailbox and LLM provider accounts.
 
 ---
 
@@ -119,12 +119,12 @@ Legend for **Status**: T = verified by test, R = verified by review, F-n = open 
 | D | Wildcard search forcing table scans | LIKE escaping + length cap; `LIMIT 500` | R (F-7 fixed) |
 | E | External reviewer reads the private library | `external_reviewer` has no `PartsRead` | T (`role_matrix_is_pinned`) |
 
-### 3.2 Zero-Tailscale Boat VM relay (SPEC §3.7 item 2)
+### 3.2 Zero-Tailscale Remote VM relay (SPEC §3.7 item 2)
 
 | STRIDE | Threat | Control | Status |
 |--------|--------|---------|--------|
 | S | A VM claims another tenant's or VM's identity | Identity is taken only from the verified client certificate's single SPIFFE URI SAN `spiffe://backplane.enterprise/tenant/<uuid>/vm/<uuid>`; headers are ignored; CA-signed leaf required | R + crate test `mtls_server_extracts_identity_from_cert_and_ignores_forged_headers` |
-| S | A rogue relay impersonates ours to a VM (cert pinning) | The VM trusts only the Boat CA, not the public web PKI | R (`infra/boat/agent`) |
+| S | A rogue relay impersonates ours to a VM (cert pinning) | The VM trusts only the VM CA, not the public web PKI | R (`infra/boat/agent`) |
 | S | Long-lived stolen device certificate | Lifetime ≤ 24 h enforced at issue, at verify, and by a DB CHECK; serial recorded; revocation checked at connect | R (re-checked every minute on live tunnels) |
 | S | Relay runs with an unintended, throwaway CA | Startup fails unless a CA is configured (ephemeral only with an explicit dev flag) | R |
 | T | Desktop user drives a VM that is not theirs | Same tenant (RLS) **and** `assigned_user_id == user` or `VmManage`; otherwise 404 | R |
@@ -228,7 +228,7 @@ See [§6](#6-encryption-at-rest-and-key-management) for the design.
 | Session (`bpe_s_…`) | `__Host-bpe_session` cookie: `HttpOnly; Secure; SameSite=Lax; Path=/` | `BP_SESSION_TTL_HOURS` (12 h) | Cookie only. CSRF rules apply. The only kind that counts as "a person" for approvals |
 | User token (`bpe_u_…`) | Desktop app, scripts, agents | ≤ 366 days | `Authorization: Bearer` only. Optional scopes |
 | Device token (`bpe_d_…`) | `.kicad_httplib` file | 90 days | `parts:read` only; cannot mint tokens |
-| Boat device certificate | VM disk | ≤ 24 h | mTLS to the relay only |
+| VM device certificate | VM disk | ≤ 24 h | mTLS to the relay only |
 
 Role matrix (source of truth: `crates/bp-ent-core/src/rbac.rs`; pinned by `core_boundaries::role_matrix_is_pinned`):
 
@@ -291,7 +291,7 @@ The portal's copy of this table is for showing and hiding navigation only; the s
 | Tenant DEK | Yearly, on suspected exposure, or before ~2³² seals under one version | `EnvelopeCipher::rotate_dek(tenant)` (admin route `/v1/admin/keys`) | New seals use the new version; old versions stay readable. Re-seal old rows in the background using `blob_key_version` to find them |
 | AWS KMS key | Automatic yearly rotation is enabled | Nothing to do: KMS keeps old backing keys | Transparent |
 | Self-host KEK | Yearly or on exposure | Set new `BP_KEK=<id>:<base64>`, move the old one to `BP_KEK_RETIRED`, deploy, run `rewrap` for every tenant, then drop the retired key | DEKs re-wrapped; data blobs untouched |
-| Boat CA | Yearly or on exposure | Issue a new CA, trust both during overlap, re-issue device certs (they turn over within 24 h), remove the old CA | VMs reconnect |
+| VM CA | Yearly or on exposure | Issue a new CA, trust both during overlap, re-issue device certs (they turn over within 24 h), remove the old CA | VMs reconnect |
 | Sessions / tokens | On offboarding, role change, suspected theft | `revoke_user_tokens`; suspend user | Immediate |
 | Mailbox / IdP / Stripe secrets | On staff change or exposure | Reconnect the mailbox; rotate at the provider; Stripe supports overlapping webhook secrets (any `v1` signature may match) | — |
 
@@ -311,11 +311,11 @@ A database superuser can still disable the triggers. The chain makes that **dete
 
 ## 8. Deployment hardening
 
-**One process.** To meet the cost ceiling the product owner set, v1.0 deploys a single `bp-ent-api serve` process that mounts every crate's routes, serves the portal bundle, and runs the Boat mTLS listener on a second port. The trade-off is blast radius: the Boat CA key, the KMS/KEK access, the Stripe key and the mail client secrets are all in one process, so a remote-code-execution bug anywhere reaches all of them. The crates remain separable (`bp-ent-relay` and `bp-ent-httplib` still build as their own binaries) for operators who prefer to split the relay and its CA key into a separate task later. Tenant isolation does not depend on the split: it is enforced in the database and by the per-tenant keys.
+**One process.** To meet the cost ceiling the product owner set, v1.0 deploys a single `bp-ent-api serve` process that mounts every crate's routes, serves the portal bundle, and runs the VM mTLS listener on a second port. The trade-off is blast radius: the VM CA key, the KMS/KEK access, the Stripe key and the mail client secrets are all in one process, so a remote-code-execution bug anywhere reaches all of them. The crates remain separable (`bp-ent-relay` and `bp-ent-httplib` still build as their own binaries) for operators who prefer to split the relay and its CA key into a separate task later. Tenant isolation does not depend on the split: it is enforced in the database and by the per-tenant keys.
 
 AWS (`infra/terraform/aws`), built to the cost ceiling the product owner set (no NAT gateway, no EKS, one shared CMK):
 
-- Fargate tasks sit in public subnets **only because there is no NAT**; their security group accepts traffic solely from the load balancer's security group (and the NLB for Boat mTLS). There is no direct inbound path.
+- Fargate tasks sit in public subnets **only because there is no NAT**; their security group accepts traffic solely from the load balancer's security group (and the NLB for VM mTLS). There is no direct inbound path.
 - RDS is in subnets with no internet route, `publicly_accessible = false`, encrypted, TLS forced, deletion-protected, 7-day backups.
 - The schema-owner database URL is readable only by the one-shot migrate task's role; running services get only the `bp_app` URL.
 - WAF rate-based rule on the ALB; ALB TLS policy `TLS13-1-2-2021-06`.
@@ -346,7 +346,7 @@ No finding in this review breaks tenant isolation. No cross-tenant read or write
 | ID | Sev | Component | Finding | Status |
 |----|-----|-----------|---------|--------|
 | F-1 | High | relay | `started_at` is never cleared on stop, so each later stop bills from the first-ever start (customers overcharged) | Fixed, verified by review: interval starts on each start and is cleared on stop, reap and terminate |
-| F-2 | High | relay | Certificate revocation/expiry and user suspension are checked only when a tunnel or desktop socket opens; live connections outlive them | Fixed, verified by review: both socket types re-check on a timer; boat sockets close at certificate expiry; revoke and delete drop the live tunnel |
+| F-2 | High | relay | Certificate revocation/expiry and user suspension are checked only when a tunnel or desktop socket opens; live connections outlive them | Fixed, verified by review: both socket types re-check on a timer; VM sockets close at certificate expiry; revoke and delete drop the live tunnel |
 | F-3 | High | relay, infra | Relay silently generates a throwaway CA when none is configured, and no deployment configures one | Fixed, verified by review: startup fails without a configured CA unless `BP_BOAT_CA_EPHEMERAL=1`; compose, Helm and Terraform supply one |
 | F-4 | Med | relay | A second authorised client attaching to a VM takes over the reply stream of the first | Fixed, verified by review: a second client is refused with 409 |
 | F-5 | Med | relay | mTLS listener accepts TLS 1.2; spec requires 1.3 | Fixed, verified by review: TLS 1.3 only (crate test performs the handshake) |

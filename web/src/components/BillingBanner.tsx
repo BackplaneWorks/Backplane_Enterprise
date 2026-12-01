@@ -54,8 +54,8 @@ export const BillingBanner: React.FC<{ enabled: boolean }> = ({ enabled }) => {
   const days = e.state === 'grace' ? daysLeft(e.until) : 0;
   const headline =
     e.state === 'grace'
-      ? `Payment failed: this workspace is read only and Boat VMs are paused. ${days} day${days === 1 ? '' : 's'} left in the grace period.`
-      : 'Subscription lapsed: this workspace is read only and Boat VMs are stopped.';
+      ? `Payment failed: this workspace is read only and VMs are paused. ${days} day${days === 1 ? '' : 's'} left in the grace period.`
+      : 'Subscription lapsed: this workspace is read only and VMs are stopped.';
 
   return (
     <div className="banner bad" role="alert" data-testid="billing-banner">

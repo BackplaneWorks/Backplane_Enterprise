@@ -497,7 +497,7 @@ export const LibrarianView: React.FC = () => {
                         vmId: principal.assignedVmId,
                       })}
                     >
-                      Open in Boat VM KiCad
+                      Open in Remote VM KiCad
                     </a>
                     {safeDatasheet && (
                       <a
