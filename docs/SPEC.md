@@ -52,6 +52,9 @@
 - **Automatic tunnel (no Tailscale):** Each remote VM maintains an outbound mTLS WebSocket/HTTP2 tunnel to `bp-ent-relay` using a short-lived signed device certificate.
 - Local Backplane desktop app signs in via org OAuth/SSO and automatically discovers & controls the user's assigned remote hub (chat, file sync, remote KiCad IPC, builds) over TLS 1.3 through the relay.
 - Idle auto-stop and automatic wake-on-connect with VM-hour metering fed to Stripe.
+- **Sign-in without files to edit:** `bp-ent-relay login` runs the org sign-in in the browser (PKCE loopback) and writes `<home>/secrets/enterprise.json`; `connect` finds the person's remote hub and bridges to it with that sign-in.
+- **Credential handoff:** the person grants their remote hub vault secrets (`PUT /v1/vms/{vm}/secrets/{secret}`; portal: Workspace → Machines → Credentials). The VM fetches them over its mTLS identity (`POST /v1/relay/vm/secrets`, `bp-ent-relay vm-secrets-sync`) into `<vm-home>/secrets/api.env` and, for agent sign-in variables, a provider environment file the hub starts with. Rotation propagates; revocation removes; a grant delivers only while its granter is active, is the hub's person in the same assignment, and can still read the secret.
+- **Push from a remote hub** uses a push-only credential issued by that same sync (`bpe_v_…`), never the person's API token.
 
 ### 3.3 Altium 365 Parity — Private HTTP Library, Web Librarian & Co-Development
 - **Private KiCad HTTP Library (`GET /v1/httplib/{tenant}/...`):**

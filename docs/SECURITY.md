@@ -219,6 +219,29 @@ See [§6](#6-encryption-at-rest-and-key-management) for the design.
 | CSV formula injection in RFQ exports | Cells starting `= + - @ \t \r` are prefixed with `'` | R + web test |
 | Server-side request forgery | `SafeHttp`: https only, checks the resolved address inside the resolver (no rebinding gap), blocks private, link-local, metadata, NAT64/6to4-embedded ranges, no redirects, no proxy, size and time caps | T |
 
+### 3.7 Credential handoff to a remote VM, and the desktop sign-in
+
+A person signs their desktop in with `bp-ent-relay login` (PKCE loopback; the token goes only into `<home>/secrets/enterprise.json`, owner-only) and gives their remote VM credentials by *granting* it vault secrets. The VM fetches them over its own mTLS identity (`POST /v1/relay/vm/secrets`), and the same call hands it a push-only credential for phone alerts.
+
+| STRIDE | Threat | Control | Status |
+|--------|--------|---------|--------|
+| S | One VM fetches another VM's or tenant's credentials | The sync route exists only on the mTLS listener and takes `(tenant, vm)` from the verified certificate; no request field can name another. Certificate must be unrevoked, VM provisioning or running | T (`vm_secrets::a_vm_only_ever_gets_what_its_own_person_could_reveal`) |
+| S | A code intercepted on the desktop's loopback redirect is used by another process | The code is single use and worthless without the PKCE verifier, which never leaves the signing-in process; the listener binds 127.0.0.1 on a random port and answers only `/callback` | T (crate test, e2e `creds-handoff`) |
+| S | The VM's push credential is used as an API token | It is a credential type of its own (`bpe_v_…`): generic authentication does not know it. Only `POST /v1/push/send` verifies it, and gets "send to this person's devices", not a principal | T (`vm_secrets::a_vm_can_alert_its_persons_phones_and_do_nothing_else`: 7 other routes answer 401) |
+| T | Someone hands a VM a secret they cannot read, or hands it to a VM that is not theirs | Granting needs both: the caller may connect to that VM **and** can reveal the secret; otherwise 404 | T |
+| T | Cross-site page grants or revokes with the user's cookie; `push/send` (which authenticates in its own handler) forgets the cookie rules | Missing `X-BP-CSRF`, foreign or missing `Origin` → 403; a session token used as a bearer → 401 | T (`sectest::vm_credential_boundaries`) |
+| T | Credentials return after the VM was given to someone else and back | `boat_vms.assignment_gen` is bumped by a trigger on every change of assignment and cannot be set back; each grant and the push credential are valid only in the generation they were made under | T (A→B→A in both tests) |
+| R | A value reaches a VM with no record | A value is sent only for a version the VM does not hold; each such disclosure is one `vault.secret_revealed` (`via: vm_sync`, VM, granter, certificate serial). Grants, revocations and push-credential issue are audited. No entry holds a value | T |
+| I | A grant keeps delivering after its basis is gone | Re-checked at every sync: granter active, still the VM's person, still able to reveal the secret. Secret deleted → grant deleted. Certificates revoked → nothing delivered | T |
+| I | The person's own API token sits on a machine that runs agents (it can read their whole vault) | The VM no longer needs it: push works with the push-only credential, and the sync replaces any token found in the VM's `enterprise.json`. A VM cannot do settings backup (by design) | T (crate test), R |
+| I | Values in logs, argv, URLs or environment dumps | Values travel only in the mTLS response body and are parsed straight into zeroing secret types; files are owner-only and replaced atomically; names, never values, are printed | T (e2e `creds-handoff`: debug-level API log, audit log, database, command output all scanned) |
+| I | A revoked credential survives on the VM after a crash | The record of which names are the sync's is written *before* any value reaches a file; a restart owed to the hub is asked for until the supervisor confirms it (`--applied-stamp`); one sync at a time (OS-held lock) | T (crate tests kill the run after each write) |
+| I | A push credential outlives what it was issued on | Checked at every use: VM running and not restarted since issue, same person, same assignment generation, person and workspace active, the issuing certificate unrevoked and unexpired; expiry = that certificate's | T (each clause removed → test fails) |
+| D | A VM floods the sync or the person's push quota | Per-VM sync rate limit; the VM has its own push budget; at most 50 grants per VM | T |
+| E | A VM-held credential widens over time | An org secret un-shared from the granter's role, or the granter's suspension, stops delivery; nothing a VM holds can grant, reveal or list anything | T |
+
+Residual risk, accepted: a granted secret is, by intent, readable by every agent on that VM (`api.env`) for as long as it is granted; revoking it removes the file entry at the next sync but cannot recall a value an agent already copied. Rotate the secret at its source when a VM is no longer trusted. A changed agent sign-in restarts the hub (running turns are interrupted).
+
 ---
 
 ## 4. Identity, sessions and roles
@@ -374,6 +397,11 @@ No finding in this review breaks tenant isolation. No cross-tenant read or write
 | W-2 | Med | web | Demo "sandbox" with invented encrypted orders and audit entries shipped in production builds | Fixed, verified (off unless `VITE_ENABLE_SANDBOX=1`, permanent banner) |
 | W-3 | Low | web | Image build fell back to `npm install`; dev-dependency advisories; client URL check blocked private IdPs | Fixed (lockfile-only build verified; dependency bump not re-audited) |
 | W-4 | Low | web | Portal's role table differed from the server's (display only) | Fixed, verified by review: fallback table matches `rbac.rs`; `/v1/me` permissions take precedence |
+| F-26 | High | docs, push | The documented remote-hub setup put the person's full API token in the VM's `enterprise.json` (`/v1/push/send` accepted nothing narrower). That token can read every vault secret the person can | Fixed, verified by `bp-ent-workspace` + `bp-ent-sectest` tests: VM push-only credential over the mTLS sync (§3.7); the sync replaces any token found there |
+| F-27 | Med | workspace | A VM had no way to receive credentials except by hand; nothing bound a credential to one VM | Fixed: per-VM vault grants fetched over the VM's certificate identity (§3.7) |
+| F-28 | Med | workspace, push | Giving a VM to another person and back restored the first person's push credential and grants | Fixed, verified by test: assignment generation (`0203`), trigger-owned |
+| F-29 | Low | build | `sqlx::migrate!` embeds migrations at compile time and cargo did not track the folders: after adding a migration, a stale binary could run (and be tested) without it | Fixed: `build.rs` with `rerun-if-changed=migrations` in every crate with migrations |
+| F-30 | — | relay CLI | Desktop sign-in was a hand-written JSON file with a pasted token | Fixed: `bp-ent-relay login` (PKCE loopback, owner-only file); e2e against a real OpenID Connect provider |
 
 ---
 
