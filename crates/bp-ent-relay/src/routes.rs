@@ -738,6 +738,16 @@ async fn revoke_vm_certs(
 ) -> Result<Json<serde_json::Value>> {
     principal.require(Permission::VmManage)?;
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM boat_vms WHERE tenant_id = $1 AND id = $2")
+            .bind(principal.tenant_id.0)
+            .bind(vm_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if exists.is_none() {
+        return Err(Error::NotFound);
+    }
+
     let res = sqlx::query(
         "UPDATE boat_device_certs SET revoked_at = now() \
          WHERE tenant_id = $1 AND vm_id = $2 AND revoked_at IS NULL",

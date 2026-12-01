@@ -81,6 +81,7 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
         (Method::POST, format!("/v1/vms/{vm_id}/wake")),
         (Method::POST, format!("/v1/vms/{vm_id}/stop")),
         (Method::POST, format!("/v1/vms/{vm_id}/cert")),
+        (Method::POST, format!("/v1/vms/{vm_id}/cert/revoke")),
         (Method::POST, format!("/v1/vms/{vm_id}/enroll")),
         (Method::DELETE, format!("/v1/vms/{vm_id}")),
     ] {
