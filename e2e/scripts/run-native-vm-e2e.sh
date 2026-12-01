@@ -41,6 +41,7 @@ BP_RELAY_BIN="${BP_RELAY_BIN:-${TARGET_DIR}/debug/bp-ent-relay}"
 BP_HUB_BIN="${BP_HUB_BIN:-$(command -v backplane-hub 2>/dev/null || true)}"
 WEB_DIST_DIR="${BP_WEB_DIR:-${ROOT_DIR}/web/dist}"
 CUSTOM_CHROME_PATH="${CHROME_PATH:-}"
+CUSTOM_RUST_LOG="${RUST_LOG:-}"
 RUST_LOG_LEVEL="${RUST_LOG:-info}"
 
 if [[ ! -x "${BP_API_BIN}" ]]; then
@@ -337,6 +338,9 @@ PW_ALLOW=(
 if [[ -n "${CUSTOM_CHROME_PATH}" ]]; then
   PW_ALLOW+=(CHROME_PATH)
 fi
+if [[ -n "${CUSTOM_RUST_LOG}" ]]; then
+  PW_ALLOW+=(RUST_LOG)
+fi
 
 PW_ARGS=("$@")
 if [[ "${#PW_ARGS[@]}" -eq 0 ]]; then
@@ -363,4 +367,5 @@ BP_HUB_BIN="${BP_HUB_BIN}" \
 BP_VM_AGENT_SCRIPT="${ROOT_DIR}/infra/boat/agent/boat-relay-agent.sh" \
 BP_E2E_TMP="${TMP_DIR}" \
 CHROME_PATH="${CUSTOM_CHROME_PATH}" \
+RUST_LOG="${CUSTOM_RUST_LOG}" \
 python3 "${ISOLATE_LAUNCHER}" "${PW_ALLOW[@]}" -- npx playwright test "${PW_ARGS[@]}"

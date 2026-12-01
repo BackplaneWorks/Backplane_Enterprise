@@ -891,11 +891,11 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
       }));
       expect(wsScroll.sw).toBeLessThanOrEqual(wsScroll.iw + 2);
 
-      // Verify Connect instructions use login + connect (never legacy token-file bridge flags).
+      // Verify Connect instructions use login + connect --pair (never legacy token-file bridge flags).
       await wsVmRow.getByRole('button', { name: 'Connect' }).click();
       const connectCode = await page.locator('pre.code').first().innerText();
       expect(connectCode).toContain('bp-ent-relay login --url ');
-      expect(connectCode).toContain('bp-ent-relay connect');
+      expect(connectCode).toContain('bp-ent-relay connect --home <your Backplane home> --pair');
       expect(connectCode).not.toMatch(/--token-file|desktop-bridge|\bBoats?\b/i);
 
       // Open Credentials panel and give anthropic_api_key from Vault.
@@ -1149,16 +1149,16 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
       expect(statusRes.stdout).toContain(vmName);
       expect(`${statusRes.stdout}\n${statusRes.stderr}`).not.toContain(ADMIN_TOKEN);
 
-      const connectPeerPort = await getFreePort();
+      const connectPeerPort = 41000 + Number(BigInt('0x' + vmId.replace(/-/g, '')) % 9000n);
+      const connectLogPath = path.join(runDir, 'connect.log');
       const connectProc = spawnProc(
         RELAY_BIN,
         [
           'connect',
           '--home', hubHome1,
           '--local-hub', `http://127.0.0.1:${hubPort1}`,
-          '--peer-listen', `127.0.0.1:${connectPeerPort}`,
         ],
-        { homeDir: hubHome1, logPath: path.join(runDir, 'connect.log') },
+        { homeDir: hubHome1, logPath: connectLogPath },
       );
       procs.push(connectProc);
 
@@ -1167,6 +1167,7 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
         expectStatus: 200,
       });
       expect((await hello.text()).length).toBeGreaterThan(0);
+      expect(fs.readFileSync(connectLogPath, 'utf8')).toContain(`http://127.0.0.1:${connectPeerPort}`);
 
       // 5. VM mTLS sync mints a narrow `bpe_v_...` push-only credential into
       //    <vmHome>/secrets/enterprise.json; verify it can send push alerts

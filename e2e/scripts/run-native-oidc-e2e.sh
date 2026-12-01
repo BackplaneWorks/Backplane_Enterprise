@@ -470,6 +470,8 @@ case "${PW_MODE}" in
       tests/browser-e2e.spec.mjs
       tests/browser-rbac-matrix.spec.mjs
       tests/browser-workflows.spec.mjs
+      tests/browser-workspace.spec.mjs
+      tests/api-functional.spec.mjs
       tests/api-security.spec.mjs
       tests/security-pentest.spec.mjs
       tests/api-desktop-auth.spec.mjs
