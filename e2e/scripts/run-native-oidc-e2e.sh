@@ -4,7 +4,8 @@ set -euo pipefail
 # Zero-Docker native live-OIDC browser E2E & RBAC matrix runner for Backplane Enterprise.
 # Requires BP_TEST_ADMIN_DATABASE_URL, built bp-ent-api, built web/dist, and python3 + openssl.
 # Runs infra/docker/local/local_oidc.py natively with an ephemeral per-run CA, throwaway Postgres DB,
-# per-run unprivileged app role (never mutates shared bp_app), and strict per-process env allowlists.
+# per-run unprivileged app role (never mutates shared bp_app), and strict execvpe env allowlists
+# (values are passed via envp only, never on env(1)/process argv).
 # Never touches DISPLAY :0, never passes passwords/tokens on CLI argv, never prints secrets.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -66,6 +67,22 @@ for sub in oidc-home api-home pw-home oidc-ca; do
   chmod 0700 "${TMP_DIR}/${sub}"
 done
 
+# Launcher that builds an allowlisted envp from variable names only and execs in place,
+# avoiding any NAME=value exposure in /usr/bin/env argv.
+umask 077
+ISOLATE_LAUNCHER="${TMP_DIR}/run_isolated.py"
+cat > "${ISOLATE_LAUNCHER}" <<'PY'
+import os
+import sys
+
+sep = sys.argv.index("--")
+allow = set(sys.argv[1:sep])
+cmd = sys.argv[sep + 1 :]
+clean_env = {k: os.environ[k] for k in allow if k in os.environ}
+os.execvpe(cmd[0], cmd, clean_env)
+PY
+chmod 0600 "${ISOLATE_LAUNCHER}"
+
 RAND_ID="$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 DB_NAME="bp_oidc_e2e_${RAND_ID}"
 APP_ROLE_NAME="bp_e2e_app_${RAND_ID}"
@@ -75,7 +92,6 @@ OIDC_SECRET="$(openssl rand -hex 24)"
 
 # Parse connection details strictly from environment variables (never argv) into a 0600 env file,
 # then unset BP_TEST_ADMIN_DATABASE_URL so no subprocess can inherit it.
-umask 077
 BP_E2E_DB_NAME="${DB_NAME}" \
 BP_E2E_APP_ROLE="${APP_ROLE_NAME}" \
 BP_E2E_APP_PW="${APP_PW}" \
@@ -122,15 +138,16 @@ source "${TMP_DIR}/db.env"
 psql_admin() {
   local target_db="${1}"
   shift
-  env -i \
-    PATH="${PATH}" \
-    HOME="${TMP_DIR}" \
-    TMPDIR="${TMP_DIR}" \
-    PGHOST="${PGHOST}" \
-    PGPORT="${PGPORT}" \
-    PGUSER="${PGUSER}" \
-    PGPASSWORD="${PGPASSWORD}" \
-    PGDATABASE="${target_db}" \
+  PATH="${PATH}" \
+  HOME="${TMP_DIR}" \
+  TMPDIR="${TMP_DIR}" \
+  PGHOST="${PGHOST}" \
+  PGPORT="${PGPORT}" \
+  PGUSER="${PGUSER}" \
+  PGPASSWORD="${PGPASSWORD}" \
+  PGDATABASE="${target_db}" \
+  python3 "${ISOLATE_LAUNCHER}" \
+    PATH HOME TMPDIR PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE -- \
     "${PSQL_BIN}" "$@"
 }
 
@@ -195,24 +212,26 @@ OIDC_ORIGIN="https://localhost:${OIDC_PORT}"
 API_ORIGIN="http://127.0.0.1:${API_PORT}"
 
 # Launch local_oidc.py with isolated env (no DB creds, no BP_KEK).
-env -i \
-  PATH="${PATH}" \
-  HOME="${TMP_DIR}/oidc-home" \
-  TMPDIR="${TMP_DIR}" \
-  OIDC_CA_DIR="${OIDC_CA_DIR}" \
-  OIDC_PORT="${OIDC_PORT}" \
-  OIDC_ISSUER="${OIDC_ORIGIN}" \
-  OIDC_BROWSER_ORIGIN="${OIDC_ORIGIN}" \
-  OIDC_CLIENT_ID="bp-local-client" \
-  OIDC_CLIENT_SECRET="${OIDC_SECRET}" \
+PATH="${PATH}" \
+HOME="${TMP_DIR}/oidc-home" \
+TMPDIR="${TMP_DIR}" \
+OIDC_CA_DIR="${OIDC_CA_DIR}" \
+OIDC_PORT="${OIDC_PORT}" \
+OIDC_ISSUER="${OIDC_ORIGIN}" \
+OIDC_BROWSER_ORIGIN="${OIDC_ORIGIN}" \
+OIDC_CLIENT_ID="bp-local-client" \
+OIDC_CLIENT_SECRET="${OIDC_SECRET}" \
+python3 "${ISOLATE_LAUNCHER}" \
+  PATH HOME TMPDIR OIDC_CA_DIR OIDC_PORT OIDC_ISSUER OIDC_BROWSER_ORIGIN OIDC_CLIENT_ID OIDC_CLIENT_SECRET -- \
   python3 "${OIDC_SCRIPT}" >"${TMP_DIR}/local-oidc.log" 2>&1 &
 OIDC_PID=$!
 
-env -i \
-  PATH="${PATH}" \
-  HOME="${TMP_DIR}/oidc-home" \
-  BP_OIDC_HEALTHZ="${OIDC_ORIGIN}/healthz" \
-  BP_OIDC_CA_FILE="${OIDC_CA_DIR}/ca.crt" \
+PATH="${PATH}" \
+HOME="${TMP_DIR}/oidc-home" \
+BP_OIDC_HEALTHZ="${OIDC_ORIGIN}/healthz" \
+BP_OIDC_CA_FILE="${OIDC_CA_DIR}/ca.crt" \
+python3 "${ISOLATE_LAUNCHER}" \
+  PATH HOME BP_OIDC_HEALTHZ BP_OIDC_CA_FILE -- \
   python3 - "${OIDC_PID}" <<'PY'
 import os, ssl, sys, time, urllib.request
 
@@ -239,20 +258,22 @@ sys.exit(1)
 PY
 
 api_setup() {
-  env -i \
-    PATH="${PATH}" \
-    HOME="${TMP_DIR}/api-home" \
-    TMPDIR="${TMP_DIR}" \
-    DATABASE_ADMIN_URL="${DATABASE_ADMIN_URL}" \
-    DATABASE_URL="${DATABASE_URL}" \
-    BP_KEK="${KEK_VAL}" \
-    BP_EXTRA_CA_CERT_FILE="${OIDC_CA_DIR}/ca.crt" \
-    LOCAL_OIDC_SECRET="${OIDC_SECRET}" \
-    BP_PUBLIC_ORIGIN="${API_ORIGIN}" \
-    BP_API_BASE_URL="${API_ORIGIN}" \
-    BP_INSECURE_COOKIES=1 \
-    BP_HTTP_ALLOW_PRIVATE=1 \
-    RUST_LOG="${RUST_LOG_LEVEL}" \
+  PATH="${PATH}" \
+  HOME="${TMP_DIR}/api-home" \
+  TMPDIR="${TMP_DIR}" \
+  DATABASE_ADMIN_URL="${DATABASE_ADMIN_URL}" \
+  DATABASE_URL="${DATABASE_URL}" \
+  BP_KEK="${KEK_VAL}" \
+  BP_EXTRA_CA_CERT_FILE="${OIDC_CA_DIR}/ca.crt" \
+  LOCAL_OIDC_SECRET="${OIDC_SECRET}" \
+  BP_PUBLIC_ORIGIN="${API_ORIGIN}" \
+  BP_API_BASE_URL="${API_ORIGIN}" \
+  BP_INSECURE_COOKIES=1 \
+  BP_HTTP_ALLOW_PRIVATE=1 \
+  RUST_LOG="${RUST_LOG_LEVEL}" \
+  python3 "${ISOLATE_LAUNCHER}" \
+    PATH HOME TMPDIR DATABASE_ADMIN_URL DATABASE_URL BP_KEK BP_EXTRA_CA_CERT_FILE \
+    LOCAL_OIDC_SECRET BP_PUBLIC_ORIGIN BP_API_BASE_URL BP_INSECURE_COOKIES BP_HTTP_ALLOW_PRIVATE RUST_LOG -- \
     "${BP_API_BIN}" "$@"
 }
 
@@ -282,25 +303,28 @@ WHERE slug = 'acme';
 SQL
 
 # Launch bp-ent-api serve with unprivileged DATABASE_URL only (no DATABASE_ADMIN_URL, no PGPASSWORD).
-env -i \
-  PATH="${PATH}" \
-  HOME="${TMP_DIR}/api-home" \
-  TMPDIR="${TMP_DIR}" \
-  DATABASE_URL="${DATABASE_URL}" \
-  BP_PUBLIC_ORIGIN="${API_ORIGIN}" \
-  BP_API_BASE_URL="${API_ORIGIN}" \
-  BP_INSECURE_COOKIES=1 \
-  BP_KEK="${KEK_VAL}" \
-  BP_BOAT_CA_EPHEMERAL=1 \
-  BP_RELAY_MTLS_ADDR="127.0.0.1:${MTLS_PORT}" \
-  BP_RELAY_MTLS_HOST="localhost,127.0.0.1" \
-  BP_BIND="127.0.0.1:${API_PORT}" \
-  BP_HTTP_ALLOW_PRIVATE=1 \
-  BP_EXTRA_CA_CERT_FILE="${OIDC_CA_DIR}/ca.crt" \
-  LOCAL_OIDC_SECRET="${OIDC_SECRET}" \
-  BP_LOG_FORMAT=text \
-  BP_WEB_DIR="${WEB_DIST_DIR}" \
-  RUST_LOG="${RUST_LOG_LEVEL}" \
+PATH="${PATH}" \
+HOME="${TMP_DIR}/api-home" \
+TMPDIR="${TMP_DIR}" \
+DATABASE_URL="${DATABASE_URL}" \
+BP_PUBLIC_ORIGIN="${API_ORIGIN}" \
+BP_API_BASE_URL="${API_ORIGIN}" \
+BP_INSECURE_COOKIES=1 \
+BP_KEK="${KEK_VAL}" \
+BP_BOAT_CA_EPHEMERAL=1 \
+BP_RELAY_MTLS_ADDR="127.0.0.1:${MTLS_PORT}" \
+BP_RELAY_MTLS_HOST="localhost,127.0.0.1" \
+BP_BIND="127.0.0.1:${API_PORT}" \
+BP_HTTP_ALLOW_PRIVATE=1 \
+BP_EXTRA_CA_CERT_FILE="${OIDC_CA_DIR}/ca.crt" \
+LOCAL_OIDC_SECRET="${OIDC_SECRET}" \
+BP_LOG_FORMAT=text \
+BP_WEB_DIR="${WEB_DIST_DIR}" \
+RUST_LOG="${RUST_LOG_LEVEL}" \
+python3 "${ISOLATE_LAUNCHER}" \
+  PATH HOME TMPDIR DATABASE_URL BP_PUBLIC_ORIGIN BP_API_BASE_URL BP_INSECURE_COOKIES \
+  BP_KEK BP_BOAT_CA_EPHEMERAL BP_RELAY_MTLS_ADDR BP_RELAY_MTLS_HOST BP_BIND \
+  BP_HTTP_ALLOW_PRIVATE BP_EXTRA_CA_CERT_FILE LOCAL_OIDC_SECRET BP_LOG_FORMAT BP_WEB_DIR RUST_LOG -- \
   "${BP_API_BIN}" serve >"${TMP_DIR}/bp-ent-api.log" 2>&1 &
 API_PID=$!
 
@@ -317,12 +341,13 @@ done
 curl -fsS "${API_ORIGIN}/readyz" >/dev/null
 
 # Mint a real interactive browser session cookie for admin@acme.test via OIDC + PKCE into a 0600 file.
-env -i \
-  PATH="${PATH}" \
-  HOME="${TMP_DIR}" \
-  BP_E2E_ORIGIN="${API_ORIGIN}" \
-  BP_E2E_CA_FILE="${OIDC_CA_DIR}/ca.crt" \
-  BP_E2E_SESSION_OUT="${TMP_DIR}/admin.session" \
+PATH="${PATH}" \
+HOME="${TMP_DIR}" \
+BP_E2E_ORIGIN="${API_ORIGIN}" \
+BP_E2E_CA_FILE="${OIDC_CA_DIR}/ca.crt" \
+BP_E2E_SESSION_OUT="${TMP_DIR}/admin.session" \
+python3 "${ISOLATE_LAUNCHER}" \
+  PATH HOME BP_E2E_ORIGIN BP_E2E_CA_FILE BP_E2E_SESSION_OUT -- \
   python3 - <<'PY'
 import http.cookiejar, json, os, ssl, urllib.request
 
@@ -384,27 +409,32 @@ PY
 chmod 0600 "${TMP_DIR}/admin.session"
 SESSION_TOK="$(<"${TMP_DIR}/admin.session")"
 
-PW_ENV=(
-  "PATH=${PATH}"
-  "HOME=${TMP_DIR}/pw-home"
-  "TMPDIR=${TMP_DIR}"
-  "XDG_CONFIG_HOME=${TMP_DIR}/pw-home/.config"
-  "XDG_CACHE_HOME=${TMP_DIR}/pw-home/.cache"
-  "DISPLAY="
-  "BP_BASE_URL=${API_ORIGIN}"
-  "BP_LOCAL_OIDC=1"
-  "BP_IGNORE_HTTPS_ERRORS=1"
-  "NODE_EXTRA_CA_CERTS=${OIDC_CA_DIR}/ca.crt"
-  "BP_SESSION_COOKIE=${SESSION_TOK}"
-  "BP_SESSION_CACHE_FILE=${TMP_DIR}/session-cache.json"
+PW_ALLOW=(
+  PATH HOME TMPDIR XDG_CONFIG_HOME XDG_CACHE_HOME DISPLAY
+  BP_BASE_URL BP_LOCAL_OIDC BP_IGNORE_HTTPS_ERRORS NODE_EXTRA_CA_CERTS
+  BP_SESSION_COOKIE BP_SESSION_CACHE_FILE
 )
 if [[ -n "${CUSTOM_CHROME_PATH}" ]]; then
-  PW_ENV+=("CHROME_PATH=${CUSTOM_CHROME_PATH}")
+  PW_ALLOW+=(CHROME_PATH)
+fi
+
+PW_ARGS=("$@")
+if [[ "${#PW_ARGS[@]}" -eq 0 ]]; then
+  PW_ARGS=(tests/browser-e2e.spec.mjs tests/browser-rbac-matrix.spec.mjs tests/browser-workflows.spec.mjs)
 fi
 
 cd "${E2E_DIR}"
-if [[ "$#" -gt 0 ]]; then
-  env -i "${PW_ENV[@]}" npx playwright test "$@"
-else
-  env -i "${PW_ENV[@]}" npx playwright test tests/browser-e2e.spec.mjs tests/browser-rbac-matrix.spec.mjs tests/browser-workflows.spec.mjs
-fi
+PATH="${PATH}" \
+HOME="${TMP_DIR}/pw-home" \
+TMPDIR="${TMP_DIR}" \
+XDG_CONFIG_HOME="${TMP_DIR}/pw-home/.config" \
+XDG_CACHE_HOME="${TMP_DIR}/pw-home/.cache" \
+DISPLAY="" \
+BP_BASE_URL="${API_ORIGIN}" \
+BP_LOCAL_OIDC=1 \
+BP_IGNORE_HTTPS_ERRORS=1 \
+NODE_EXTRA_CA_CERTS="${OIDC_CA_DIR}/ca.crt" \
+BP_SESSION_COOKIE="${SESSION_TOK}" \
+BP_SESSION_CACHE_FILE="${TMP_DIR}/session-cache.json" \
+CHROME_PATH="${CUSTOM_CHROME_PATH}" \
+python3 "${ISOLATE_LAUNCHER}" "${PW_ALLOW[@]}" -- npx playwright test "${PW_ARGS[@]}"
