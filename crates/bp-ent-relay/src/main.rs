@@ -2,13 +2,16 @@
 //! - Server mode (default): client WSS + Boat VM mTLS listener + idle-VM reaper
 //! - `boat-agent`: outbound TLS 1.3 mTLS bridge running inside a Boat VM/container
 //! - `desktop-bridge`: outbound authenticated WSS bridge running on the Desktop
+//! - `login` / `status` / `logout`: sign a Backplane hub in to Enterprise (browser, no files to edit)
+//! - `connect`: bridge this machine's hub to the person's remote hub with that sign-in
+//! - `vm-secrets-sync`: on a remote hub, fetch the credentials its person granted it
 
 #![forbid(unsafe_code)]
 
 use anyhow::{bail, Context};
 use bp_ent_core::{config::env_parse, AppCtx};
 use bp_ent_relay::{
-    bridge, client_router_with_state, mtls_router_with_state, reap_idle_vms_with_registry,
+    bridge, login, vm_secrets, client_router_with_state, mtls_router_with_state, reap_idle_vms_with_registry,
     MtlsRelayServer, RelayConfig, RelayState,
 };
 use std::collections::HashMap;
@@ -21,8 +24,11 @@ use uuid::Uuid;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Without RUST_LOG the default filter is ERROR only, which makes a
+    // failing bridge silent: default to info.
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_writer(std::io::stderr)
         .json()
         .init();
 
@@ -64,8 +70,69 @@ async fn main() -> anyhow::Result<()> {
             )
             .await;
         }
+        Some("login") => {
+            let f = parse_flags(&args[1..])?;
+            let msg = login::login(login::LoginOpts {
+                url: f.get("url").cloned().unwrap_or_else(|| login::DEFAULT_URL.to_string()),
+                home: login::resolve_home(f.get("home").map(String::as_str))?,
+                org: f.get("org").cloned().filter(|s| !s.is_empty()),
+                provider: f.get("provider").cloned().filter(|s| !s.is_empty()),
+                device_name: f.get("device-name").cloned().filter(|s| !s.is_empty()),
+                open_browser: !f.contains_key("no-browser"),
+            })
+            .await?;
+            println!("{msg}");
+            return Ok(());
+        }
+        Some("status") => {
+            let f = parse_flags(&args[1..])?;
+            println!("{}", login::status(&login::resolve_home(f.get("home").map(String::as_str))?).await?);
+            return Ok(());
+        }
+        Some("logout") => {
+            let f = parse_flags(&args[1..])?;
+            println!("{}", login::logout(&login::resolve_home(f.get("home").map(String::as_str))?).await?);
+            return Ok(());
+        }
+        Some("connect") => {
+            let f = parse_flags(&args[1..])?;
+            let home = login::resolve_home(f.get("home").map(String::as_str))?;
+            let Some((base, token)) = login::read_sign_in(&home)? else { bail!("not signed in: run `bp-ent-relay login` first") };
+            let (_, vms) = login::list_vms(&base, &token).await?;
+            drop(token);
+            let vm = login::pick_vm(&vms, f.get("vm").map(String::as_str))?;
+            let local_hub = f.get("local-hub").cloned().unwrap_or_else(|| "http://127.0.0.1:3797".to_string());
+            let peer_listen: SocketAddr = f.get("peer-listen").map(String::as_str).unwrap_or("127.0.0.1:3796").parse().context("invalid --peer-listen")?;
+            eprintln!("Connecting to remote hub {} through {base}. It is reachable on this machine at http://{peer_listen} while this runs.", vm.name);
+            return bridge::run_desktop_bridge(
+                base,
+                vm.id,
+                login::secret_file(&home),
+                f.get("ca-cert").filter(|v| !v.is_empty()).map(PathBuf::from),
+                local_hub,
+                peer_listen,
+            )
+            .await;
+        }
+        Some("vm-secrets-sync") => {
+            let f = parse_flags(&args[1..])?;
+            let cfg = vm_secrets::SyncConfig {
+                api_url: one(&f, "api-url")?.to_string(),
+                ca_cert: PathBuf::from(one(&f, "ca-cert")?),
+                client_cert: PathBuf::from(one(&f, "client-cert")?),
+                client_key: PathBuf::from(one(&f, "client-key")?),
+                home: PathBuf::from(one(&f, "home")?),
+                provider_env: f.get("provider-env").filter(|v| !v.is_empty()).map(PathBuf::from),
+            };
+            let every = match f.get("watch") {
+                Some(s) => Some(Duration::from_secs(s.parse::<u64>().context("--watch takes seconds")?.max(5))),
+                None => None,
+            };
+            let code = vm_secrets::run(cfg, every, f.contains_key("exit-on-provider-change")).await?;
+            std::process::exit(code);
+        }
         Some("serve") | None => {}
-        Some(other) => bail!("unknown subcommand {other:?} (expected serve | boat-agent | desktop-bridge)"),
+        Some(other) => bail!("unknown subcommand {other:?} (expected serve | login | status | connect | logout | boat-agent | desktop-bridge | vm-secrets-sync)"),
     }
 
     let ctx = AppCtx::from_env().await?;
@@ -137,6 +204,12 @@ fn parse_flags(args: &[String]) -> anyhow::Result<HashMap<String, String>> {
         let key = args[i]
             .strip_prefix("--")
             .with_context(|| format!("unexpected argument {:?}", args[i]))?;
+        // A switch (`--no-browser`) stands alone; anything else takes a value.
+        if matches!(key, "no-browser" | "exit-on-provider-change") {
+            out.insert(key.to_string(), "true".to_string());
+            i += 1;
+            continue;
+        }
         let val = args
             .get(i + 1)
             .with_context(|| format!("--{key} requires a value"))?;

@@ -15,10 +15,12 @@ pub mod bridge;
 pub mod ca;
 pub mod guard;
 pub mod lifecycle;
+pub mod login;
 pub mod mtls_server;
 pub mod protocol;
 pub mod registry;
 pub mod routes;
+pub mod vm_secrets;
 
 pub use ca::{
     BoatCa, IssuedDeviceCert, SignedDeviceCert, VerifiedBoatIdentity, MAX_DEVICE_CERT_TTL_SECS,

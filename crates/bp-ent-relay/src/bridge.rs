@@ -24,7 +24,6 @@ use axum::routing::{any, get};
 use axum::Router;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use bp_ent_core::Secret;
 use futures::{SinkExt, StreamExt};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -1754,15 +1753,8 @@ pub async fn run_desktop_bridge(
 
     let mut backoff = RECONNECT_MIN;
     loop {
-        let token = {
-            let raw_token = std::fs::read_to_string(&token_file)
-                .with_context(|| format!("read token file {}", token_file.display()))?;
-            let trimmed = raw_token.trim().to_string();
-            if trimmed.is_empty() {
-                bail!("token file is empty");
-            }
-            Secret::new(trimmed)
-        };
+        // A plain token file, or the hub's `<home>/secrets/enterprise.json`.
+        let token = crate::login::read_token_file(&token_file)?;
 
         match connect_desktop_ws(&ws_url, token.expose(), ca_cert.as_ref()).await {
             Ok(ws) => {
