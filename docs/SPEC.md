@@ -57,6 +57,17 @@
 - **Pairing with a headless remote hub:** `bp-ent-relay connect --pair` on the desktop and `bp-ent-relay vm-pairing` on the VM exchange the hub pairing code and check code through the control plane (`/v1/vms/{vm}/pairing`, `POST /v1/relay/vm/pairing`); the VM approves only the request showing the check code its person's desktop deposited.
 - **Push from a remote hub** uses a push-only credential issued by that same sync (`bpe_v_…`), never the person's API token.
 
+#### Desktop hub auto-link (off by default)
+
+With `BP_ENT_DESKTOP_AUTOLINK=1` on the server, a signed-in person's own desktop hub registers itself as a machine: no admin, no enrollment token, nothing to copy.
+
+- `POST /v1/machines/desktop/link` `{deviceId, name, csrPem}` with the person's own sign-in (never a device token). The machine is always assigned to the caller; the request cannot name an owner or a workspace. The same `deviceId` lands on the same machine, and a device id owned by one person is never rebound to another (`409`). At most five per person. The answer carries the signed certificate (24 h), the CA and `relayUrl` (`BP_RELAY_MTLS_PUBLIC_URL`); the private key never leaves the desktop.
+- `POST /v1/machines/desktop/{id}/unlink` by its owner or an admin revokes its certificates, drops its tunnel and retires the machine.
+- Only the owner may open the relay to a desktop hub; an admin can see and unlink it, not reach it. It is never started, stopped, metered or idle-reaped, and gets no enrollment token or server-made key.
+- Its tunnel lives only while the sign-in that linked it does: a revoked or expired sign-in, or a suspended person, ends the tunnel and refuses renewal.
+- The desktop side is `bp-ent-relay desktop-link` / `desktop-unlink` (state in an owner-only folder, sign-in read from the hub's `enterprise.json`, progress as JSON lines on stdout).
+- With the flag off (the default) both routes answer `404`, desktop machines are not listed, their tunnels are refused, and `/v1/vms` carries no `kind` field.
+
 ### 3.3 Altium 365 Parity — Private HTTP Library, Web Librarian & Co-Development
 - **Private KiCad HTTP Library (`GET /v1/httplib/{tenant}/...`):**
   - Implements KiCad's `kicad_httplib` JSON protocol (`/categories.json`, `/parts/category/{id}.json`, `/parts/{id}.json`) plus signed, tenant-scoped symbol/footprint/3D-model fetches.
