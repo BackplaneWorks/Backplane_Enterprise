@@ -123,7 +123,7 @@ bp-ent-relay connect --home <your Backplane home> --pair
 
 It pairs your desktop's Backplane with the remote hub while it connects. Nobody has to be at the VM: the remote hub makes its pairing code and approves your desktop's request by itself (the VM's `bp-vm-pairing.service`), and only the request that shows the check code your own desktop produced. You see `Paired with <hub>.`; from then on both hubs sync projects, threads, and bots over the Enterprise mTLS/WSS relay, and plain `connect` is enough. Your desktop needs Backplane's `backplane` command on its PATH (or `--backplane-bin`); with a Backplane older than the reverse-link pairing, add `--no-over-link`. The VM side is not optional: its image must include the `backplane` command and run `bp-vm-pairing.service`; a VM without them never answers the pairing request (`connect --pair` says so after 90 seconds), whatever flags the desktop uses.
 
-While `connect` runs, `http://127.0.0.1:3796` on your workstation reaches the remote hub. The bridge re-reads the sign-in at every reconnect, so signing in again does not need a restart.
+While `connect` runs, the remote hub is reachable on your workstation at the address `connect` prints (a port of its own for each remote hub, the same every time; `--peer-listen 127.0.0.1:<port>` picks another). The bridge re-reads the sign-in at every reconnect, so signing in again does not need a restart.
 
 The older explicit form still works, for scripts: `bp-ent-relay desktop-bridge --api-url "$API" --vm-id "$VM_ID" --token-file <token file or enterprise.json> --local-hub http://127.0.0.1:3797 --peer-listen 127.0.0.1:3796`.
 

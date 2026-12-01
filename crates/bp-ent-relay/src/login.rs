@@ -45,6 +45,16 @@ pub fn resolve_home(flag: Option<&str>) -> anyhow::Result<PathBuf> {
     }
 }
 
+/// Where `connect` makes a remote hub reachable on this machine when no
+/// `--peer-listen` is given: a port of its own per VM, the same every run.
+/// The desktop's hub knows a paired hub by this address, so two VMs must not
+/// share one: the second could not pair ("already linked") and the saved
+/// link of the first would lead to the second.
+pub fn default_door(vm: uuid::Uuid) -> std::net::SocketAddr {
+    let port = 41000 + (vm.as_u128() % 9000) as u16;
+    std::net::SocketAddr::from(([127, 0, 0, 1], port))
+}
+
 /// `https://…` anywhere, `http://` only on this machine (what the hub accepts too).
 pub fn check_url(raw: &str) -> anyhow::Result<String> {
     let u = raw.trim().trim_end_matches('/').to_string();
@@ -474,6 +484,18 @@ pub async fn status(home: &Path) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_vm_gets_its_own_local_address_and_keeps_it() {
+        let a = uuid::Uuid::from_u128(0x1111_0000_0000_0000_0000_0000_0000_0001);
+        let b = uuid::Uuid::from_u128(0x1111_0000_0000_0000_0000_0000_0000_0002);
+        assert_eq!(default_door(a), default_door(a));
+        assert_ne!(default_door(a), default_door(b));
+        for vm in [a, b, uuid::Uuid::from_u128(u128::MAX), uuid::Uuid::nil()] {
+            let d = default_door(vm);
+            assert!(d.ip().is_loopback() && (41000..=49999).contains(&d.port()), "{d}");
+        }
+    }
 
     fn tmp() -> PathBuf {
         let d = std::env::temp_dir().join(format!("bpe-login-{}", Uuid::new_v4().simple()));

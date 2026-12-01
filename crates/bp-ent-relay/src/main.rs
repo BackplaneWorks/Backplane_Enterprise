@@ -104,7 +104,10 @@ async fn main() -> anyhow::Result<()> {
             drop(token);
             let vm = login::pick_vm(&vms, f.get("vm").map(String::as_str))?;
             let local_hub = f.get("local-hub").cloned().unwrap_or_else(|| "http://127.0.0.1:3797".to_string());
-            let peer_listen: SocketAddr = f.get("peer-listen").map(String::as_str).unwrap_or("127.0.0.1:3796").parse().context("invalid --peer-listen")?;
+            let peer_listen: SocketAddr = match f.get("peer-listen") {
+                Some(a) => a.parse().context("invalid --peer-listen")?,
+                None => login::default_door(vm.id),
+            };
             eprintln!("Connecting to remote hub {} through {base}. It is reachable on this machine at http://{peer_listen} while this runs.", vm.name);
             let bridge = bridge::run_desktop_bridge(
                 base.clone(),

@@ -163,7 +163,7 @@ pub struct DesktopPair<'a> {
     pub vm_id: Uuid,
     /// This desktop's hub home.
     pub home: &'a Path,
-    /// Where the relay bridge reaches the remote hub on this machine (`127.0.0.1:3796`).
+    /// Where the relay bridge reaches the remote hub on this machine.
     pub door: std::net::SocketAddr,
     pub backplane_bin: &'a Path,
     /// Pair over the desktop's own outbound link (the remote hub needs no
