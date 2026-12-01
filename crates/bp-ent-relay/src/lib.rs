@@ -13,6 +13,7 @@
 
 pub mod bridge;
 pub mod ca;
+pub mod desktop_link;
 pub mod ec2_provisioner;
 pub mod guard;
 pub mod lifecycle;

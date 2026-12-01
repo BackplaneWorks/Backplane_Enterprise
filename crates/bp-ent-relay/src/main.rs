@@ -72,6 +72,31 @@ async fn main() -> anyhow::Result<()> {
             )
             .await;
         }
+        Some("desktop-link") => {
+            let f = parse_flags(&args[1..])?;
+            let stop = bp_ent_relay::desktop_link::run_desktop_link(bp_ent_relay::desktop_link::LinkOpts {
+                api_url: one(&f, "api-url")?.to_string(),
+                token_file: PathBuf::from(one(&f, "token-file")?),
+                state_dir: PathBuf::from(one(&f, "state-dir")?),
+                name: one(&f, "name")?.to_string(),
+                local_hub: one(&f, "local-hub")?.to_string(),
+                peer_listen: one(&f, "peer-listen")?.parse().context("invalid --peer-listen")?,
+                ca_cert: f.get("ca-cert").filter(|v| !v.is_empty()).map(PathBuf::from),
+                relay_url: f.get("relay-url").filter(|v| !v.is_empty()).cloned(),
+            })
+            .await?;
+            bp_ent_relay::desktop_link::finish(stop)
+        }
+        Some("desktop-unlink") => {
+            let f = parse_flags(&args[1..])?;
+            return bp_ent_relay::desktop_link::run_desktop_unlink(bp_ent_relay::desktop_link::UnlinkOpts {
+                api_url: one(&f, "api-url")?.to_string(),
+                token_file: PathBuf::from(one(&f, "token-file")?),
+                state_dir: PathBuf::from(one(&f, "state-dir")?),
+                ca_cert: f.get("ca-cert").filter(|v| !v.is_empty()).map(PathBuf::from),
+            })
+            .await;
+        }
         Some("login") => {
             let f = parse_flags(&args[1..])?;
             let msg = login::login(login::LoginOpts {
@@ -190,7 +215,7 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(code);
         }
         Some("serve") | None => {}
-        Some(other) => bail!("unknown subcommand {other:?} (expected serve | login | status | connect | logout | boat-agent | desktop-bridge | vm-secrets-sync | vm-secrets-applied | vm-pairing)"),
+        Some(other) => bail!("unknown subcommand {other:?} (expected serve | login | status | connect | logout | boat-agent | desktop-bridge | desktop-link | desktop-unlink | vm-secrets-sync | vm-secrets-applied | vm-pairing)"),
     }
 
     let ctx = AppCtx::from_env().await?;
