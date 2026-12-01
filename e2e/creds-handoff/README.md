@@ -9,7 +9,7 @@ cargo build -p bp-ent-api -p bp-ent-relay --bins
 BP_TEST_ADMIN_DATABASE_URL=postgres://… python3 e2e/creds-handoff/run.py
 ```
 
-What it proves (30 checks, 31 with a real agent turn):
+What it proves (37 checks, 38 with a real agent turn):
 
 | Step | Proof |
 | --- | --- |
@@ -17,6 +17,7 @@ What it proves (30 checks, 31 with a real agent turn):
 | `status`, `connect` | only the person's own remote hub is shown; `connect` (no flags but the home) carries a request to the hub through the relay and back |
 | grant → `vm-secrets-sync` | a vault secret granted to the VM arrives in `<home>/secrets/api.env`; agent sign-in variables also in the provider env file; nothing arrives before a grant |
 | isolation | another person cannot grant to the VM; a person cannot grant a secret they cannot read; another VM's certificate never yields it |
+| the VM's push credential | the same sync writes `<vm-home>/secrets/enterprise.json` with a push-only credential; `/v1/push/send` accepts it (also in the hub's own request shape); the account, vault, VMs, devices and settings backup all refuse it; a real `backplane-hub` started on that home reports the push gateway configured; it dies with the certificate |
 | rotate / revoke | a rotated value replaces the old one; a revoked credential is removed; a VM with a revoked certificate is refused and says why |
 | `logout` | the token is revoked on the server and forgotten locally |
 | leaks | no token or secret value in the API log (debug level), the audit log, the database at rest, any argv or any command output |

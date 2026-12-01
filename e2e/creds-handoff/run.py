@@ -371,6 +371,38 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     refused = [api(m, path, vm_tok, body)[0] for m, path, body in (("GET", "/v1/me", None), ("POST", "/v1/vault/resolve", {"names": ["digikey-api-key"]}), ("GET", "/v1/vault/secrets", None),
                                                                     ("GET", "/v1/vms", None), ("GET", "/v1/push/devices", None), ("GET", "/v1/me/settings-backup", None), ("GET", "/v1/me/tokens", None))]
     check(refused == [401] * 7, "that credential opens nothing else: not the account, the vault, the VMs, the devices or the settings backup")
+    # The request exactly as the Backplane hub makes it (push/enterprise.rs).
+    st, r = api("POST", "/v1/push/send", vm_tok, {"pushType": "alert", "priority": 10, "collapseId": "k1", "payload": {"aps": {"badge": 1}}, "through": False})
+    check(st == 200, "the hub's own request shape is accepted")
+    # A real backplane-hub started on what the sync wrote takes it as its push gateway.
+    hub_bin = os.environ.get("BP_HUB_BIN") or next((c for c in ("/home/h/.backplane-gpui-dev/builds/20261130-150842-8c170f684d/backplane-hub",) if os.access(c, os.X_OK)), "")
+    if hub_bin:
+        hub_root = os.path.join(TMP, "real-hub")
+        shutil.copytree(os.path.join(home, "secrets"), os.path.join(hub_root, "home", "secrets"))
+        os.chmod(os.path.join(hub_root, "home", "secrets"), 0o700)
+        hub_out = os.path.join(hub_root, "out.log")
+        hub_env = {"PATH": "/usr/bin:/bin", "HOME": hub_root, "BACKPLANE_NO_UPDATE": "1", "BACKPLANE_ORDER_SERVER": "http://127.0.0.1:9"}
+        with open(hub_out, "w") as f:
+            hp = subprocess.Popen([hub_bin, "--home", os.path.join(hub_root, "home"), "--port", str(free_port()), "--host", "127.0.0.1", "--no-tailscale", "--foreground"],
+                                  env=hub_env, cwd=hub_root, stdout=f, stderr=subprocess.STDOUT)
+        procs.append(hp)
+        line = f"push: Enterprise push gateway configured ({ORIGIN})"
+        seen_it = False
+        for _ in range(60):
+            if line in open(hub_out).read():
+                seen_it = True
+                break
+            time.sleep(0.25)
+        hp.send_signal(signal.SIGTERM)
+        try:
+            hp.wait(timeout=10)
+        except Exception:
+            hp.kill()
+        hub_said = open(hub_out).read()
+        OUTPUTS.append(hub_said)
+        check(seen_it, "a real backplane-hub started on the VM's synced home reports the Enterprise push gateway configured")
+    else:
+        print("SKIP real hub start: backplane-hub not found (set BP_HUB_BIN)", flush=True)
 
     out = sync(home_b, certs_b)
     b_env = open(os.path.join(home_b, "secrets", "api.env")).read()
