@@ -22,7 +22,9 @@ bytes.workspace = true
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 futures.workspace = true
 hex.workspace = true
+hmac.workspace = true
 http.workspace = true
+roxmltree = "0.20"
 http-body-util = "0.1"
 rand.workspace = true
 reqwest.workspace = true

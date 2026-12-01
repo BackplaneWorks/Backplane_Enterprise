@@ -13,6 +13,7 @@
 
 pub mod bridge;
 pub mod ca;
+pub mod ec2_provisioner;
 pub mod guard;
 pub mod lifecycle;
 pub mod login;
@@ -24,6 +25,10 @@ pub mod vm_secrets;
 
 pub use ca::{
     BoatCa, IssuedDeviceCert, SignedDeviceCert, VerifiedBoatIdentity, MAX_DEVICE_CERT_TTL_SECS,
+};
+pub use ec2_provisioner::{
+    provisioner_from_env, render_vm_cloud_init, Ec2Config, Ec2Transport, Ec2VmProvisioner,
+    SigV4Input,
 };
 pub use guard::{
     enforce_once, ensure_may_start, minutes_used, monthly_cap, reconcile_once, AllowAll, ComputeGate,

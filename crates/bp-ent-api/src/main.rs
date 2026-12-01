@@ -426,6 +426,7 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
         // Cost guardrails: monthly VM-minute cap (and, with billing, the
         // subscription gate) on every create / wake.
         state.guard = bp_ent_relay::GuardConfig::from_env()?;
+        state.provisioner = bp_ent_relay::provisioner_from_env(ctx.db.clone())?;
         #[cfg(feature = "orders")]
         if orders.billing_enforced() {
             state.gate = std::sync::Arc::new(BillingComputeGate { db: ctx.db.clone() });

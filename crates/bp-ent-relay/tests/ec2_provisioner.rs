@@ -1,0 +1,272 @@
+//! Integration and security tests for `Ec2VmProvisioner`, cloud-init CSR
+//! rendering, SigV4 signing, and guardrail reconciliation.
+
+use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use bp_ent_core::crypto::sha256;
+use bp_ent_core::testkit::TestDb;
+use bp_ent_core::{Error, Role, TenantId};
+use bp_ent_relay::ec2_provisioner::sigv4_authorization;
+use bp_ent_relay::{
+    migrator, reconcile_once, AllowAll, Ec2Config, Ec2Transport, Ec2VmProvisioner, GuardConfig,
+    GuardJob, InMemoryUsageMeterSink, SigV4Input, VmProvisioner,
+};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+fn test_cfg() -> Ec2Config {
+    Ec2Config {
+        aws_region: "us-east-1".into(),
+        ami_id: "ami-0123456789abcdef0".into(),
+        instance_type: "c7g.xlarge".into(),
+        subnet_id: "subnet-0123456789abcdef0".into(),
+        security_group_id: "sg-0123456789abcdef0".into(),
+        relay_mtls_url: "wss://enterprise.backplaneworks.com:8443/v1/relay/boat/connect".into(),
+        relay_mtls_api_url: "https://enterprise.backplaneworks.com:8443".into(),
+        relay_api_url: "https://enterprise.backplaneworks.com".into(),
+        volume_gb: 60,
+        instance_profile: Some("bp-managed-vm-profile".into()),
+    }
+}
+
+#[derive(Default)]
+struct MockTransport {
+    calls: Mutex<Vec<Vec<(String, String)>>>,
+    responses: Mutex<VecDeque<bp_ent_core::Result<String>>>,
+}
+
+impl MockTransport {
+    fn push_ok(&self, xml: impl Into<String>) {
+        self.responses.lock().unwrap().push_back(Ok(xml.into()));
+    }
+
+    fn take_calls(&self) -> Vec<Vec<(String, String)>> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+}
+
+#[async_trait]
+impl Ec2Transport for MockTransport {
+    async fn call(&self, params: Vec<(String, String)>) -> bp_ent_core::Result<String> {
+        self.calls.lock().unwrap().push(params);
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err(Error::internal(anyhow::anyhow!("unexpected EC2 call"))))
+    }
+}
+
+fn param_val<'a>(call: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    call.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+fn describe_xml(items: &[(&str, &str, TenantId, Uuid)], next_token: Option<&str>) -> String {
+    let mut instances = String::new();
+    for (id, state, tenant, vm) in items {
+        instances.push_str(&format!(
+            "<item>\
+               <instanceId>{id}</instanceId>\
+               <instanceState><name>{state}</name></instanceState>\
+               <tagSet>\
+                 <item><key>backplane:managed</key><value>true</value></item>\
+                 <item><key>backplane:tenant_id</key><value>{tenant}</value></item>\
+                 <item><key>backplane:vm_id</key><value>{vm}</value></item>\
+               </tagSet>\
+             </item>"
+        ));
+    }
+    let nt = next_token
+        .map(|t| format!("<nextToken>{t}</nextToken>"))
+        .unwrap_or_default();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <DescribeInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
+           <reservationSet><item><instancesSet>{instances}</instancesSet></item></reservationSet>\
+           {nt}\
+         </DescribeInstancesResponse>"
+    )
+}
+
+#[test]
+fn config_validation_and_sigv4_signature() {
+    let mut bad = test_cfg();
+    bad.relay_api_url = "https://example.com\nENROLLMENT_TOKEN=evil".into();
+    assert!(bad.validate().is_err(), "control chars / newlines must be rejected");
+
+    let mut bad_http = test_cfg();
+    bad_http.relay_mtls_url = "ws://example.com:8443/v1/relay/boat/connect".into();
+    assert!(bad_http.validate().is_err(), "non-wss relay URL must be rejected");
+
+    let mut bad_ami = test_cfg();
+    bad_ami.ami_id = "ami-123;rm -rf /".into();
+    assert!(bad_ami.validate().is_err());
+
+    let auth = sigv4_authorization(
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        &SigV4Input {
+            method: "POST",
+            path: "/",
+            query: "",
+            headers: &[
+                ("content-type", "application/x-www-form-urlencoded; charset=utf-8"),
+                ("host", "ec2.us-east-1.amazonaws.com"),
+                ("x-amz-date", "20261201T070000Z"),
+            ],
+            payload: b"Action=DescribeInstances&Version=2016-11-15",
+            region: "us-east-1",
+            service: "ec2",
+            amz_date: "20261201T070000Z",
+        },
+    );
+    assert!(auth.starts_with(
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261201/us-east-1/ec2/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature="
+    ));
+    let sig_hex = auth.rsplit("Signature=").next().unwrap();
+    assert_eq!(sig_hex.len(), 64);
+    assert!(sig_hex.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+#[tokio::test]
+async fn ec2_provisioner_launches_hardened_vm_resumes_stopped_and_enforces_tenant_isolation() {
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+    let tenant_a = tdb.tenant("acme-a").await;
+    let tenant_b = tdb.tenant("acme-b").await;
+    let _user_a = tdb.user(tenant_a, Role::OrgAdmin).await;
+    let vm_a = Uuid::new_v4();
+    let vm_b = Uuid::new_v4();
+
+    for (t, vm) in [(tenant_a, vm_a), (tenant_b, vm_b)] {
+        let mut tx = tdb.app_ctx().db.tenant_tx(t).await.unwrap();
+        sqlx::query("INSERT INTO boat_vms (id, tenant_id, name, state) VALUES ($1, $2, 'cad-vm', 'stopped')")
+            .bind(vm)
+            .bind(t.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let transport = Arc::new(MockTransport::default());
+    let prov = Ec2VmProvisioner::with_transport(tdb.app_ctx().db.clone(), test_cfg(), transport.clone())
+        .unwrap();
+
+    // 1. Fresh VM: DescribeInstances returns empty -> mints single-use token -> RunInstances.
+    transport.push_ok(describe_xml(&[], None));
+    transport.push_ok("<RunInstancesResponse><instancesSet><item><instanceId>i-0aaa111</instanceId></item></instancesSet></RunInstancesResponse>");
+    prov.start_vm(tenant_a, vm_a).await.unwrap();
+
+    let calls = transport.take_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(param_val(&calls[0], "Action"), Some("DescribeInstances"));
+    assert_eq!(param_val(&calls[0], "Filter.2.Value.1"), Some(tenant_a.to_string().as_str()));
+    assert_eq!(param_val(&calls[0], "Filter.3.Value.1"), Some(vm_a.to_string().as_str()));
+
+    let run = &calls[1];
+    assert_eq!(param_val(run, "Action"), Some("RunInstances"));
+    assert_eq!(param_val(run, "NetworkInterface.1.AssociatePublicIpAddress"), Some("false"));
+    assert_eq!(param_val(run, "MetadataOptions.HttpTokens"), Some("required"));
+    assert_eq!(param_val(run, "MetadataOptions.HttpPutResponseHopLimit"), Some("1"));
+    assert_eq!(param_val(run, "BlockDeviceMappings.1.Ebs.Encrypted"), Some("true"));
+    assert_eq!(param_val(run, "IamInstanceProfile.Name"), Some("bp-managed-vm-profile"));
+
+    let ud_b64 = param_val(run, "UserData").unwrap();
+    let ud = String::from_utf8(B64.decode(ud_b64).unwrap()).unwrap();
+    assert!(!ud.contains("${"), "no unsubstituted placeholders: {ud}");
+    assert!(ud.contains("RELAY_MTLS_API_URL=https://enterprise.backplaneworks.com:8443"));
+    assert!(ud.contains("boat-relay-agent, enroll"));
+    assert!(!ud.contains("PRIVATE KEY"), "never bake static private keys in cloud-init");
+
+    // Extract enrollment token from UserData and confirm DB holds only its SHA-256 hash.
+    let tok_line = ud.lines().find(|l| l.contains("ENROLLMENT_TOKEN=")).unwrap();
+    let raw_tok = tok_line.trim().strip_prefix("ENROLLMENT_TOKEN=").unwrap();
+    assert!(raw_tok.starts_with("bpe_enroll_"));
+    let row_vm: Option<Uuid> = sqlx::query_scalar(
+        "SELECT vm_id FROM boat_enrollment_tokens WHERE tenant_id = $1 AND token_hash = $2 AND used_at IS NULL",
+    )
+    .bind(tenant_a.0)
+    .bind(sha256(raw_tok.as_bytes()).as_slice())
+    .fetch_optional(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(row_vm, Some(vm_a));
+
+    // 2. Stopped instance: calls StartInstances (preserves EBS home), NOT RunInstances.
+    transport.push_ok(describe_xml(&[("i-0aaa111", "stopped", tenant_a, vm_a)], None));
+    transport.push_ok("<StartInstancesResponse/>");
+    prov.start_vm(tenant_a, vm_a).await.unwrap();
+    let calls = transport.take_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(param_val(&calls[1], "Action"), Some("StartInstances"));
+    assert_eq!(param_val(&calls[1], "InstanceId.1"), Some("i-0aaa111"));
+
+    // 3. Running instance: idempotent (DescribeInstances only).
+    transport.push_ok(describe_xml(&[("i-0aaa111", "running", tenant_a, vm_a)], None));
+    prov.start_vm(tenant_a, vm_a).await.unwrap();
+    let calls = transport.take_calls();
+    assert_eq!(calls.len(), 1);
+
+    // 4. Stopping instance: returns 409 Conflict.
+    transport.push_ok(describe_xml(&[("i-0aaa111", "stopping", tenant_a, vm_a)], None));
+    let err = prov.start_vm(tenant_a, vm_a).await.unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
+    let _ = transport.take_calls();
+
+    // 5. Tenant B stop filters strictly on tenant_b and ignores tenant_a's instance.
+    transport.push_ok(describe_xml(&[], None));
+    prov.stop_vm(tenant_b, vm_a).await.unwrap();
+    let calls = transport.take_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(param_val(&calls[0], "Filter.2.Value.1"), Some(tenant_b.to_string().as_str()));
+
+    // 6. list_running_all paginates NextToken and reconciles orphan EC2 instance.
+    {
+        let mut tx = tdb.app_ctx().db.tenant_tx(tenant_a).await.unwrap();
+        sqlx::query("UPDATE boat_vms SET state = 'running', started_at = now() WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_a.0)
+            .bind(vm_a)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let orphan_vm = Uuid::new_v4();
+    transport.push_ok(describe_xml(&[("i-0aaa111", "running", tenant_a, vm_a)], Some("page2")));
+    transport.push_ok(describe_xml(&[("i-0orphan9", "running", tenant_a, orphan_vm)], None));
+    // Reconciler calls stop_vm for the orphan VM: describe -> stop.
+    transport.push_ok(describe_xml(&[("i-0orphan9", "running", tenant_a, orphan_vm)], None));
+    transport.push_ok("<StopInstancesResponse/>");
+
+    let job = GuardJob {
+        db: tdb.app_ctx().db.clone(),
+        provisioner: Arc::new(prov),
+        sink: Arc::new(InMemoryUsageMeterSink::default()),
+        gate: Arc::new(AllowAll),
+        cfg: GuardConfig::default(),
+        registry: None,
+    };
+    let report = reconcile_once(&job).await.unwrap();
+    assert_eq!(report.orphans_stopped, 1);
+
+    let calls = transport.take_calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(param_val(&calls[1], "NextToken"), Some("page2"));
+    assert_eq!(param_val(&calls[3], "Action"), Some("StopInstances"));
+    assert_eq!(param_val(&calls[3], "InstanceId.1"), Some("i-0orphan9"));
+
+    // 7. terminate_vm is strictly scoped to (tenant_id, vm_id).
+    let prov = Ec2VmProvisioner::with_transport(tdb.app_ctx().db.clone(), test_cfg(), transport.clone())
+        .unwrap();
+    transport.push_ok(describe_xml(&[("i-0aaa111", "stopped", tenant_a, vm_a)], None));
+    transport.push_ok("<TerminateInstancesResponse/>");
+    prov.terminate_vm(tenant_a, vm_a).await.unwrap();
+    let calls = transport.take_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(param_val(&calls[1], "Action"), Some("TerminateInstances"));
+    assert_eq!(param_val(&calls[1], "InstanceId.1"), Some("i-0aaa111"));
+}

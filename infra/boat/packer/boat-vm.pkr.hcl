@@ -28,6 +28,31 @@ variable "backplane_hub_version" {
   default = "latest"
 }
 
+variable "backplane_hub_sha256_x86_64" {
+  type    = string
+  default = ""
+}
+
+variable "backplane_hub_sha256_aarch64" {
+  type    = string
+  default = ""
+}
+
+variable "bp_ent_relay_version" {
+  type    = string
+  default = "latest"
+}
+
+variable "bp_ent_relay_sha256_x86_64" {
+  type    = string
+  default = ""
+}
+
+variable "bp_ent_relay_sha256_aarch64" {
+  type    = string
+  default = ""
+}
+
 variable "backplane_kicad_version" {
   type    = string
   default = "10.99.0-bp.13.5"
@@ -54,8 +79,8 @@ variable "backplane_release_base_url" {
 }
 
 source "amazon-ebs" "boat_vm" {
-  ami_name        = "backplane-enterprise-boat-{{timestamp}}"
-  ami_description = "Managed Backplane Enterprise Boat VM (Backplane + Backplane_KiCad + Zero-Tailscale Outbound mTLS Relay Agent)"
+  ami_name        = "backplane-enterprise-vm-{{timestamp}}"
+  ami_description = "Managed Backplane Enterprise Remote Hub VM (backplane-hub + bp-ent-relay + SolidCraft + Zero-Tailscale Outbound mTLS Agent)"
   instance_type   = var.instance_type
   region          = var.aws_region
   ssh_username    = "ubuntu"
@@ -81,8 +106,9 @@ source "amazon-ebs" "boat_vm" {
   }
 
   tags = {
-    Name                   = "backplane-enterprise-boat"
+    Name                   = "backplane-enterprise-vm"
     BackplaneHubVersion    = var.backplane_hub_version
+    BackplaneRelayVersion  = var.bp_ent_relay_version
     BackplaneKiCadVersion  = var.backplane_kicad_version
     SolidCraftVersion      = var.solidcraft_version
     ZeroTailscaleMtlsRelay = "true"
@@ -90,12 +116,17 @@ source "amazon-ebs" "boat_vm" {
 }
 
 build {
-  name    = "backplane-boat-vm"
+  name    = "backplane-managed-vm"
   sources = ["source.amazon-ebs.boat_vm"]
 
   provisioner "file" {
     source      = "${path.root}/../agent/boat-relay-agent.sh"
     destination = "/tmp/boat-relay-agent.sh"
+  }
+
+  provisioner "file" {
+    source      = "${path.root}/../systemd/bp-boat-hub.service"
+    destination = "/tmp/bp-boat-hub.service"
   }
 
   provisioner "file" {
@@ -116,37 +147,60 @@ build {
   provisioner "shell" {
     environment_vars = [
       "BACKPLANE_HUB_VERSION=${var.backplane_hub_version}",
+      "BACKPLANE_HUB_SHA256=${var.architecture == "arm64" ? var.backplane_hub_sha256_aarch64 : var.backplane_hub_sha256_x86_64}",
+      "BP_ENT_RELAY_VERSION=${var.bp_ent_relay_version}",
+      "BP_ENT_RELAY_SHA256=${var.architecture == "arm64" ? var.bp_ent_relay_sha256_aarch64 : var.bp_ent_relay_sha256_x86_64}",
       "BACKPLANE_KICAD_VERSION=${var.backplane_kicad_version}",
       "BACKPLANE_RELEASE_BASE_URL=${var.backplane_release_base_url}",
       "SOLIDCRAFT_VERSION=${var.solidcraft_version}",
-      "SOLIDCRAFT_ARCH=${var.architecture == "arm64" ? "aarch64" : "x86_64"}",
+      "TARGET_ARCH=${var.architecture == "arm64" ? "aarch64" : "x86_64"}",
       "SOLIDCRAFT_SHA256=${var.architecture == "arm64" ? var.solidcraft_sha256_aarch64 : var.solidcraft_sha256_x86_64}",
     ]
     inline = [
       "set -euo pipefail",
       "sudo apt-get update",
-      "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl jq git xvfb socat websocat ufw unattended-upgrades",
-      "SC_TGZ=\"solidcraft-${SOLIDCRAFT_VERSION}-linux-${SOLIDCRAFT_ARCH}.tar.gz\"",
+      "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl jq openssl git xvfb socat websocat ufw unattended-upgrades",
+      # Install SHA-256 verified backplane-hub binary (fail closed if pin is missing or mismatched).
+      "test -n \"${BACKPLANE_HUB_SHA256}\" || { echo 'backplane_hub_sha256_<arch> must be pinned' >&2; exit 1; }",
+      "HUB_BIN=\"backplane-hub-${BACKPLANE_HUB_VERSION}-linux-${TARGET_ARCH}\"",
+      "curl --fail --silent --show-error --location \"${BACKPLANE_RELEASE_BASE_URL%/}/backplane-hub/${BACKPLANE_HUB_VERSION}/${HUB_BIN}\" -o /tmp/backplane-hub",
+      "echo \"${BACKPLANE_HUB_SHA256}  /tmp/backplane-hub\" | sha256sum -c -",
+      "sudo install -o root -g root -m 0755 /tmp/backplane-hub /usr/local/bin/backplane-hub",
+      "rm -f /tmp/backplane-hub",
+      # Install SHA-256 verified bp-ent-relay binary (fail closed if pin is missing or mismatched).
+      "test -n \"${BP_ENT_RELAY_SHA256}\" || { echo 'bp_ent_relay_sha256_<arch> must be pinned' >&2; exit 1; }",
+      "RELAY_BIN=\"bp-ent-relay-${BP_ENT_RELAY_VERSION}-linux-${TARGET_ARCH}\"",
+      "curl --fail --silent --show-error --location \"${BACKPLANE_RELEASE_BASE_URL%/}/bp-ent-relay/${BP_ENT_RELAY_VERSION}/${RELAY_BIN}\" -o /tmp/bp-ent-relay",
+      "echo \"${BP_ENT_RELAY_SHA256}  /tmp/bp-ent-relay\" | sha256sum -c -",
+      "sudo install -o root -g root -m 0755 /tmp/bp-ent-relay /usr/local/bin/bp-ent-relay",
+      "rm -f /tmp/bp-ent-relay",
+      # Install SHA-256 verified SolidCraft CLI.
+      "SC_TGZ=\"solidcraft-${SOLIDCRAFT_VERSION}-linux-${TARGET_ARCH}.tar.gz\"",
       "curl --fail --silent --show-error --location \"https://github.com/tangency-labs/solidcraft/releases/download/v${SOLIDCRAFT_VERSION}/${SC_TGZ}\" -o \"/tmp/${SC_TGZ}\"",
       "echo \"${SOLIDCRAFT_SHA256}  /tmp/${SC_TGZ}\" | sha256sum -c -",
-      "tar -xzf \"/tmp/${SC_TGZ}\" -C /tmp \"solidcraft-${SOLIDCRAFT_VERSION}-linux-${SOLIDCRAFT_ARCH}/bin/solidcraft-cli\"",
-      "sudo install -o root -g root -m 0755 \"/tmp/solidcraft-${SOLIDCRAFT_VERSION}-linux-${SOLIDCRAFT_ARCH}/bin/solidcraft-cli\" /usr/local/bin/solidcraft-cli",
-      "rm -rf \"/tmp/${SC_TGZ}\" \"/tmp/solidcraft-${SOLIDCRAFT_VERSION}-linux-${SOLIDCRAFT_ARCH}\"",
+      "tar -xzf \"/tmp/${SC_TGZ}\" -C /tmp \"solidcraft-${SOLIDCRAFT_VERSION}-linux-${TARGET_ARCH}/bin/solidcraft-cli\"",
+      "sudo install -o root -g root -m 0755 \"/tmp/solidcraft-${SOLIDCRAFT_VERSION}-linux-${TARGET_ARCH}/bin/solidcraft-cli\" /usr/local/bin/solidcraft-cli",
+      "rm -rf \"/tmp/${SC_TGZ}\" \"/tmp/solidcraft-${SOLIDCRAFT_VERSION}-linux-${TARGET_ARCH}\"",
+      # Create unprivileged VM service account and directories.
       "sudo useradd --system --create-home --home-dir /var/lib/backplane --shell /usr/sbin/nologin boat",
-      "sudo install -d -o boat -g boat -m 0750 /etc/backplane-boat /etc/backplane-boat/certs /var/lib/backplane/workspace /run/backplane-boat",
+      "sudo install -d -o boat -g boat -m 0750 /etc/backplane-boat /etc/backplane-boat/certs /var/lib/backplane/home /var/lib/backplane/workspace",
+      "sudo install -d -o boat -g boat -m 0700 /var/lib/backplane/home/secrets",
       "sudo install -o root -g root -m 0755 /tmp/boat-relay-agent.sh /usr/local/bin/boat-relay-agent",
+      "sudo install -o root -g root -m 0644 /tmp/bp-boat-hub.service /etc/systemd/system/bp-boat-hub.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-boat-relay-agent.service /etc/systemd/system/bp-boat-relay-agent.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-boat-cert-renew.service /etc/systemd/system/bp-boat-cert-renew.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-boat-cert-renew.timer /etc/systemd/system/bp-boat-cert-renew.timer",
       "sudo rm -f /tmp/boat-relay-agent.sh /tmp/bp-boat-*.service /tmp/bp-boat-*.timer",
-      "printf '{\"backplane_hub\":\"%s\",\"backplane_kicad\":\"%s\",\"solidcraft\":\"%s\",\"release_base\":\"%s\"}\\n' \"$BACKPLANE_HUB_VERSION\" \"$BACKPLANE_KICAD_VERSION\" \"$SOLIDCRAFT_VERSION\" \"$BACKPLANE_RELEASE_BASE_URL\" | sudo tee /etc/backplane-boat/manifest.json >/dev/null",
+      # Verify every required runtime binary is installed and executable before sealing the AMI.
+      "test -x /usr/local/bin/backplane-hub && test -x /usr/local/bin/bp-ent-relay && test -x /usr/local/bin/solidcraft-cli && test -x /usr/local/bin/boat-relay-agent",
+      "printf '{\"backplane_hub\":\"%s\",\"bp_ent_relay\":\"%s\",\"backplane_kicad\":\"%s\",\"solidcraft\":\"%s\",\"release_base\":\"%s\"}\\n' \"$BACKPLANE_HUB_VERSION\" \"$BP_ENT_RELAY_VERSION\" \"$BACKPLANE_KICAD_VERSION\" \"$SOLIDCRAFT_VERSION\" \"$BACKPLANE_RELEASE_BASE_URL\" | sudo tee /etc/backplane-boat/manifest.json >/dev/null",
       "sudo ufw --force reset",
       "sudo ufw default deny incoming",
       "sudo ufw default allow outgoing",
       "sudo ufw --force enable",
       "sudo systemctl disable --now ssh.service ssh.socket || true",
       "sudo systemctl daemon-reload",
-      "sudo systemctl enable bp-boat-relay-agent.service bp-boat-cert-renew.timer",
+      "sudo systemctl enable bp-boat-hub.service bp-boat-relay-agent.service bp-boat-cert-renew.timer",
       "sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*"
     ]
   }

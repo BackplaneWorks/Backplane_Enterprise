@@ -1,9 +1,10 @@
 #cloud-config
-# Backplane Enterprise Managed Boat VM Bootstrap
+# Backplane Enterprise Managed Remote Hub VM Bootstrap
 # Security posture:
-# - Zero Tailscale, zero inbound open ports, SSH disabled.
-# - Provisions a <=24h X.509 mTLS device certificate with SPIFFE SAN URI
-#   spiffe://backplane.enterprise/tenant/<tenant_id>/vm/<vm_id>.
+# - Zero Tailscale, zero inbound open ports, SSH disabled, IMDSv2 required.
+# - First boot exchanges a single-use short-lived enrollment token + locally
+#   generated ECDSA P-256 CSR for a <=24h X.509 mTLS device certificate
+#   (private key never leaves the VM; enrollment token is deleted on success).
 
 package_update: false
 package_upgrade: false
@@ -14,36 +15,32 @@ write_files:
     permissions: "0640"
     content: |
       RELAY_MTLS_URL=${relay_mtls_url}
+      RELAY_MTLS_API_URL=${relay_mtls_api_url}
       RELAY_API_URL=${relay_api_url}
       TENANT_ID=${tenant_id}
       VM_ID=${vm_id}
       CERT_DIR=/etc/backplane-boat/certs
+      BOAT_HOME=/var/lib/backplane/home
+      BOAT_PORT=3798
+      LOCAL_HUB_URL=http://127.0.0.1:3798
+      PEER_LISTEN_ADDR=127.0.0.1:3799
       BACKPLANE_IPC_SOCK=/run/backplane-boat/hub.sock
       KICAD_IPC_SOCK=/run/backplane-boat/kicad.sock
       SOLIDCRAFT_CLI=/usr/local/bin/solidcraft-cli
       HEARTBEAT_INTERVAL_SECS=30
 
-  - path: /etc/backplane-boat/certs/ca.pem
-    owner: boat:boat
-    permissions: "0644"
-    content: |
-      ${boat_ca_cert_pem_indented}
-
-  - path: /etc/backplane-boat/certs/device.crt
-    owner: boat:boat
-    permissions: "0640"
-    content: |
-      ${device_cert_pem_indented}
-
-  - path: /etc/backplane-boat/certs/device.key
+  - path: /etc/backplane-boat/enroll.env
     owner: boat:boat
     permissions: "0600"
     content: |
-      ${device_key_pem_indented}
+      ENROLLMENT_TOKEN=${enrollment_token}
 
 runcmd:
-  - [chmod, "0600", /etc/backplane-boat/certs/device.key]
-  - [chown, -R, "boat:boat", /etc/backplane-boat/certs]
+  - [install, -d, -o, boat, -g, boat, -m, "0750", /etc/backplane-boat/certs, /var/lib/backplane/home]
+  - [install, -d, -o, boat, -g, boat, -m, "0700", /var/lib/backplane/home/secrets]
+  - [runuser, -u, boat, --, /usr/local/bin/boat-relay-agent, enroll]
+  - [rm, -f, /etc/backplane-boat/enroll.env]
   - [systemctl, daemon-reload]
-  - [systemctl, restart, bp-boat-relay-agent.service]
+  - [systemctl, enable, --now, bp-boat-hub.service]
+  - [systemctl, enable, --now, bp-boat-relay-agent.service]
   - [systemctl, enable, --now, bp-boat-cert-renew.timer]

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Backplane Enterprise Boat VM Outbound mTLS Relay Agent
+# Backplane Enterprise Managed VM Outbound mTLS Relay Agent
 # Dials outbound TLS 1.3 + mutual TLS (client X.509 cert with SPIFFE SAN URI
 # spiffe://backplane.enterprise/tenant/<tenant_id>/vm/<vm_id>, lifetime <=24h)
 # to bp-ent-relay. Never opens inbound listening ports and never requires Tailscale.
@@ -12,6 +12,7 @@ if [[ -f "${CONFIG_FILE}" ]]; then
   source "${CONFIG_FILE}"
 fi
 
+ENROLL_ENV_FILE="${ENROLL_ENV_FILE:-/etc/backplane-boat/enroll.env}"
 RELAY_MTLS_URL="${RELAY_MTLS_URL:?RELAY_MTLS_URL must be set (e.g. wss://relay.example.com:8443/v1/relay/boat/connect)}"
 CERT_DIR="${CERT_DIR:-/etc/backplane-boat/certs}"
 CA_CERT="${CERT_DIR}/ca.pem"
@@ -21,16 +22,35 @@ LOCAL_HUB_URL="${LOCAL_HUB_URL:-http://127.0.0.1:3798}"
 PEER_LISTEN_ADDR="${PEER_LISTEN_ADDR:-127.0.0.1:3799}"
 MODE="${1:-run}"
 
+derive_mtls_api_url() {
+  local ws_url="$1"
+  if [[ "${ws_url}" != wss://* ]]; then
+    echo "vm-relay-agent: RELAY_MTLS_URL must use wss:// to derive RELAY_MTLS_API_URL" >&2
+    exit 1
+  fi
+  local rest="${ws_url#wss://}"
+  local authority="${rest%%/*}"
+  if [[ -z "${authority}" ]]; then
+    echo "vm-relay-agent: invalid RELAY_MTLS_URL authority" >&2
+    exit 1
+  fi
+  printf 'https://%s' "${authority}"
+}
+
 require_certs() {
   for f in "${CA_CERT}" "${DEVICE_CERT}" "${DEVICE_KEY}"; do
     if [[ ! -r "${f}" ]]; then
-      echo "boat-relay-agent: missing required mTLS credential file: ${f}" >&2
+      echo "vm-relay-agent: missing required mTLS credential file: ${f}" >&2
       exit 1
     fi
   done
 }
 
 enroll_cert() {
+  if [[ -z "${ENROLLMENT_TOKEN:-}" && -r "${ENROLL_ENV_FILE}" ]]; then
+    # shellcheck disable=SC1090
+    source "${ENROLL_ENV_FILE}"
+  fi
   local enroll_tok="${ENROLLMENT_TOKEN:?ENROLLMENT_TOKEN must be set for enrollment}"
   local api_url="${RELAY_API_URL:?RELAY_API_URL must be set for enrollment}"
   local vm_id="${VM_ID:?VM_ID must be set for enrollment}"
@@ -49,7 +69,7 @@ enroll_cert() {
 
   openssl ecparam -name prime256v1 -genkey -noout -out "${new_key}"
   chmod 0600 "${new_key}"
-  openssl req -new -key "${new_key}" -subj "/CN=boat-${vm_id}" -out "${new_csr}"
+  openssl req -new -key "${new_key}" -subj "/CN=vm-${vm_id}" -out "${new_csr}"
 
   ENROLLMENT_TOKEN="${enroll_tok}" jq -n --rawfile csr "${new_csr}" \
     '{enrollmentToken: $ENV.ENROLLMENT_TOKEN, csrPem: $csr, ttlSecs: 86400}' > "${req_json}"
@@ -57,7 +77,7 @@ enroll_cert() {
   local curl_ca=()
   if [[ -n "${ENROLL_CA_CERT:-}" ]]; then
     if [[ ! -r "${ENROLL_CA_CERT}" ]]; then
-      echo "boat-relay-agent: ENROLL_CA_CERT is not readable: ${ENROLL_CA_CERT}" >&2
+      echo "vm-relay-agent: ENROLL_CA_CERT is not readable: ${ENROLL_CA_CERT}" >&2
       exit 1
     fi
     curl_ca=(--cacert "${ENROLL_CA_CERT}")
@@ -76,15 +96,20 @@ enroll_cert() {
   chmod 0644 "${CA_CERT}"
   chmod 0640 "${DEVICE_CERT}"
   chmod 0600 "${DEVICE_KEY}"
-  echo "boat-relay-agent: enrolled <=24h mTLS device certificate via local CSR"
+  if [[ -f "${ENROLL_ENV_FILE}" ]]; then
+    rm -f "${ENROLL_ENV_FILE}" || true
+  fi
+  echo "vm-relay-agent: enrolled <=24h mTLS device certificate via local CSR"
 }
 
 renew_cert() {
   require_certs
   # mTLS renewal talks directly to the mTLS listener (POST /v1/relay/boat/renew)
   # using a locally generated ECDSA P-256 keypair + CSR so the private key
-  # NEVER leaves the Boat VM.
-  RELAY_MTLS_API_URL="${RELAY_MTLS_API_URL:-${RELAY_API_URL:?RELAY_MTLS_API_URL or RELAY_API_URL must be set}}"
+  # NEVER leaves the VM.
+  if [[ -z "${RELAY_MTLS_API_URL:-}" ]]; then
+    RELAY_MTLS_API_URL="$(derive_mtls_api_url "${RELAY_MTLS_URL}")"
+  fi
   VM_ID="${VM_ID:?VM_ID must be set}"
 
   local tmp_dir
@@ -98,7 +123,7 @@ renew_cert() {
 
   openssl ecparam -name prime256v1 -genkey -noout -out "${next_key}"
   chmod 0600 "${next_key}"
-  openssl req -new -key "${next_key}" -subj "/CN=boat-${VM_ID}" -out "${next_csr}"
+  openssl req -new -key "${next_key}" -subj "/CN=vm-${VM_ID}" -out "${next_csr}"
 
   jq -n --rawfile csr "${next_csr}" '{csrPem: $csr, ttlSecs: 86400}' > "${payload_json}"
 
@@ -120,18 +145,18 @@ renew_cert() {
   chmod 0600 "${installed_key}"
   mv "${next_crt}" "${DEVICE_CERT}"
   mv "${installed_key}" "${DEVICE_KEY}"
-  echo "boat-relay-agent: renewed <=24h mTLS device certificate via local CSR"
+  echo "vm-relay-agent: renewed <=24h mTLS device certificate via local CSR"
 }
 
 run_tunnel() {
   require_certs
   if [[ "${RELAY_MTLS_URL}" != wss://* ]]; then
-    echo "boat-relay-agent: RELAY_MTLS_URL must use wss:// (TLS 1.3 + mTLS required)" >&2
+    echo "vm-relay-agent: RELAY_MTLS_URL must use wss:// (TLS 1.3 + mTLS required)" >&2
     exit 1
   fi
 
   if command -v bp-ent-relay >/dev/null 2>&1; then
-    echo "boat-relay-agent: dialing outbound TLS 1.3 mTLS tunnel to ${RELAY_MTLS_URL}"
+    echo "vm-relay-agent: dialing outbound TLS 1.3 mTLS tunnel to ${RELAY_MTLS_URL}"
     exec bp-ent-relay boat-agent \
       --relay-url "${RELAY_MTLS_URL}" \
       --ca-cert "${CA_CERT}" \
@@ -141,7 +166,7 @@ run_tunnel() {
       --peer-listen "${PEER_LISTEN_ADDR}"
   fi
 
-  echo "boat-relay-agent: bp-ent-relay binary is required for mTLS tunnel" >&2
+  echo "vm-relay-agent: bp-ent-relay binary is required for mTLS tunnel" >&2
   exit 127
 }
 

@@ -1,0 +1,869 @@
+//! Dedicated AWS EC2 VM provisioner for managed remote hub VMs.
+//!
+//! Security & tenancy properties:
+//! - Every VM launches in a private subnet with `AssociatePublicIpAddress=false`,
+//!   IMDSv2 required (`HttpTokens=required`, `HttpPutResponseHopLimit=1`),
+//!   encrypted EBS root volume, and the configured zero-inbound security group.
+//! - First boot receives only a single-use short-lived enrollment token
+//!   (`bpe_enroll_...`) in cloud-init; the ECDSA P-256 device keypair is
+//!   generated locally inside the VM and never crosses the control plane.
+//! - Instances are tagged with `backplane:managed=true`,
+//!   `backplane:tenant_id=<uuid>`, and `backplane:vm_id=<uuid>`, and all stop /
+//!   terminate / describe lookups filter strictly on those tags.
+//! - Never runs customer workloads on the control-plane host kernel.
+
+use crate::lifecycle::{LocalMockProvisioner, VmProvisioner};
+use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use bp_ent_core::crypto::{random_token, sha256};
+use bp_ent_core::{audit, Db, Error, Result, Secret, TenantId};
+use hmac::{Hmac, Mac};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+const CLOUD_INIT_TMPL: &str = include_str!("../../../infra/boat/cloud-init/user-data.yaml.tmpl");
+const ENROLL_TOKEN_TTL_SECS: i64 = 15 * 60;
+const EC2_API_VERSION: &str = "2016-11-15";
+
+const TAG_MANAGED: &str = "backplane:managed";
+const TAG_TENANT: &str = "backplane:tenant_id";
+const TAG_VM: &str = "backplane:vm_id";
+
+/// Configuration for [`Ec2VmProvisioner`].
+#[derive(Clone, Debug)]
+pub struct Ec2Config {
+    pub aws_region: String,
+    pub ami_id: String,
+    pub instance_type: String,
+    pub subnet_id: String,
+    pub security_group_id: String,
+    pub relay_mtls_url: String,
+    pub relay_mtls_api_url: String,
+    pub relay_api_url: String,
+    pub volume_gb: u32,
+    pub instance_profile: Option<String>,
+}
+
+impl Ec2Config {
+    /// Load EC2 VM provisioning config from environment variables.
+    ///
+    /// Primary variable names (`BP_VM_*`) fall back to legacy `BP_BOAT_*`
+    /// aliases for backward compatibility.
+    pub fn from_env() -> anyhow::Result<Self> {
+        let aws_region = env_any(&["BP_VM_AWS_REGION", "BP_BOAT_AWS_REGION", "AWS_REGION"])
+            .ok_or_else(|| anyhow::anyhow!("BP_VM_AWS_REGION (or AWS_REGION) is required for BP_VM_PROVISIONER=ec2"))?;
+        let ami_id = env_any(&["BP_VM_AMI_ID", "BP_BOAT_AMI_ID"])
+            .ok_or_else(|| anyhow::anyhow!("BP_VM_AMI_ID is required for BP_VM_PROVISIONER=ec2"))?;
+        let instance_type = env_any(&["BP_VM_INSTANCE_TYPE", "BP_BOAT_INSTANCE_TYPE"])
+            .unwrap_or_else(|| "c7g.xlarge".to_string());
+        let subnet_id = env_any(&["BP_VM_SUBNET_ID", "BP_BOAT_SUBNET_ID"])
+            .ok_or_else(|| anyhow::anyhow!("BP_VM_SUBNET_ID is required for BP_VM_PROVISIONER=ec2"))?;
+        let security_group_id = env_any(&["BP_VM_SECURITY_GROUP_ID", "BP_BOAT_SECURITY_GROUP_ID"])
+            .ok_or_else(|| anyhow::anyhow!("BP_VM_SECURITY_GROUP_ID is required for BP_VM_PROVISIONER=ec2"))?;
+        let relay_mtls_url = env_any(&["BP_VM_RELAY_MTLS_URL", "BP_BOAT_RELAY_MTLS_URL"])
+            .ok_or_else(|| anyhow::anyhow!("BP_VM_RELAY_MTLS_URL is required for BP_VM_PROVISIONER=ec2"))?;
+        let relay_api_url = env_any(&[
+            "BP_VM_RELAY_API_URL",
+            "BP_BOAT_RELAY_API_URL",
+            "BP_API_BASE_URL",
+            "BP_PUBLIC_ORIGIN",
+        ])
+        .ok_or_else(|| anyhow::anyhow!("BP_VM_RELAY_API_URL (or BP_API_BASE_URL) is required for BP_VM_PROVISIONER=ec2"))?;
+        let relay_mtls_api_url = match env_any(&["BP_VM_RELAY_MTLS_API_URL", "BP_BOAT_RELAY_MTLS_API_URL"]) {
+            Some(v) => v,
+            None => derive_https_from_wss(&relay_mtls_url)?,
+        };
+        let volume_gb = match env_any(&["BP_VM_VOLUME_GB", "BP_BOAT_VOLUME_GB"]) {
+            Some(v) => v
+                .parse::<u32>()
+                .map_err(|_| anyhow::anyhow!("BP_VM_VOLUME_GB must be an integer"))?,
+            None => 60,
+        };
+        let instance_profile = env_any(&["BP_VM_INSTANCE_PROFILE", "BP_BOAT_INSTANCE_PROFILE"]);
+
+        let cfg = Self {
+            aws_region,
+            ami_id,
+            instance_type,
+            subnet_id,
+            security_group_id,
+            relay_mtls_url,
+            relay_mtls_api_url,
+            relay_api_url,
+            volume_gb,
+            instance_profile,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.aws_region.is_empty()
+            || self.aws_region.len() > 32
+            || !self
+                .aws_region
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            anyhow::bail!("invalid AWS region {:?}", self.aws_region);
+        }
+        check_aws_id("ami_id", &self.ami_id, "ami-")?;
+        check_aws_id("subnet_id", &self.subnet_id, "subnet-")?;
+        check_aws_id("security_group_id", &self.security_group_id, "sg-")?;
+        if self.instance_type.is_empty()
+            || self.instance_type.len() > 64
+            || !self
+                .instance_type
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            anyhow::bail!("invalid EC2 instance_type");
+        }
+        check_safe_url("relay_mtls_url", &self.relay_mtls_url, "wss")?;
+        check_safe_url("relay_mtls_api_url", &self.relay_mtls_api_url, "https")?;
+        check_safe_url("relay_api_url", &self.relay_api_url, "https")?;
+        if !(20..=2000).contains(&self.volume_gb) {
+            anyhow::bail!("BP_VM_VOLUME_GB must be between 20 and 2000");
+        }
+        if let Some(p) = &self.instance_profile {
+            if p.is_empty()
+                || p.len() > 256
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'=' | b',' | b'.' | b'@' | b'_' | b'-' | b':' | b'/'))
+            {
+                anyhow::bail!("invalid EC2 instance_profile");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn env_any(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+fn check_aws_id(field: &str, val: &str, prefix: &str) -> anyhow::Result<()> {
+    if !val.starts_with(prefix)
+        || val.len() <= prefix.len()
+        || val.len() > 64
+        || !val[prefix.len()..].bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        anyhow::bail!("invalid {field}: expected {prefix}<id>");
+    }
+    Ok(())
+}
+
+fn check_safe_url(field: &str, raw: &str, expected_scheme: &str) -> anyhow::Result<()> {
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '$')) {
+        anyhow::bail!("{field} contains disallowed characters");
+    }
+    let u = url::Url::parse(raw).map_err(|_| anyhow::anyhow!("{field} is not a valid URL"))?;
+    if u.scheme() != expected_scheme || u.host_str().is_none() || !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() {
+        anyhow::bail!("{field} must be a {expected_scheme}:// URL without credentials or fragments");
+    }
+    Ok(())
+}
+
+fn derive_https_from_wss(wss: &str) -> anyhow::Result<String> {
+    let u = url::Url::parse(wss).map_err(|_| anyhow::anyhow!("invalid BP_VM_RELAY_MTLS_URL"))?;
+    if u.scheme() != "wss" {
+        anyhow::bail!("BP_VM_RELAY_MTLS_URL must start with wss://");
+    }
+    let host = u
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("BP_VM_RELAY_MTLS_URL missing host"))?;
+    Ok(match u.port() {
+        Some(p) => format!("https://{host}:{p}"),
+        None => format!("https://{host}"),
+    })
+}
+
+fn check_env_token_safe(label: &str, val: &str) -> Result<()> {
+    if val.is_empty()
+        || val.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '$' | '\\'))
+    {
+        return Err(Error::invalid(format!("{label} contains disallowed characters")));
+    }
+    Ok(())
+}
+
+/// Render `infra/boat/cloud-init/user-data.yaml.tmpl` for a first-boot VM.
+///
+/// Embeds only non-secret identifiers and a single-use short-lived enrollment
+/// token; never embeds any private key.
+pub fn render_vm_cloud_init(
+    cfg: &Ec2Config,
+    tenant_id: TenantId,
+    vm_id: Uuid,
+    enrollment_token: &str,
+) -> Result<String> {
+    cfg.validate().map_err(|e| Error::invalid(e.to_string()))?;
+    check_env_token_safe("enrollment_token", enrollment_token)?;
+    let rendered = CLOUD_INIT_TMPL
+        .replace("${relay_mtls_url}", &cfg.relay_mtls_url)
+        .replace("${relay_mtls_api_url}", &cfg.relay_mtls_api_url)
+        .replace("${relay_api_url}", cfg.relay_api_url.trim_end_matches('/'))
+        .replace("${tenant_id}", &tenant_id.to_string())
+        .replace("${vm_id}", &vm_id.to_string())
+        .replace("${enrollment_token}", enrollment_token);
+    if rendered.contains("${") {
+        return Err(Error::internal(anyhow::anyhow!(
+            "cloud-init template retained an unsubstituted placeholder"
+        )));
+    }
+    Ok(rendered)
+}
+
+/// Transport abstraction for EC2 Query API calls (`POST https://ec2.<region>.amazonaws.com/`).
+#[async_trait]
+pub trait Ec2Transport: Send + Sync {
+    async fn call(&self, params: Vec<(String, String)>) -> Result<String>;
+}
+
+#[derive(Clone)]
+pub struct AwsCredentials {
+    pub access_key_id: String,
+    pub secret_access_key: Secret<String>,
+    pub session_token: Option<Secret<String>>,
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut m = Hmac::<Sha256>::new_from_slice(key).expect("hmac key");
+    m.update(data);
+    m.finalize().into_bytes().to_vec()
+}
+
+pub fn format_amz_date(now: OffsetDateTime) -> String {
+    let n = now.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        n.year(),
+        u8::from(n.month()),
+        n.day(),
+        n.hour(),
+        n.minute(),
+        n.second()
+    )
+}
+
+/// Inputs to [`sigv4_authorization`].
+pub struct SigV4Input<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: &'a str,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub payload: &'a [u8],
+    pub region: &'a str,
+    pub service: &'a str,
+    pub amz_date: &'a str,
+}
+
+/// Compute AWS SigV4 `Authorization` header for a signed request.
+pub fn sigv4_authorization(
+    access_key_id: &str,
+    secret_access_key: &str,
+    input: &SigV4Input<'_>,
+) -> String {
+    let date = &input.amz_date[..8];
+    let canonical_headers: String = input
+        .headers
+        .iter()
+        .map(|(k, v)| format!("{k}:{}\n", v.trim()))
+        .collect();
+    let signed_headers = input
+        .headers
+        .iter()
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical = format!(
+        "{}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{}",
+        input.method,
+        input.path,
+        input.query,
+        hex::encode(Sha256::digest(input.payload))
+    );
+    let scope = format!("{date}/{}/{}/aws4_request", input.region, input.service);
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{scope}\n{}",
+        input.amz_date,
+        hex::encode(Sha256::digest(canonical.as_bytes()))
+    );
+    let k_date = hmac_sha256(format!("AWS4{secret_access_key}").as_bytes(), date.as_bytes());
+    let k_region = hmac_sha256(&k_date, input.region.as_bytes());
+    let k_service = hmac_sha256(&k_region, input.service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, to_sign.as_bytes()));
+    format!("AWS4-HMAC-SHA256 Credential={access_key_id}/{scope}, SignedHeaders={signed_headers}, Signature={signature}")
+}
+
+/// Real HTTPS EC2 Query API transport signed with AWS SigV4.
+pub struct HttpsEc2Transport {
+    https: reqwest::Client,
+    imds: reqwest::Client,
+    region: String,
+}
+
+impl HttpsEc2Transport {
+    pub fn new(region: impl Into<String>) -> anyhow::Result<Self> {
+        let https = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        let imds = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        Ok(Self {
+            https,
+            imds,
+            region: region.into(),
+        })
+    }
+
+    async fn credentials(&self) -> Result<AwsCredentials> {
+        if let (Ok(id), Ok(secret)) = (
+            std::env::var("AWS_ACCESS_KEY_ID"),
+            std::env::var("AWS_SECRET_ACCESS_KEY"),
+        ) {
+            if !id.is_empty() && !secret.is_empty() {
+                return Ok(AwsCredentials {
+                    access_key_id: id,
+                    secret_access_key: Secret::new(secret),
+                    session_token: std::env::var("AWS_SESSION_TOKEN")
+                        .ok()
+                        .filter(|t| !t.is_empty())
+                        .map(Secret::new),
+                });
+            }
+        }
+
+        #[derive(Deserialize)]
+        struct CredJson {
+            #[serde(rename = "AccessKeyId")]
+            id: String,
+            #[serde(rename = "SecretAccessKey")]
+            secret: String,
+            #[serde(rename = "Token")]
+            token: Option<String>,
+        }
+
+        // ECS task credentials endpoint (link-local).
+        if let Ok(rel) = std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
+            if rel.starts_with('/') && !rel.contains("..") && !rel.contains('@') {
+                let c: CredJson = self
+                    .imds
+                    .get(format!("http://169.254.170.2{rel}"))
+                    .send()
+                    .await
+                    .map_err(|e| Error::upstream(anyhow::anyhow!("ECS credentials request failed: {e}")))?
+                    .error_for_status()
+                    .map_err(|e| Error::upstream(anyhow::anyhow!("ECS credentials rejected: {e}")))?
+                    .json()
+                    .await
+                    .map_err(|e| Error::upstream(anyhow::anyhow!("ECS credentials decode failed: {e}")))?;
+                return Ok(AwsCredentials {
+                    access_key_id: c.id,
+                    secret_access_key: Secret::new(c.secret),
+                    session_token: c.token.map(Secret::new),
+                });
+            }
+        }
+
+        // EC2 IMDSv2 (session token required).
+        let imds_tok = self
+            .imds
+            .put("http://169.254.169.254/latest/api/token")
+            .header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
+            .send()
+            .await
+            .map_err(|e| Error::upstream(anyhow::anyhow!("EC2 IMDSv2 token failed: {e}")))?
+            .error_for_status()
+            .map_err(|e| Error::upstream(anyhow::anyhow!("EC2 IMDSv2 token status failed: {e}")))?
+            .text()
+            .await
+            .map_err(|e| Error::upstream(anyhow::anyhow!("EC2 IMDSv2 token read failed: {e}")))?;
+
+        let role = self
+            .imds
+            .get("http://169.254.169.254/latest/meta-data/iam/security-credentials/")
+            .header("X-aws-ec2-metadata-token", &imds_tok)
+            .send()
+            .await
+            .map_err(|e| Error::upstream(anyhow::anyhow!("EC2 IMDSv2 role lookup failed: {e}")))?
+            .error_for_status()
+            .map_err(|e| Error::upstream(anyhow::anyhow!("EC2 IMDSv2 role status failed: {e}")))?
+            .text()
+            .await
+            .map_err(|e| Error::upstream(anyhow::anyhow!("EC2 IMDSv2 role read failed: {e}")))?;
+        let role = role.lines().next().unwrap_or("").trim();
+        if role.is_empty() || role.contains(['/', '\\']) || role.contains("..") {
+            return Err(Error::upstream(anyhow::anyhow!("EC2 IMDSv2 returned invalid role name")));
+        }
+
+        let c: CredJson = self
+            .imds
+            .get(format!(
+                "http://169.254.169.254/latest/meta-data/iam/security-credentials/{role}"
+            ))
+            .header("X-aws-ec2-metadata-token", &imds_tok)
+            .send()
+            .await
+            .map_err(|e| Error::upstream(anyhow::anyhow!("EC2 IMDSv2 creds fetch failed: {e}")))?
+            .error_for_status()
+            .map_err(|e| Error::upstream(anyhow::anyhow!("EC2 IMDSv2 creds status failed: {e}")))?
+            .json()
+            .await
+            .map_err(|e| Error::upstream(anyhow::anyhow!("EC2 IMDSv2 creds decode failed: {e}")))?;
+
+        Ok(AwsCredentials {
+            access_key_id: c.id,
+            secret_access_key: Secret::new(c.secret),
+            session_token: c.token.map(Secret::new),
+        })
+    }
+}
+
+#[async_trait]
+impl Ec2Transport for HttpsEc2Transport {
+    async fn call(&self, mut params: Vec<(String, String)>) -> Result<String> {
+        params.push(("Version".into(), EC2_API_VERSION.into()));
+        let body = {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in &params {
+                ser.append_pair(k, v);
+            }
+            ser.finish().into_bytes()
+        };
+
+        let creds = self.credentials().await?;
+        let host = format!("ec2.{}.amazonaws.com", self.region);
+        let endpoint = format!("https://{host}/");
+        let amz_date = format_amz_date(OffsetDateTime::now_utc());
+        let ct = "application/x-www-form-urlencoded; charset=utf-8";
+        let token = creds.session_token.as_ref().map(|t| t.expose().clone());
+        let mut headers: Vec<(&str, &str)> =
+            vec![("content-type", ct), ("host", host.as_str()), ("x-amz-date", amz_date.as_str())];
+        if let Some(t) = token.as_deref() {
+            headers.push(("x-amz-security-token", t));
+        }
+
+        let auth = sigv4_authorization(
+            &creds.access_key_id,
+            creds.secret_access_key.expose(),
+            &SigV4Input {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                payload: &body,
+                region: &self.region,
+                service: "ec2",
+                amz_date: &amz_date,
+            },
+        );
+
+        let mut req = self
+            .https
+            .post(&endpoint)
+            .header("content-type", ct)
+            .header("x-amz-date", &amz_date)
+            .header("authorization", auth);
+        if let Some(t) = token.as_deref() {
+            req = req.header("x-amz-security-token", t);
+        }
+
+        let resp = req
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| Error::upstream(anyhow::anyhow!("EC2 API call failed: {}", e.without_url())))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| Error::upstream(anyhow::anyhow!("EC2 API response read failed: {e}")))?;
+
+        if !status.is_success() {
+            let detail = parse_ec2_error(&text).unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(Error::upstream(anyhow::anyhow!("EC2 API error: {detail}")));
+        }
+        Ok(text)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Ec2InstanceInfo {
+    instance_id: String,
+    state: String,
+    tenant_id: Option<TenantId>,
+    vm_id: Option<Uuid>,
+}
+
+fn child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Option<&'a str> {
+    node.children()
+        .find(|n| n.is_element() && n.tag_name().name() == tag)
+        .and_then(|n| n.text())
+        .map(str::trim)
+}
+
+fn parse_ec2_error(xml: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let err = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "Error")?;
+    let code = child_text(err, "Code").unwrap_or("Unknown");
+    let msg = child_text(err, "Message").unwrap_or("");
+    Some(if msg.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code}: {msg}")
+    })
+}
+
+fn parse_describe_instances(xml: &str) -> Result<(Vec<Ec2InstanceInfo>, Option<String>)> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| Error::upstream(anyhow::anyhow!("invalid EC2 XML response: {e}")))?;
+    let root = doc.root_element();
+    if root.tag_name().name() == "Response" {
+        if let Some(detail) = parse_ec2_error(xml) {
+            return Err(Error::upstream(anyhow::anyhow!("EC2 API error: {detail}")));
+        }
+    }
+
+    let next_token = child_text(root, "nextToken")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut out = Vec::new();
+    for res_set in root
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "reservationSet")
+    {
+        for res in res_set
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "item")
+        {
+            for inst_set in res
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "instancesSet")
+            {
+                for inst in inst_set
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "item")
+                {
+                    let Some(instance_id) = child_text(inst, "instanceId").filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let state = inst
+                        .children()
+                        .find(|n| n.is_element() && n.tag_name().name() == "instanceState")
+                        .and_then(|s| child_text(s, "name"))
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let mut tenant_id = None;
+                    let mut vm_id = None;
+                    for tag_set in inst
+                        .children()
+                        .filter(|n| n.is_element() && n.tag_name().name() == "tagSet")
+                    {
+                        for tag in tag_set
+                            .children()
+                            .filter(|n| n.is_element() && n.tag_name().name() == "item")
+                        {
+                            match (child_text(tag, "key"), child_text(tag, "value")) {
+                                (Some(TAG_TENANT), Some(v)) => {
+                                    tenant_id = Uuid::parse_str(v).ok().map(TenantId);
+                                }
+                                (Some(TAG_VM), Some(v)) => {
+                                    vm_id = Uuid::parse_str(v).ok();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    out.push(Ec2InstanceInfo {
+                        instance_id: instance_id.to_string(),
+                        state,
+                        tenant_id,
+                        vm_id,
+                    });
+                }
+            }
+        }
+    }
+    Ok((out, next_token))
+}
+
+/// Real AWS EC2 `VmProvisioner` for isolated managed remote hub VMs.
+pub struct Ec2VmProvisioner {
+    db: Db,
+    cfg: Ec2Config,
+    transport: Arc<dyn Ec2Transport>,
+}
+
+impl Ec2VmProvisioner {
+    pub fn new(db: Db, cfg: Ec2Config) -> anyhow::Result<Self> {
+        cfg.validate()?;
+        let transport = Arc::new(HttpsEc2Transport::new(cfg.aws_region.clone())?);
+        Ok(Self { db, cfg, transport })
+    }
+
+    pub fn with_transport(
+        db: Db,
+        cfg: Ec2Config,
+        transport: Arc<dyn Ec2Transport>,
+    ) -> anyhow::Result<Self> {
+        cfg.validate()?;
+        Ok(Self { db, cfg, transport })
+    }
+
+    async fn describe_vm_instances(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<Vec<Ec2InstanceInfo>> {
+        let mut all = Vec::new();
+        let mut next_token: Option<String> = None;
+        loop {
+            let mut params = vec![
+                ("Action".into(), "DescribeInstances".into()),
+                ("Filter.1.Name".into(), format!("tag:{TAG_MANAGED}")),
+                ("Filter.1.Value.1".into(), "true".into()),
+                ("Filter.2.Name".into(), format!("tag:{TAG_TENANT}")),
+                ("Filter.2.Value.1".into(), tenant_id.to_string()),
+                ("Filter.3.Name".into(), format!("tag:{TAG_VM}")),
+                ("Filter.3.Value.1".into(), vm_id.to_string()),
+                ("Filter.4.Name".into(), "instance-state-name".into()),
+                ("Filter.4.Value.1".into(), "pending".into()),
+                ("Filter.4.Value.2".into(), "running".into()),
+                ("Filter.4.Value.3".into(), "stopping".into()),
+                ("Filter.4.Value.4".into(), "stopped".into()),
+            ];
+            if let Some(tok) = &next_token {
+                params.push(("NextToken".into(), tok.clone()));
+            }
+            let xml = self.transport.call(params).await?;
+            let (page, nt) = parse_describe_instances(&xml)?;
+            all.extend(page);
+            next_token = nt;
+            if next_token.is_none() {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    async fn mint_enrollment_token(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<Secret<String>> {
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+        let vm_state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM boat_vms WHERE tenant_id = $1 AND id = $2")
+                .bind(tenant_id.0)
+                .bind(vm_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if vm_state.is_none() || vm_state.as_deref() == Some("terminated") {
+            return Err(Error::NotFound);
+        }
+
+        let token = format!("bpe_enroll_{}_{}", tenant_id.0.simple(), random_token(32));
+        let expires_at = OffsetDateTime::now_utc() + time::Duration::seconds(ENROLL_TOKEN_TTL_SECS);
+        sqlx::query(
+            "INSERT INTO boat_enrollment_tokens (token_hash, tenant_id, vm_id, expires_at) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(sha256(token.as_bytes()).as_slice())
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+
+        audit::append_system(
+            &mut tx,
+            tenant_id,
+            "ec2-provisioner",
+            "boat_vm.enrollment_token_minted",
+            &format!("vm:{vm_id}"),
+            serde_json::json!({ "via": "ec2_run_instances" }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Secret::new(token))
+    }
+
+    async fn launch_instance(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+        let token = self.mint_enrollment_token(tenant_id, vm_id).await?;
+        let user_data = render_vm_cloud_init(&self.cfg, tenant_id, vm_id, token.expose())?;
+        drop(token);
+        let user_data_b64 = B64.encode(user_data.as_bytes());
+        drop(user_data);
+
+        let mut params = vec![
+            ("Action".into(), "RunInstances".into()),
+            ("ImageId".into(), self.cfg.ami_id.clone()),
+            ("InstanceType".into(), self.cfg.instance_type.clone()),
+            ("MinCount".into(), "1".into()),
+            ("MaxCount".into(), "1".into()),
+            ("ClientToken".into(), Uuid::new_v4().to_string()),
+            ("NetworkInterface.1.DeviceIndex".into(), "0".into()),
+            ("NetworkInterface.1.SubnetId".into(), self.cfg.subnet_id.clone()),
+            (
+                "NetworkInterface.1.SecurityGroupId.1".into(),
+                self.cfg.security_group_id.clone(),
+            ),
+            ("NetworkInterface.1.AssociatePublicIpAddress".into(), "false".into()),
+            ("MetadataOptions.HttpTokens".into(), "required".into()),
+            ("MetadataOptions.HttpPutResponseHopLimit".into(), "1".into()),
+            ("BlockDeviceMappings.1.DeviceName".into(), "/dev/sda1".into()),
+            ("BlockDeviceMappings.1.Ebs.VolumeSize".into(), self.cfg.volume_gb.to_string()),
+            ("BlockDeviceMappings.1.Ebs.VolumeType".into(), "gp3".into()),
+            ("BlockDeviceMappings.1.Ebs.Encrypted".into(), "true".into()),
+            ("BlockDeviceMappings.1.Ebs.DeleteOnTermination".into(), "true".into()),
+            ("UserData".into(), user_data_b64),
+            ("TagSpecification.1.ResourceType".into(), "instance".into()),
+            ("TagSpecification.1.Tag.1.Key".into(), "Name".into()),
+            ("TagSpecification.1.Tag.1.Value".into(), format!("backplane-vm-{vm_id}")),
+            ("TagSpecification.1.Tag.2.Key".into(), TAG_MANAGED.into()),
+            ("TagSpecification.1.Tag.2.Value".into(), "true".into()),
+            ("TagSpecification.1.Tag.3.Key".into(), TAG_TENANT.into()),
+            ("TagSpecification.1.Tag.3.Value".into(), tenant_id.to_string()),
+            ("TagSpecification.1.Tag.4.Key".into(), TAG_VM.into()),
+            ("TagSpecification.1.Tag.4.Value".into(), vm_id.to_string()),
+        ];
+
+        if let Some(profile) = &self.cfg.instance_profile {
+            if profile.starts_with("arn:") {
+                params.push(("IamInstanceProfile.Arn".into(), profile.clone()));
+            } else {
+                params.push(("IamInstanceProfile.Name".into(), profile.clone()));
+            }
+        }
+
+        let _ = self.transport.call(params).await?;
+        tracing::info!(%tenant_id, %vm_id, region = %self.cfg.aws_region, "launched dedicated EC2 remote hub VM");
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl VmProvisioner for Ec2VmProvisioner {
+    async fn start_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+        let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
+        if existing
+            .iter()
+            .any(|i| matches!(i.state.as_str(), "pending" | "running"))
+        {
+            return Ok(());
+        }
+        if existing.iter().any(|i| i.state == "stopping") {
+            return Err(Error::conflict("managed VM is stopping; retry shortly"));
+        }
+        if let Some(stopped) = existing.iter().find(|i| i.state == "stopped") {
+            let params = vec![
+                ("Action".into(), "StartInstances".into()),
+                ("InstanceId.1".into(), stopped.instance_id.clone()),
+            ];
+            let _ = self.transport.call(params).await?;
+            tracing::info!(%tenant_id, %vm_id, instance_id = %stopped.instance_id, "started stopped EC2 remote hub VM");
+            return Ok(());
+        }
+        self.launch_instance(tenant_id, vm_id).await
+    }
+
+    async fn stop_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+        let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
+        let ids: Vec<String> = existing
+            .into_iter()
+            .filter(|i| matches!(i.state.as_str(), "pending" | "running"))
+            .map(|i| i.instance_id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut params = vec![("Action".into(), "StopInstances".into())];
+        for (idx, id) in ids.iter().enumerate() {
+            params.push((format!("InstanceId.{}", idx + 1), id.clone()));
+        }
+        let _ = self.transport.call(params).await?;
+        tracing::info!(%tenant_id, %vm_id, count = ids.len(), "stopped EC2 remote hub VM(s)");
+        Ok(())
+    }
+
+    async fn terminate_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+        let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
+        let ids: Vec<String> = existing
+            .into_iter()
+            .filter(|i| !matches!(i.state.as_str(), "terminated" | "shutting-down"))
+            .map(|i| i.instance_id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut params = vec![("Action".into(), "TerminateInstances".into())];
+        for (idx, id) in ids.iter().enumerate() {
+            params.push((format!("InstanceId.{}", idx + 1), id.clone()));
+        }
+        let _ = self.transport.call(params).await?;
+        tracing::info!(%tenant_id, %vm_id, count = ids.len(), "terminated EC2 remote hub VM(s)");
+        Ok(())
+    }
+
+    async fn list_running_all(&self) -> Result<Option<Vec<(TenantId, Uuid)>>> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut next_token: Option<String> = None;
+        loop {
+            let mut params = vec![
+                ("Action".into(), "DescribeInstances".into()),
+                ("Filter.1.Name".into(), format!("tag:{TAG_MANAGED}")),
+                ("Filter.1.Value.1".into(), "true".into()),
+                ("Filter.2.Name".into(), "instance-state-name".into()),
+                ("Filter.2.Value.1".into(), "pending".into()),
+                ("Filter.2.Value.2".into(), "running".into()),
+            ];
+            if let Some(tok) = &next_token {
+                params.push(("NextToken".into(), tok.clone()));
+            }
+            let xml = self.transport.call(params).await?;
+            let (page, nt) = parse_describe_instances(&xml)?;
+            for inst in page {
+                if let (Some(t), Some(v)) = (inst.tenant_id, inst.vm_id) {
+                    if seen.insert((t, v)) {
+                        out.push((t, v));
+                    }
+                }
+            }
+            next_token = nt;
+            if next_token.is_none() {
+                break;
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+/// Select the configured `VmProvisioner` from environment:
+/// `BP_VM_PROVISIONER=mock` (default) or `ec2`.
+pub fn provisioner_from_env(db: Db) -> anyhow::Result<Arc<dyn VmProvisioner>> {
+    let mode = env_any(&["BP_VM_PROVISIONER", "BP_BOAT_PROVISIONER"])
+        .unwrap_or_else(|| "mock".to_string())
+        .to_ascii_lowercase();
+    match mode.as_str() {
+        "mock" | "" => Ok(Arc::new(LocalMockProvisioner::default())),
+        "ec2" => {
+            let cfg = Ec2Config::from_env()?;
+            Ok(Arc::new(Ec2VmProvisioner::new(db, cfg)?))
+        }
+        other => anyhow::bail!("unknown BP_VM_PROVISIONER {other:?} (expected mock or ec2)"),
+    }
+}

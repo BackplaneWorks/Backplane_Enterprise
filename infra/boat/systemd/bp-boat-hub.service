@@ -1,0 +1,36 @@
+[Unit]
+Description=Backplane Enterprise Remote Hub Service
+After=network-online.target
+Wants=network-online.target
+Before=bp-boat-relay-agent.service
+
+[Service]
+Type=simple
+User=boat
+Group=boat
+RuntimeDirectory=backplane-boat
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
+Environment=HOME=/var/lib/backplane
+Environment=BOAT_HOME=/var/lib/backplane/home
+Environment=BOAT_PORT=3798
+EnvironmentFile=-/etc/backplane-boat/config.env
+EnvironmentFile=-/var/lib/backplane/home/secrets/api.env
+ExecStart=/usr/local/bin/backplane-hub --home ${BOAT_HOME} --port ${BOAT_PORT} --host 127.0.0.1 --no-tailscale --foreground
+Restart=always
+RestartSec=3
+
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/backplane /run/backplane-boat
+ReadOnlyPaths=/etc/backplane-boat
+
+[Install]
+WantedBy=multi-user.target
