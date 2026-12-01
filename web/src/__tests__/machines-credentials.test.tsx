@@ -50,7 +50,7 @@ const secret = (id: string, name: string, scope: string) => ({
 });
 
 /** A live session whose grants change as the page gives and takes back. */
-function serve() {
+function serve(vmOver: Record<string, unknown> = {}) {
   const writes: Write[] = [];
   let given = [
     {
@@ -68,7 +68,7 @@ function serve() {
   ];
   const routes: Record<string, () => unknown> = {
     '/v1/me': () => me,
-    '/v1/vms': () => [vm],
+    '/v1/vms': () => [{ ...vm, ...vmOver }],
     '/v1/vault/secrets': () => [secret('s-claude', 'claude-code-oauth-token', 'user'), secret('s-gh', 'gh-token', 'user'), secret('s-dk', 'digikey-api-key', 'org')],
     [`/v1/vms/${VM}/secrets`]: () => given,
     '/v1/push/status': () => ({ configured: false, mode: 'off' }),
@@ -133,10 +133,26 @@ describe('credentials on a remote hub', () => {
     await waitFor(() => expect(screen.getByText('GH_TOKEN')).toBeInTheDocument());
     expect(screen.getByText('pending')).toBeInTheDocument();
     expect(writes).toEqual([{ method: 'PUT', path: `/v1/vms/${VM}/secrets/s-gh` }]);
+    expect(screen.queryByRole('note')).not.toBeInTheDocument(); // the hub is running: it arrives by itself
 
     fireEvent.click(screen.getByRole('button', { name: 'Take back claude-code-oauth-token' }));
     await waitFor(() => expect(screen.queryByText('CLAUDE_CODE_OAUTH_TOKEN')).not.toBeInTheDocument());
     expect(writes[1]).toEqual({ method: 'DELETE', path: `/v1/vms/${VM}/secrets/s-claude` });
+  });
+
+  it('says when a pending credential waits on a stopped remote hub, and not otherwise', async () => {
+    serve({ tunnelState: 'stopped', state: 'stopped' });
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Credentials' }));
+    await waitFor(() => expect(screen.getByText('CLAUDE_CODE_OAUTH_TOKEN')).toBeInTheDocument());
+    // Everything delivered: nothing to say.
+    expect(screen.queryByRole('note')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Secret to give pat-hub'), { target: { value: 's-gh' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Give' }));
+    await waitFor(() => expect(screen.getByText('pending')).toBeInTheDocument());
+    expect(screen.getByRole('note')).toHaveTextContent('pat-hub is stopped: pending credentials arrive when it next runs.');
   });
 
   it('tells a desktop how to connect without copying a token or editing a file', async () => {

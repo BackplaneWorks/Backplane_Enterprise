@@ -36,7 +36,7 @@ const CREDENTIAL: Record<VmCredential['status'], { tone: Tone; label: string; hi
 };
 
 /** The credentials one remote hub was given from the vault: give, see whether they arrived, take back. */
-const VmCredentials: React.FC<{ vmId: string; vmName: string }> = ({ vmId, vmName }) => {
+const VmCredentials: React.FC<{ vmId: string; vmName: string; running: boolean }> = ({ vmId, vmName, running }) => {
   const { notify, recordAudit } = useSession();
   const ws = useWorkspaceApi();
   const load = useLoad(async () => {
@@ -90,6 +90,11 @@ const VmCredentials: React.FC<{ vmId: string; vmName: string }> = ({ vmId, vmNam
         Agents on this remote hub get each one as an environment variable. Values stay encrypted in the vault and are
         fetched only by this machine. Changing a secret in the vault updates it here.
       </span>
+      {!running && given.some((c) => c.status === 'pending') && (
+        <span className="field-hint" role="note">
+          {vmName} is stopped: pending credentials arrive when it next runs. Wake it to deliver them now.
+        </span>
+      )}
       {/* Rows, not a nested table: a table inside a detail row inherits the detail row's cell rules. */}
       {given.length > 0 && (
         <ul className="ws-cred-list" aria-label={`Credentials on ${vmName}`}>
@@ -449,7 +454,7 @@ export const MachinesSection: React.FC = () => {
                       {credsFor === vm.id && (
                         <tr className="ws-detail">
                           <td colSpan={5}>
-                            <VmCredentials vmId={vm.id} vmName={vm.name} />
+                            <VmCredentials vmId={vm.id} vmName={vm.name} running={vm.tunnelState !== 'stopped'} />
                           </td>
                         </tr>
                       )}
