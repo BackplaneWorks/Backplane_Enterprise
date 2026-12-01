@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -631,8 +631,9 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
     expect(SESSION_COOKIE, 'BP_SESSION_COOKIE must be set').toBeTruthy();
 
     const vmName = `ui-vm-${Date.now()}`;
-    const secName = `ui_cred_${Date.now()}`;
-    const secVal = `sk-ui-never-leak-${Date.now()}`;
+    // Use a unique provider-recognized secret name only if none collides; anthropic_api_key -> ANTHROPIC_API_KEY
+    const secName = 'anthropic_api_key';
+    const secVal = `sk-ant-ui-never-leak-${Date.now()}`;
 
     const createVm = await apiFetch('/v1/vms', {
       token: ADMIN_TOKEN,
@@ -645,7 +646,7 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
     const createSec = await apiFetch('/v1/vault/secrets', {
       token: ADMIN_TOKEN,
       method: 'POST',
-      body: { scope: 'user', name: secName, value: secVal, description: 'Browser E2E credential' },
+      body: { scope: 'user', name: secName, value: secVal, description: 'Browser E2E provider key' },
     });
     expect(createSec.status).toBe(201);
     const secId = createSec.json.id;
@@ -678,23 +679,27 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
         }
       });
 
-      // 1. Admin -> Remote VMs tab (zero "Boat" copy, zero overflow)
+      // 1. Admin -> Remote VMs tab (zero "Boat" copy, zero overflow, live Wake VM button)
       await page.goto(`${BASE_URL}/#/admin`, { waitUntil: 'networkidle' });
       await expect(page.getByRole('heading', { name: 'Admin' })).toBeVisible();
       await page.getByRole('tab', { name: 'Remote VMs', exact: true }).click();
       await expect(page.getByRole('heading', { name: 'Managed VM fleet' })).toBeVisible();
-      await expect(page.getByText(vmName)).toBeVisible();
+      const adminVmRow = page.locator('tr', { hasText: vmName }).first();
+      await expect(adminVmRow).toBeVisible();
+      await adminVmRow.getByRole('button', { name: 'Wake VM' }).click();
+      await expect(page.getByText(`Wake requested for ${vmName}.`)).toBeVisible();
       const adminText = await page.locator('body').innerText();
-      expect(adminText).not.toMatch(/\bBoat\b/);
+      expect(adminText).not.toMatch(/\bBoats?\b/i);
       const adminScroll = await page.evaluate(() => ({
         sw: document.documentElement.scrollWidth,
         iw: window.innerWidth,
       }));
       expect(adminScroll.sw).toBeLessThanOrEqual(adminScroll.iw + 2);
 
-      // 2. Workspace -> Machines (Credentials panel + zero "Boat" copy)
+      // 2. Workspace -> Machines (Connect instructions + Credentials UI + real vm-secrets-sync CLI)
       await page.goto(`${BASE_URL}/#/workspace/machines`, { waitUntil: 'networkidle' });
-      await expect(page.getByText(vmName)).toBeVisible();
+      const wsVmRow = page.locator('tr', { hasText: vmName }).first();
+      await expect(wsVmRow).toBeVisible();
       const wsText = await page.locator('body').innerText();
       expect(wsText).not.toMatch(/\bBoats?\b/i);
       const wsScroll = await page.evaluate(() => ({
@@ -703,15 +708,21 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
       }));
       expect(wsScroll.sw).toBeLessThanOrEqual(wsScroll.iw + 2);
 
-      const vmRow = page.locator('tr', { hasText: vmName }).first();
-      const credBtn = vmRow.getByRole('button', { name: 'Credentials' });
+      // Verify Connect instructions use login + connect (never legacy token-file bridge flags).
+      await wsVmRow.getByRole('button', { name: 'Connect' }).click();
+      const connectCode = await page.locator('pre.code').first().innerText();
+      expect(connectCode).toContain('bp-ent-relay login --url ');
+      expect(connectCode).toContain('bp-ent-relay connect');
+      expect(connectCode).not.toMatch(/--token-file|desktop-bridge|\bBoats?\b/i);
+
+      // Open Credentials panel and give anthropic_api_key from Vault.
+      const credBtn = wsVmRow.getByRole('button', { name: 'Credentials' });
       await expect(credBtn).toBeVisible();
       await credBtn.click();
       const selectEl = page.getByLabel(`Secret to give ${vmName}`);
       await expect(selectEl).toBeVisible();
       await selectEl.selectOption(secId);
-      const giveBtn = page.getByRole('button', { name: 'Give', exact: true });
-      await giveBtn.click();
+      await page.getByRole('button', { name: 'Give', exact: true }).click();
 
       const credList = page.getByRole('list', { name: `Credentials on ${vmName}` });
       await expect(credList.getByText('pending')).toBeVisible();
@@ -726,13 +737,17 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
       // Plaintext secret MUST NEVER appear anywhere in the DOM!
       expect(await page.content()).not.toContain(secVal);
 
-      // Wake + enroll VM and sync via mTLS so UI transitions to "delivered".
-      expect((await apiFetch(`/v1/vms/${vmId}/wake`, { token: ADMIN_TOKEN, method: 'POST' })).status).toBe(200);
+      // Enroll VM and run REAL `bp-ent-relay vm-secrets-sync` CLI (strict childEnv, zero server env).
       const enr = await apiFetch(`/v1/vms/${vmId}/enroll`, { token: ADMIN_TOKEN, method: 'POST' });
       expect(enr.status).toBe(200);
       const certDir = path.join(tmpDir, 'certs');
-      const agentHome = path.join(tmpDir, 'home');
+      const vmHome = path.join(tmpDir, 'vm-home');
+      const agentHome = path.join(tmpDir, 'agent-home');
+      fs.mkdirSync(vmHome, { recursive: true, mode: 0o700 });
       fs.mkdirSync(agentHome, { recursive: true, mode: 0o700 });
+      const providerEnv = path.join(vmHome, 'secrets', 'provider.env');
+      const appliedStamp = path.join(vmHome, 'secrets', 'provider.applied');
+
       execFileSync('bash', [AGENT_SCRIPT, 'enroll'], {
         env: childEnv(agentHome, {
           CERT_DIR: certDir,
@@ -743,20 +758,66 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
         }),
         stdio: 'pipe',
       });
-      const pull = await mtlsJsonPost(`${MTLS_API_URL}/v1/relay/vm/secrets`, {
-        caPem: fs.readFileSync(path.join(certDir, 'ca.pem')),
-        certPem: fs.readFileSync(path.join(certDir, 'device.crt')),
-        keyPem: fs.readFileSync(path.join(certDir, 'device.key')),
-        body: { have: {} },
-      });
-      expect(pull.status).toBe(200);
-      expect(pull.json.secrets.some((s) => s.id === secId && s.value === secVal)).toBe(true);
 
+      const syncArgs = [
+        'vm-secrets-sync',
+        '--api-url', MTLS_API_URL,
+        '--ca-cert', path.join(certDir, 'ca.pem'),
+        '--client-cert', path.join(certDir, 'device.crt'),
+        '--client-key', path.join(certDir, 'device.key'),
+        '--home', vmHome,
+        '--provider-env', providerEnv,
+        '--applied-stamp', appliedStamp,
+        '--exit-on-provider-change',
+      ];
+      const sync1 = spawnSync(RELAY_BIN, syncArgs, {
+        env: childEnv(vmHome),
+        encoding: 'utf8',
+      });
+      expect(sync1.status, `vm-secrets-sync stderr: ${sync1.stderr}`).toBe(10);
+      expect(`${sync1.stdout}\n${sync1.stderr}`).not.toContain(secVal);
+
+      const apiEnvPath = path.join(vmHome, 'secrets', 'api.env');
+      expect(fs.statSync(apiEnvPath).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(providerEnv).mode & 0o777).toBe(0o600);
+      expect(fs.readFileSync(apiEnvPath, 'utf8')).toContain(`ANTHROPIC_API_KEY='${secVal}'`);
+      expect(fs.readFileSync(providerEnv, 'utf8')).toContain(`ANTHROPIC_API_KEY='${secVal}'`);
+
+      // Acknowledge applied digest; subsequent sync should exit 0 (no restart needed).
+      const ack1 = spawnSync(
+        RELAY_BIN,
+        ['vm-secrets-applied', '--provider-env', providerEnv, '--applied-stamp', appliedStamp],
+        { env: childEnv(vmHome), encoding: 'utf8' },
+      );
+      expect(ack1.status).toBe(0);
+      const sync2 = spawnSync(RELAY_BIN, syncArgs, { env: childEnv(vmHome), encoding: 'utf8' });
+      expect(sync2.status).toBe(0);
+
+      // Reload UI: status must transition to "delivered", then take back via browser and verify disk removal.
       await page.reload({ waitUntil: 'networkidle' });
       await page.locator('tr', { hasText: vmName }).first().getByRole('button', { name: 'Credentials' }).click();
-      await expect(page.getByRole('list', { name: `Credentials on ${vmName}` }).getByText('delivered')).toBeVisible();
-      await page.getByRole('list', { name: `Credentials on ${vmName}` }).getByRole('button', { name: `Take back ${secName}` }).click();
-      await expect(page.getByRole('list', { name: `Credentials on ${vmName}` }).getByRole('button', { name: `Take back ${secName}` })).toHaveCount(0);
+      const credList2 = page.getByRole('list', { name: `Credentials on ${vmName}` });
+      await expect(credList2.getByText('delivered')).toBeVisible();
+      await credList2.getByRole('button', { name: `Take back ${secName}` }).click();
+      await expect(credList2.getByRole('button', { name: `Take back ${secName}` })).toHaveCount(0);
+
+      const syncRevoke = spawnSync(RELAY_BIN, syncArgs, { env: childEnv(vmHome), encoding: 'utf8' });
+      expect(syncRevoke.status).toBe(10);
+      expect(!fs.existsSync(apiEnvPath) || !fs.readFileSync(apiEnvPath, 'utf8').includes('ANTHROPIC_API_KEY')).toBe(true);
+      expect(!fs.existsSync(providerEnv) || !fs.readFileSync(providerEnv, 'utf8').includes('ANTHROPIC_API_KEY')).toBe(true);
+      const ack2 = spawnSync(
+        RELAY_BIN,
+        ['vm-secrets-applied', '--provider-env', providerEnv, '--applied-stamp', appliedStamp],
+        { env: childEnv(vmHome), encoding: 'utf8' },
+      );
+      expect(ack2.status).toBe(0);
+
+      // 3. Admin -> KMS & Audit Log: verify chain & confirm plaintext secret never leaked into Audit Log UI.
+      await page.goto(`${BASE_URL}/#/admin`, { waitUntil: 'networkidle' });
+      await page.getByRole('tab', { name: 'KMS & Audit Log', exact: true }).click();
+      await page.getByRole('button', { name: 'Verify Chain' }).click();
+      await expect(page.getByText(/chain verified · \d+ entries/i)).toBeVisible();
+      expect(await page.content()).not.toContain(secVal);
 
       expect(pageErrors).toEqual([]);
       expect(httpFailures).toEqual([]);
