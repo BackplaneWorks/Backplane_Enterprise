@@ -137,6 +137,8 @@ def mode(path):
 
 
 def cleanup():
+    for s_ in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s_, signal.SIG_IGN)   # nothing may cut the cleanup short, however this run ended
     # Ask all, then wait for each to be really gone (killed if it must be): a hub still
     # writing would put the folder back after it is removed below.
     live = [p for p in reversed(procs) if p.poll() is None]
