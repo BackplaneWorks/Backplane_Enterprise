@@ -15,7 +15,7 @@
 //! - The only member closes the workspace with them: tenant status `deleted`,
 //!   slug released, every background job stops seeing it, and the operator
 //!   purge (`bp_purge_deleted_tenants`) removes it entirely later. It is
-//!   refused while a paid subscription is live or a Boat is running, so
+//!   refused while a paid subscription is live or a remote hub is running, so
 //!   nothing keeps billing a workspace nobody can sign in to.
 //!
 //! Both answer to a browser session or a full-scope user token (the desktop
@@ -358,7 +358,7 @@ async fn ensure_nothing_billing(tx: &mut Tx, p: &Principal) -> Result<()> {
             .fetch_one(&mut **tx)
             .await?;
         if running {
-            return Err(Error::conflict("stop your Boats first, then delete your account"));
+            return Err(Error::conflict("stop your remote hubs first, then delete your account"));
         }
     }
     Ok(())
