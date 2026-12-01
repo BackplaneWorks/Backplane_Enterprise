@@ -146,17 +146,84 @@ async function walkOidcRedirects(startUrl, caPem, persona) {
   throw new Error('too many OIDC redirects');
 }
 
-function connectHubWs(port, token) {
+/** Minimal CBOR reader (the hub's app socket speaks CBOR with plain string keys); tags are unwrapped. */
+function cborDecode(buf) {
+  let i = 0;
+  const arg = (info) => {
+    if (info < 24) return info;
+    if (info === 24) return buf[i++];
+    if (info === 25) { const v = buf.readUInt16BE(i); i += 2; return v; }
+    if (info === 26) { const v = buf.readUInt32BE(i); i += 4; return v; }
+    if (info === 27) { const v = Number(buf.readBigUInt64BE(i)); i += 8; return v; }
+    if (info === 31) return -1;
+    throw new Error('cbor: bad length');
+  };
+  const item = () => {
+    const b = buf[i++];
+    const major = b >> 5;
+    const info = b & 31;
+    if (major === 7) {
+      if (info === 20) return false;
+      if (info === 21) return true;
+      if (info === 22 || info === 23) return null;
+      if (info === 25) { i += 2; return 0; }
+      if (info === 26) { const v = buf.readFloatBE(i); i += 4; return v; }
+      if (info === 27) { const v = buf.readDoubleBE(i); i += 8; return v; }
+      if (info === 31) return cborDecode.BREAK;
+      return arg(info);
+    }
+    const n = arg(info);
+    if (major === 0) return n;
+    if (major === 1) return -1 - n;
+    if (major === 2 || major === 3) {
+      let out;
+      if (n < 0) {
+        const parts = [];
+        for (let x = item(); x !== cborDecode.BREAK; x = item()) parts.push(Buffer.isBuffer(x) ? x : Buffer.from(x));
+        out = Buffer.concat(parts);
+      } else {
+        out = buf.subarray(i, i + n);
+        i += n;
+      }
+      return major === 3 ? out.toString('utf8') : out;
+    }
+    if (major === 4) {
+      const arr = [];
+      if (n < 0) for (let x = item(); x !== cborDecode.BREAK; x = item()) arr.push(x);
+      else for (let k = 0; k < n; k++) arr.push(item());
+      return arr;
+    }
+    if (major === 5) {
+      const obj = {};
+      if (n < 0) for (let k = item(); k !== cborDecode.BREAK; k = item()) obj[String(k)] = item();
+      else for (let k = 0; k < n; k++) { const key = item(); obj[String(key)] = item(); }
+      return obj;
+    }
+    return item(); // major 6: a tag, keep its content
+  };
+  return item();
+}
+cborDecode.BREAK = Symbol('break');
+
+function connectHubWs(port, token, query = 'data=1&enc=json&') {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?data=1&enc=json&token=${token}`);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?${query}token=${token}`);
+    ws.binaryType = 'arraybuffer';
     const waiters = new Map();
     const pushes = [];
     let nextId = 1;
     ws.addEventListener('message', (ev) => {
-      const data =
-        typeof ev.data === 'string'
-          ? JSON.parse(ev.data)
-          : JSON.parse(Buffer.from(ev.data).toString('utf8'));
+      let data;
+      try {
+        if (typeof ev.data === 'string') data = JSON.parse(ev.data);
+        else {
+          const buf = Buffer.from(ev.data);
+          data = buf[0] === 0x7b ? JSON.parse(buf.toString('utf8')) : cborDecode(buf);
+        }
+      } catch {
+        return;
+      }
+      if (!data || typeof data !== 'object') return;
       if (data.t === 'd') {
         pushes.push({ at: Date.now(), frame: data });
       } else if (data.t === 'reply' && data.id != null && waiters.has(data.id)) {
@@ -192,6 +259,53 @@ function connectHubWs(port, token) {
     ws.addEventListener('error', (err) =>
       reject(err instanceof Error ? err : new Error(err?.message || `WebSocket error on 127.0.0.1:${port}`))
     );
+  });
+}
+
+/**
+ * Follows `hub.info` on the hub's own socket (what every client renders from): the snapshot sent on connect, then each
+ * change. `get(key)` is the latest value, parsed when it is JSON.
+ */
+function watchHubInfo(port, token) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`);
+    ws.binaryType = 'arraybuffer';
+    const info = new Map();
+    const raw = [];
+    const take = (v) => {
+      if (Array.isArray(v)) return v.forEach(take);
+      if (!v || typeof v !== 'object') return;
+      // info travels as a map of name -> text (names are words; the frame's own fields are numbers)
+      for (const [k, x] of Object.entries(v)) {
+        if (typeof x === 'string' && /^[a-z][a-z0-9_.-]*$/i.test(k)) {
+          info.set(k, x);
+          raw.push(x);
+        }
+      }
+      for (const x of Object.values(v)) if (x && typeof x === 'object') take(x);
+    };
+    ws.addEventListener('message', (ev) => {
+      if (typeof ev.data === 'string') return;
+      try {
+        take(cborDecode(Buffer.from(ev.data)));
+      } catch {}
+    });
+    ws.addEventListener('open', () =>
+      resolve({
+        raw,
+        get(key) {
+          const v = info.get(key);
+          if (v === undefined) return undefined;
+          try {
+            return JSON.parse(v);
+          } catch {
+            return v;
+          }
+        },
+        close: () => ws.close(),
+      })
+    );
+    ws.addEventListener('error', (e) => reject(e instanceof Error ? e : new Error('hub info socket failed')));
   });
 }
 
@@ -365,5 +479,5 @@ async function waitFor(what, fn, { timeoutMs = 30_000, everyMs = 200 } = {}) {
 
 export {
   getFreePort, isPortFree, scrub, parseEvents, rawRequest, waitForHttp, walkOidcRedirects, connectHubWs,
-  signalGroup, groupAlive, findOwnedRunPids, terminateProcs, startRecordingProxy, walkFiles, ownedProcesses, sleep, waitFor,
+  signalGroup, groupAlive, findOwnedRunPids, cborDecode, watchHubInfo, terminateProcs, startRecordingProxy, walkFiles, ownedProcesses, sleep, waitFor,
 };

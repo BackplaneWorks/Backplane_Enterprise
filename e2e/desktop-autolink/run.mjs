@@ -30,7 +30,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   getFreePort, scrub, rawRequest, waitForHttp, walkOidcRedirects, connectHubWs, signalGroup, groupAlive,
-  terminateProcs, startRecordingProxy, walkFiles, ownedProcesses, sleep, waitFor,
+  terminateProcs, startRecordingProxy, watchHubInfo, walkFiles, ownedProcesses, sleep, waitFor,
 } from './lib.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -346,19 +346,20 @@ async function withStack(label, serverFlag, body) {
           }
         );
         await waitForHttp(`http://127.0.0.1:${h.port}/healthz`);
-        h.ws = await connectHubWs(h.port, tok);
-        openWs.push(h.ws);
+        h.ws = await connectHubWs(h.port, tok); // data socket: machines.page, machines.page.act
+        h.info = await watchHubInfo(h.port, tok); // hub.info, as every client receives it
+        openWs.push(h.ws, h.info);
       };
       h.stop = async () => {
         try {
           h.ws?.close();
+          h.info?.close();
         } catch {}
         await stopProc(h.proc);
       };
       h.view = async () => {
-        const r = await h.ws.call('enterprise.view', {});
-        assert.equal(r.ok, true, `enterprise.view failed: ${JSON.stringify(r)}`);
-        return r.view;
+        // hub.info["enterprise"]: what the desktop app and web render from; `autolink` exists only with the flag on
+        return await waitFor(`${tag} hub.info enterprise`, () => h.info.get('enterprise'), { timeoutMs: 10_000 });
       };
       h.rows = async () => {
         const r = await h.ws.call('machines.page', {});
@@ -373,8 +374,8 @@ async function withStack(label, serverFlag, body) {
         const walk = await walkOidcRedirects(r.result.url, oidcCaPem, persona);
         assert.equal(walk.status, 200, `OIDC callback failed: ${walk.status} ${walk.body}`);
         await waitFor(`${tag} signed in as ${persona}`, async () => {
-          const v = await h.view();
-          return v.signedIn && v.email === persona;
+          const row = (await h.rows()).find((x) => x.label === 'Backplane Enterprise');
+          return row?.note?.includes(persona);
         });
         const credPath = path.join(home, 'secrets/enterprise.json');
         assert.equal(fs.statSync(credPath).mode & 0o777, 0o600);
@@ -389,7 +390,7 @@ async function withStack(label, serverFlag, body) {
     };
 
     const ctx = {
-      label, rand, tmpDir, origin, direct, mtlsPort, sql, call, tokens, userId, proxy, newHub, secrets, procs,
+      label, rand, tmpDir, origin, direct, mtlsPort, sql, call, tokens, userId, proxy, newHub, secrets, procs, spawnLogged, stopProc,
       restartApi: async () => {
         await stopProc(apiProc);
         await startApi();
@@ -452,6 +453,10 @@ async function assertInert(ctx, hub, since, what) {
 
 async function phaseOff() {
   assert(!hasMark(HUB_BIN), `BP_HUB_BIN (${HUB_BIN}) carries the auto-link mark: it is not a default build`);
+  // the supervisor is the only hub code that names the relay's link subcommands
+  for (const s of ['desktop-link', 'desktop-unlink']) {
+    assert(!fs.readFileSync(HUB_BIN).includes(Buffer.from(s)), `the default hub build contains "${s}": auto-link code is compiled in`);
+  }
   ok('default hub build does not contain the auto-link code (mark absent)');
   if (HUB_BIN_AUTOLINK) {
     assert(hasMark(HUB_BIN_AUTOLINK), 'BP_HUB_BIN_AUTOLINK lacks the mark: it was built without --features enterprise-autolink');
@@ -570,7 +575,7 @@ async function phaseOn() {
     const argv = lp[0].argv.join(' ');
     assert(!argv.includes(hub.bearer) && !/bpe_[a-z]+_/.test(argv) && !argv.includes(deviceId), 'no token or device id on the link process argv');
     assert(argv.includes('--token-file'), 'the link process reads the bearer from a file');
-    const surface = JSON.stringify([await hub.view(), await hub.rows(), hub.ws.pushes]);
+    const surface = JSON.stringify([await hub.view(), await hub.rows(), hub.ws.pushes, hub.info.raw]);
     assert(!surface.includes('bpe_') && !surface.includes(deviceId) && !surface.includes('PRIVATE KEY'), 'hub views and pushes carry no token, device id or key');
     ok('key material 0600 in a 0700 dir; argv, enterprise view, machines.page and WS pushes are free of tokens, device id and keys');
 
@@ -579,8 +584,9 @@ async function phaseOn() {
     for (const who of ['lib', 'admin', 'globex']) {
       const st = await upgradeStatus(connectUrl, tokens[who]);
       assert.equal(st, 404, `${who} opening the relay to the engineer's desktop: HTTP ${st}`);
+      if (who === 'admin') continue; // an org admin may unlink (that is all they may do): exercised below on the second desktop
       const un = await call('POST', `/v1/machines/desktop/${a1.machineId}/unlink`, tokens[who], {});
-      if (who !== 'admin') assert.equal(un.status, 404, `${who} unlinking the engineer's desktop: ${un.status}`);
+      assert.equal(un.status, 404, `${who} unlinking the engineer's desktop: ${un.status}`);
     }
     assert.deepEqual(await myMachines(tokens.lib), [], 'another member does not see the machine');
     assert.deepEqual(await myMachines(tokens.globex), [], 'another tenant does not see the machine');
@@ -602,6 +608,48 @@ async function phaseOn() {
     assert.equal((await call('POST', '/v1/machines/desktop/link', '', { deviceId, name: 'x', csrPem: csr })).status, 401);
     await online(a1.machineId);
     ok('other member, org admin and other tenant get 404 on the relay; no rebind of the device id; cloud-VM operations and malformed bodies refused; unauthenticated 401');
+
+    // --- the relay carries bytes only: reaching the desktop over the link earns no trust on the hub ---
+    const ownerTokFile = path.join(ctx.tmpDir, 'owner-token');
+    fs.writeFileSync(ownerTokFile, tokens.eng, { mode: 0o600 });
+    const doorPort = await getFreePort();
+    const bridge = ctx.spawnLogged('owner-bridge', RELAY_BIN, [
+      'desktop-bridge', '--api-url', ctx.direct, '--vm-id', a1.machineId, '--token-file', ownerTokFile,
+      '--local-hub', 'http://127.0.0.1:9', '--peer-listen', `127.0.0.1:${doorPort}`,
+    ], { PATH: process.env.PATH, HOME: ctx.tmpDir });
+    const door = `http://127.0.0.1:${doorPort}`;
+    await waitForHttp(`${door}/hello`, { timeoutMs: 30_000 }); // the owner does reach their own desktop through Enterprise
+    for (const [what, target, tok] of [
+      ['the app socket without a token', `${door}/ws`, ''],
+      ['the app socket with a wrong token', `${door}/ws?token=${crypto.randomBytes(20).toString('hex')}`, ''],
+      ['the app socket with the Enterprise bearer as its token', `${door}/ws?token=${encodeURIComponent(tokens.eng)}`, tokens.eng],
+      ['the data socket without a token', `${door}/ws?data=1&enc=json`, ''],
+    ]) {
+      const u = new URL(target);
+      const st = await new Promise((resolve, reject) => {
+        const req = http.request({
+          hostname: u.hostname, port: u.port, path: u.pathname + u.search,
+          headers: {
+            Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
+            'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'),
+            ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+          },
+        });
+        req.on('upgrade', (res, sock) => { sock.destroy(); resolve(101); });
+        req.on('response', (res) => { res.resume(); resolve(res.statusCode || 0); });
+        req.on('error', reject);
+        req.end();
+      });
+      assert.notEqual(st, 101, `over the link, ${what} was accepted by the desktop hub`);
+    }
+    for (const p of ['/api/threads', '/token', '/files', '/secrets/enterprise.json']) {
+      const res = await rawRequest('GET', `${door}${p}`);
+      assert(res.status >= 400, `over the link, GET ${p} answered ${res.status}`);
+      assert(!res.body.includes(hub.tok) && !res.body.includes('bpe_'), `over the link, GET ${p} disclosed a token`);
+    }
+    await ctx.stopProc(bridge);
+    await online(a1.machineId);
+    ok('over the link the owner reaches /hello only: sockets without the hub\'s own pairing are refused, the Enterprise bearer opens nothing');
 
     // --- restart: same machine, no duplicates, no person ---
     await hub.stop();
@@ -653,7 +701,8 @@ async function phaseOn() {
     const a3 = await connected();
     await online(a3.machineId);
     assert.deepEqual(liveRows(), [a3.machineId]);
-    assert.equal(fs.readFileSync(path.join(stateDir, 'device-id'), 'utf8').trim(), deviceId, 'the device id survives an unlink');
+    assert.notEqual(a3.machineId, a1.machineId, 'an unlinked machine is never revived: signing in again makes a new one');
+    assert.equal((await myMachines(tokens.eng)).length, 1);
     ok('signing in again re-links with no other step');
 
     // --- a second desktop of the same person, and another person's desktop, stay separate ---
@@ -665,8 +714,20 @@ async function phaseOn() {
     assert.equal(sql(`SELECT assigned_user_id FROM boat_vms WHERE id = '${b1.machineId}';`), ctx.userId('lib@acme.test'));
     assert.equal(await upgradeStatus(`${ctx.direct}/v1/relay/desktop/connect/${b1.machineId}`, tokens.eng), 404, "the engineer cannot reach the librarian's desktop");
     assert.equal((await myMachines(tokens.eng)).length, 1);
-    await hubB.stop();
     ok('two people, two desktops: separate rows, each invisible and unreachable to the other');
+
+    // --- an org admin unlinks someone's desktop: it stays unlinked (the hub must not quietly link itself back) ---
+    const tAdmin = Date.now();
+    const adminUnlink = await call('POST', `/v1/machines/desktop/${b1.machineId}/unlink`, tokens.admin, {});
+    assert(adminUnlink.status < 300, `org admin unlink: ${adminUnlink.status} ${adminUnlink.body}`);
+    await waitFor('the admin-unlinked machine is terminated', () => sql(`SELECT state FROM boat_vms WHERE id = '${b1.machineId}';`) === 'terminated');
+    await sleep(20_000);
+    const libLive = sql(`SELECT count(*) FROM boat_vms WHERE kind = 'desktop' AND state <> 'terminated' AND assigned_user_id = '${ctx.userId('lib@acme.test')}';`);
+    const bState = (await hubB.view()).autolink?.state;
+    assert.equal(libLive, '0', `20s after an admin unlink the desktop linked itself back (hub state "${bState}", ${ctx.proxy.count(AUTOLINK_PATH, tAdmin)} link calls)`);
+    assert.notEqual(bState, 'connected');
+    await hubB.stop();
+    ok(`org admin unlink sticks: no live row 20s later, hub shows "${bState}"`);
 
     // --- the server takes the session away: clean stop, no storm ---
     sql(`UPDATE auth_tokens SET revoked_at = now() WHERE user_id = '${engId}' AND revoked_at IS NULL;`);
