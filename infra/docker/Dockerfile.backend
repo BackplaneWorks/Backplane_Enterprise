@@ -17,6 +17,7 @@ WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY infra/boat/cloud-init ./infra/boat/cloud-init
 
 RUN cargo build --release --locked --bin "${BIN}" --bin bp-ent-relay --features "${FEATURES}" \
     && cp "/app/target/release/${BIN}" /usr/local/bin/bp-service \
