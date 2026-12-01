@@ -7,7 +7,7 @@ Encrypted ordering, order mail and Stripe billing for Backplane Enterprise.
 - **Order ledger.** `draft → quote_requested → pending_approval → ordered → in_fabrication → shipped → delivered`, plus `on_hold` and `cancelled`. One state machine (`src/status.rs`) decides every change; who is asking decides which steps are open.
 - **Encryption at rest.** Titles, line items, amounts, quotes, addresses, customer contacts, tracking, mail content, documents and OAuth refresh tokens are sealed with the tenant's key (`bp_ent_core` envelope encryption) before they reach PostgreSQL. Each blob is bound to its tenant, table, row and column.
 - **Mail.** Gmail API and Microsoft Graph connectors (OAuth code + PKCE). Inbound mail is reduced to bounded plain text and parsed by fixed rules into a status *proposal*.
-- **Stripe.** Seat subscription checkout, billing portal, order payment checkout, Boat VM usage meter events, and a signature-verified webhook.
+- **Stripe.** Seat subscription checkout, billing portal, order payment checkout, VM usage meter events, and a signature-verified webhook.
 
 ## Routes
 

@@ -8,8 +8,8 @@ unencrypted backup.
 
 | Script | What it does |
 |---|---|
-| `backup.sh` | `pg_dump` + Boat CA + MinIO objects + environment metadata → one encrypted archive → S3 / B2 |
-| `restore-verify.sh` | Fetches an archive, decrypts it, checks every file, restores the database into a throwaway Postgres with no network, checks the schema (migrations, forced RLS, row counts) and the Boat CA |
+| `backup.sh` | `pg_dump` + VM CA + MinIO objects + environment metadata → one encrypted archive → S3 / B2 |
+| `restore-verify.sh` | Fetches an archive, decrypts it, checks every file, restores the database into a throwaway Postgres with no network, checks the schema (migrations, forced RLS, row counts) and the VM CA |
 | `watchdog.sh` | `/readyz`, disk and inode use, unhealthy containers, backup freshness → syslog + webhook |
 
 ## One-time setup
