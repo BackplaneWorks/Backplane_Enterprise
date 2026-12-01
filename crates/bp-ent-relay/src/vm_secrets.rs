@@ -527,8 +527,9 @@ fn apply_push(home: &Path, wire: Option<WirePush>) -> anyhow::Result<Option<bool
 /// of it. Nothing is written and whatever was there stays.
 fn settle_push(home: &Path, wire: Option<WirePush>) -> anyhow::Result<Option<(bool, Option<String>)>> {
     if let Some(WirePush { url, token: Some(_), .. }) = &wire {
-        if let Err(e) = crate::login::check_url(url) {
-            return Ok(Some((false, Some(format!("{e:#}")))));
+        if crate::login::check_url(url).is_err() {
+            // A fixed text: the refused address (it could carry a credential) stays out of the journal.
+            return Ok(Some((false, Some("the control plane gave an address this hub does not accept".into()))));
         }
     }
     Ok(apply_push(home, wire)?.map(|changed| (changed, None)))
@@ -838,7 +839,10 @@ mod tests {
         assert!(apply_push(&home, bad()).is_err());
         // ...without failing the sync, and without touching what is there or leaving a record of ours.
         let (changed, why) = settle_push(&home, bad()).unwrap().unwrap();
-        assert!(!changed && why.unwrap().contains("https"));
+        let why = why.unwrap();
+        assert!(!changed && !why.contains("evil") && !why.contains("http"), "the refused address is not repeated: {why}");
+        let (_, why) = settle_push(&home, Some(WirePush { id, url: "https://u:hunter2@ent.example".into(), token: Some(Secret::new("bpe_v_x".into())) })).unwrap().unwrap();
+        assert!(!why.unwrap().contains("hunter2"));
         assert!(std::fs::read_to_string(&ent).unwrap().contains("bpe_u_mine") && !std::fs::read_to_string(&ent).unwrap().contains("bpe_v_x"));
         assert!(!home.join("secrets").join(PUSH_STATE_FILE).exists());
         assert_eq!(held_push(&home), None);
