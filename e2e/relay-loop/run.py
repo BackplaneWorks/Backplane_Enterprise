@@ -271,13 +271,21 @@ def main():
         def count(text, role="user"):
             return sum(1 for e in bots.log_of(vhome) if e.get("$") == "MessagePosted" and e.get("thread") == thb and e.get("role", "user") == role and e.get("text") == text)
 
+        # The stand-in agent answers with the last word of what it was asked ("... relay0 relay1 ..."), and every message here
+        # ends in a word of its own: an answer counts only when it is the answer to THIS message, on the remote hub and on
+        # the desktop (after the message there too). A real model's words cannot be told apart that way; order alone counts.
+        def own(text, answer):
+            return bool(o.vm_hub_env_file) or (answer or "").startswith(text.split()[-1] + "0")
+
         def answer_after(text):
             lg = bots.log_of(vhome); i = next((k for k, e in enumerate(lg) if e.get("$") == "MessagePosted" and e.get("text") == text), None)
-            return None if i is None else next((e for e in lg[i + 1:] if e.get("$") == "MessagePosted" and e.get("thread") == thb and e.get("role") == "assistant" and e.get("text")), None)
+            return None if i is None else next((e for e in lg[i + 1:] if e.get("$") == "MessagePosted" and e.get("thread") == thb and e.get("role") == "assistant" and own(text, e.get("text"))), None)
 
-        def mirrored(text):
-            try: return any(e.get("text") == text for e in (d.ok("thread.entries", {"thread": fth}).get("entries") or []))
+        def mirrored(answer, text):
+            try: es = d.ok("thread.entries", {"thread": fth}).get("entries") or []
             except Exception: return False
+            i = next((k for k, e in enumerate(es) if e.get("text") == text), None)
+            return i is not None and any(e.get("text") == answer for e in es[i + 1:])
 
         def say(n, text, msg, wait=240 if o.vm_hub_env_file else 90):
             """Write `text` on the desktop to the remote uberbot; True when it ran there once and the answer came back."""
@@ -285,7 +293,7 @@ def main():
             took = isinstance(r, dict) and r.get("ok") is True
             arrived = until(lambda: count(text) >= 1, wait)
             ans = until(lambda: answer_after(text), wait) if arrived else None
-            back = until(lambda: mirrored(ans["text"]), wait) if ans else None
+            back = until(lambda: mirrored(ans["text"], text), wait) if ans else None
             time.sleep(3)  # a second delivery, if one were coming, would be here by now
             check(f"{n} the desktop takes the message", took, json.dumps(r)[:200])
             check(f"{n} it reaches the remote uberbot exactly once", count(text) == 1, f"seen {count(text)} times")
@@ -348,15 +356,15 @@ def main():
         # 4 ---- the desktop bridge goes away and comes back
         stop("desktop-bridge", signal.SIGKILL)
         check("4 the door is closed while the bridge is down", http("GET", door_d + "/hello", timeout=3)[0] == 0)
-        r = rpc(A, "turn.start", {"thread": fth, "text": "written while the bridge was down", "msg": "m-loop-2"})
+        r = rpc(A, "turn.start", {"thread": fth, "text": "written with the bridge stopped", "msg": "m-loop-2"})
         check("4 the desktop still takes the message (held)", isinstance(r, dict) and r.get("ok") is True, json.dumps(r)[:200])
-        time.sleep(4); check("4 nothing reached the remote hub yet", count("written while the bridge was down") == 0)
+        time.sleep(4); check("4 nothing reached the remote hub yet", count("written with the bridge stopped") == 0)
         start_bridge()
-        got = until(lambda: count("written while the bridge was down") >= 1, 90)
-        ans = until(lambda: answer_after("written while the bridge was down"), 90)
+        got = until(lambda: count("written with the bridge stopped") >= 1, 90)
+        ans = until(lambda: answer_after("written with the bridge stopped"), 90)
         time.sleep(3)
-        check("4 it arrives by itself once the bridge is back, exactly once", bool(got) and count("written while the bridge was down") == 1, f"seen {count('written while the bridge was down')}")
-        check("4 and it is answered, and the answer is back", bool(ans) and bool(until(lambda: mirrored(ans["text"]), 90)))
+        check("4 it arrives by itself once the bridge is back, exactly once", bool(got) and count("written with the bridge stopped") == 1, f"seen {count('written with the bridge stopped')}")
+        check("4 and it is answered, and the answer is back", bool(ans) and bool(until(lambda: mirrored(ans["text"], "written with the bridge stopped"), 90)))
 
         # 5 ---- the control plane (the relay itself) restarts under both bridge ends
         if ext:
@@ -364,16 +372,16 @@ def main():
         else:
             stop("api")
             check("5 the tunnel is down with the relay", bool(until(lambda: http("GET", door_d + "/hello", timeout=3)[0] in (0, 502, 503, 504), 20)))
-            r = rpc(A, "turn.start", {"thread": fth, "text": "written while the relay was down", "msg": "m-loop-3"})
+            r = rpc(A, "turn.start", {"thread": fth, "text": "written without the relay", "msg": "m-loop-3"})
             check("5 the desktop still takes the message (held)", isinstance(r, dict) and r.get("ok") is True, json.dumps(r)[:200])
             time.sleep(5); start_api()
             t0 = time.time(); back = until(tunnel, 120)
             check("5 both bridge ends reconnect by themselves", bool(back), f"{time.time() - t0:.1f}s after the relay came back")
-            got = until(lambda: count("written while the relay was down") >= 1, 120)
-            ans = until(lambda: answer_after("written while the relay was down"), 90)
+            got = until(lambda: count("written without the relay") >= 1, 120)
+            ans = until(lambda: answer_after("written without the relay"), 90)
             time.sleep(3)
-            check("5 the held message arrives exactly once", bool(got) and count("written while the relay was down") == 1, f"seen {count('written while the relay was down')}; {time.time() - t0:.1f}s after the relay came back")
-            check("5 and it is answered, and the answer is back", bool(ans) and bool(until(lambda: mirrored(ans["text"]), 90)))
+            check("5 the held message arrives exactly once", bool(got) and count("written without the relay") == 1, f"seen {count('written without the relay')}; {time.time() - t0:.1f}s after the relay came back")
+            check("5 and it is answered, and the answer is back", bool(ans) and bool(until(lambda: mirrored(ans["text"], "written without the relay"), 90)))
 
             held_socket("5")
 
@@ -387,21 +395,21 @@ def main():
         ans = until(lambda: answer_after("written while the remote hub restarted"), 90)
         time.sleep(3)
         check("6 the held message arrives exactly once", bool(got) and count("written while the remote hub restarted") == 1, f"seen {count('written while the remote hub restarted')}")
-        check("6 nothing said before the restart was lost", all(count(t) == 1 for t in ("hello bub from the desktop", "written while the bridge was down") + (() if ext else ("written while the relay was down",))))
-        check("6 and it is answered, and the answer is back", bool(ans) and bool(until(lambda: mirrored(ans["text"]), 90)))
+        check("6 nothing said before the restart was lost", all(count(t) == 1 for t in ("hello bub from the desktop", "written with the bridge stopped") + (() if ext else ("written without the relay",))))
+        check("6 and it is answered, and the answer is back", bool(ans) and bool(until(lambda: mirrored(ans["text"], "written while the remote hub restarted"), 90)))
 
         # 7 ---- the VM's agent restarts
         stop("vm-agent", signal.SIGKILL)
-        r = rpc(A, "turn.start", {"thread": fth, "text": "written while the vm agent was down", "msg": "m-loop-5"})
+        r = rpc(A, "turn.start", {"thread": fth, "text": "written without the VM agent", "msg": "m-loop-5"})
         check("7 the desktop still takes the message (held)", isinstance(r, dict) and r.get("ok") is True, json.dumps(r)[:200])
         time.sleep(4); start_agent()
         t0 = time.time(); back = until(tunnel, 120)
         check("7 the tunnel is back by itself", bool(back), f"{time.time() - t0:.1f}s after the agent came back")
-        got = until(lambda: count("written while the vm agent was down") >= 1, 120)
-        ans = until(lambda: answer_after("written while the vm agent was down"), 90)
+        got = until(lambda: count("written without the VM agent") >= 1, 120)
+        ans = until(lambda: answer_after("written without the VM agent"), 90)
         time.sleep(3)
-        check("7 the held message arrives exactly once", bool(got) and count("written while the vm agent was down") == 1, f"seen {count('written while the vm agent was down')}; {time.time() - t0:.1f}s after the agent came back")
-        check("7 and it is answered, and the answer is back", bool(ans) and bool(until(lambda: mirrored(ans["text"]), 90)))
+        check("7 the held message arrives exactly once", bool(got) and count("written without the VM agent") == 1, f"seen {count('written without the VM agent')}; {time.time() - t0:.1f}s after the agent came back")
+        check("7 and it is answered, and the answer is back", bool(ans) and bool(until(lambda: mirrored(ans["text"], "written without the VM agent"), 90)))
 
         held_socket("7")
 
