@@ -46,7 +46,9 @@ AGENT = f"{ROOT}/infra/boat/agent/boat-relay-agent.sh"
 TMP = tempfile.mkdtemp(prefix="bp-creds-e2e.")
 os.chmod(TMP, 0o700)
 DB = "bp_creds_e2e_" + uuid.uuid4().hex[:10]
-APP_PW = secrets.token_hex(24)
+# The cluster-wide `bp_app` role is shared with every other suite on this
+# Postgres (the Rust testkit sets this same password): never change it.
+APP_PW = os.environ.get("BP_TEST_APP_PASSWORD", "bp_app_test")
 CANARIES = []  # every secret value used; none may leak
 procs = []
 passed = 0
@@ -73,7 +75,11 @@ def free_port():
 
 
 def psql(url, sql):
-    r = subprocess.run([PSQL, url, "-v", "ON_ERROR_STOP=1", "-qAt"], input=sql, text=True, capture_output=True)
+    # Connection details go through the environment, not argv.
+    pu = urllib.parse.urlparse(url)
+    env = {"PATH": os.environ.get("PATH", ""), "PGHOST": pu.hostname or "127.0.0.1", "PGPORT": str(pu.port or 5432), "PGUSER": urllib.parse.unquote(pu.username or "postgres"),
+           "PGPASSWORD": urllib.parse.unquote(pu.password or ""), "PGDATABASE": pu.path.lstrip("/") or "postgres"}
+    r = subprocess.run([PSQL, "-v", "ON_ERROR_STOP=1", "-qAt"], input=sql, text=True, capture_output=True, env=env)
     if r.returncode != 0:
         raise RuntimeError("psql failed: " + r.stderr[-400:])
     return r.stdout.strip()
@@ -87,7 +93,11 @@ API_PORT, MTLS_PORT = free_port(), free_port()
 ORIGIN = f"http://127.0.0.1:{API_PORT}"
 MTLS_API = f"https://127.0.0.1:{MTLS_PORT}"
 
-ENV = dict(os.environ)
+# Only the control plane gets the database, the KEK and its settings. The
+# desktop- and VM-side commands run with CLIENT_ENV: nothing of the server's.
+CLIENT_ENV = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
+CLIENT_ENV["DISPLAY"] = ""
+ENV = dict(CLIENT_ENV)
 ENV.update({
     "DATABASE_ADMIN_URL": ADMIN_DB, "DATABASE_URL": APP_DB, "BP_APP_DB_PASSWORD": APP_PW,
     "BP_PUBLIC_ORIGIN": ORIGIN, "BP_API_BASE_URL": ORIGIN, "BP_INSECURE_COOKIES": "1",
@@ -95,7 +105,6 @@ ENV.update({
     "BP_BOAT_CA_EPHEMERAL": "1", "BP_RELAY_MTLS_ADDR": f"127.0.0.1:{MTLS_PORT}", "BP_RELAY_MTLS_HOST": "localhost,127.0.0.1",
     "BP_BIND": f"127.0.0.1:{API_PORT}", "BP_HTTP_ALLOW_PRIVATE": "1", "BP_LOG_FORMAT": "text", "RUST_LOG": "debug", "DISPLAY": "",
 })
-ENV.pop("BACKPLANE_HOME", None)
 
 
 def api(method, path, token=None, body=None):
@@ -117,7 +126,8 @@ def api(method, path, token=None, body=None):
 
 
 def run(cmd, env=None, timeout=60, **kw):
-    return subprocess.run(cmd, env=env or ENV, capture_output=True, text=True, timeout=timeout, **kw)
+    """A desktop- or VM-side command (client environment unless told otherwise)."""
+    return subprocess.run(cmd, env=env or CLIENT_ENV, capture_output=True, text=True, timeout=timeout, **kw)
 
 
 def mode(path):
@@ -148,7 +158,7 @@ def enroll(vm_id, admin_tok, name):
     assert st == 200, f"enroll token {st} {r}"
     certs = os.path.join(TMP, name, "certs")
     os.makedirs(certs, mode=0o700)
-    e = dict(ENV, BOAT_CONFIG_FILE="/nonexistent", ENROLLMENT_TOKEN=r["enrollmentToken"], RELAY_API_URL=ORIGIN, VM_ID=vm_id,
+    e = dict(CLIENT_ENV, BOAT_CONFIG_FILE="/nonexistent", ENROLLMENT_TOKEN=r["enrollmentToken"], RELAY_API_URL=ORIGIN, VM_ID=vm_id,
              CERT_DIR=certs, RELAY_MTLS_URL=f"wss://127.0.0.1:{MTLS_PORT}/v1/relay/boat/connect")
     out = run(["bash", AGENT, "enroll"], env=e)
     assert out.returncode == 0, "agent enroll failed: " + out.stderr[-300:]
@@ -171,18 +181,17 @@ OUTPUTS = []
 
 def main():
     psql(ADMIN_PG, f"""SELECT pg_advisory_lock(7262696573656374);
-DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'bp_app') THEN CREATE ROLE bp_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; END IF; END $$;
-ALTER ROLE bp_app WITH LOGIN PASSWORD '{APP_PW}';
+DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'bp_app') THEN CREATE ROLE bp_app LOGIN PASSWORD '{APP_PW}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; END IF; END $$;
 SELECT pg_advisory_unlock(7262696573656374);
 CREATE DATABASE "{DB}";""")
     for args in (["migrate"], ["tenant", "create", "--name", "Acme Hardware", "--slug", "acme", "--admin-email", "admin@acme.test"]):
-        r = run([API] + args)
+        r = run([API] + args, env=ENV)
         assert r.returncode == 0, f"bp-ent-api {args[0]} failed: {r.stderr[-300:]}"
     psql(ADMIN_DB, """INSERT INTO users (id, tenant_id, email, name, role, status)
 SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES ('ann@acme.test'), ('bob@acme.test')) v(e) WHERE slug = 'acme';""")
     tok = {}
     for who in ("admin", "ann", "bob"):
-        r = run([API, "token", "issue", "--slug", "acme", "--email", f"{who}@acme.test", "--name", "e2e", "--ttl-days", "1", "--activate"])
+        r = run([API, "token", "issue", "--slug", "acme", "--email", f"{who}@acme.test", "--name", "e2e", "--ttl-days", "1", "--activate"], env=ENV)
         assert r.returncode == 0, "token issue failed"
         tok[who] = r.stdout.strip()
     log = open(os.path.join(TMP, "api.log"), "w")
@@ -203,7 +212,7 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     desk = os.path.join(TMP, "desktop-home")
     os.makedirs(desk)
     p = subprocess.Popen([RELAY, "login", "--url", ORIGIN, "--org", "acme", "--home", desk, "--no-browser", "--device-name", "E2E laptop"],
-                         env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                         env=CLIENT_ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     procs.append(p)
     link = None
     deadline = time.time() + 20
