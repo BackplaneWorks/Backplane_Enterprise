@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { api } from '../../api/endpoints';
-import type { PushDevice } from '../../api/workspace';
+import type { PushDevice, VaultSecret, VmCredential } from '../../api/workspace';
 import { Empty, Panel, Status, Tag, type Tone } from '../../components/ui';
 import { useSession } from '../../context/SessionContext';
 import { fmtTime } from '../../lib/format';
@@ -14,19 +14,163 @@ const TUNNEL: Record<BoatVm['tunnelState'], { tone: Tone; label: string }> = {
   stopped: { tone: 'idle', label: 'stopped' },
 };
 
-/** The command that links this workstation's Backplane to a Boat through the relay. */
-function bridgeCommand(origin: string, vmId: string): string {
+/**
+ * What to run on a workstation to reach a remote hub: sign in once in the
+ * browser (no token to copy, no file to edit), then connect.
+ */
+export function connectCommands(origin: string, orgSlug: string): string {
   return [
-    'bp-ent-relay desktop-bridge \\',
-    `  --api-url ${origin} \\`,
-    `  --vm-id ${vmId} \\`,
-    '  --token-file ~/.backplane-enterprise/user.token \\',
-    '  --local-hub http://127.0.0.1:3797 \\',
-    '  --peer-listen 127.0.0.1:3796',
+    `bp-ent-relay login --url ${origin} --org ${orgSlug} --home <your Backplane home>`,
+    'bp-ent-relay connect --home <your Backplane home>',
   ].join('\n');
 }
 
-/** Workspace → Machines: Boats, the desktop bridge that reaches them, and phones that get alerts. */
+const CREDENTIAL: Record<VmCredential['status'], { tone: Tone; label: string; hint: string }> = {
+  delivered: { tone: 'ok', label: 'delivered', hint: 'The remote hub holds the current value.' },
+  pending: { tone: 'warn', label: 'pending', hint: 'Arrives the next time the remote hub checks in (within a minute while it runs).' },
+  blocked: {
+    tone: 'bad',
+    label: 'not delivered',
+    hint: 'Whoever gave it can no longer use this remote hub or read this secret, or a personal secret of the same name takes its place.',
+  },
+};
+
+/** The credentials one remote hub was given from the vault: give, see whether they arrived, take back. */
+const VmCredentials: React.FC<{ vmId: string; vmName: string }> = ({ vmId, vmName }) => {
+  const { notify, recordAudit } = useSession();
+  const ws = useWorkspaceApi();
+  const load = useLoad(async () => {
+    const [given, vault] = await Promise.all([ws.listVmCredentials(vmId), ws.listSecrets()]);
+    return { given, vault };
+  }, 'Could not load the credentials');
+  const [pick, setPick] = useState('');
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const given = load.data?.given ?? [];
+  const available: VaultSecret[] = (load.data?.vault ?? []).filter((s) => !given.some((g) => g.secretId === s.id));
+
+  const give = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const secret = available.find((s) => s.id === pick);
+    if (!secret) return;
+    setBusy('give');
+    try {
+      await ws.grantVmCredential(vmId, secret.id);
+      recordAudit('vault.secret_granted_to_vm', `${secret.name} → ${vmName}`);
+      notify('success', `${vmName} can now use ${secret.name}.`);
+      setPick('');
+      await load.reload();
+    } catch (err) {
+      notify('error', errText(err, 'Could not give the credential'));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const takeBack = async (c: VmCredential) => {
+    setBusy(c.secretId);
+    try {
+      await ws.revokeVmCredential(vmId, c.secretId);
+      recordAudit('vault.secret_revoked_from_vm', `${c.name} ← ${vmName}`);
+      notify('success', `${c.name} taken back from ${vmName}. It is removed there at its next check-in.`);
+      await load.reload();
+    } catch (err) {
+      notify('error', errText(err, 'Could not take the credential back'));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (load.error) return <LoadError text={load.error} onRetry={() => void load.reload()} />;
+
+  return (
+    <div className="stack sm-gap">
+      <span className="field-cap">Credentials on {vmName}</span>
+      <span className="field-hint">
+        Agents on this remote hub get each one as an environment variable. Values stay encrypted in the vault and are
+        fetched only by this machine. Changing a secret in the vault updates it here.
+      </span>
+      {given.length > 0 && (
+        <table className="tbl">
+          <thead>
+            <tr>
+              <th>Secret</th>
+              <th>Available as</th>
+              <th>Status</th>
+              <th className="shrink" aria-label="Actions" />
+            </tr>
+          </thead>
+          <tbody>
+            {given.map((c) => {
+              const st = CREDENTIAL[c.status] ?? CREDENTIAL.pending;
+              return (
+                <tr key={c.secretId}>
+                  <td>
+                    <div className="cell-main mono">{c.name}</div>
+                    <div className="cell-sub">
+                      {c.scope === 'org' ? 'shared' : 'personal'}
+                      {c.grantedBy ? ` · given by ${c.grantedBy}` : ''}
+                    </div>
+                  </td>
+                  <td className="mono">{c.envName}</td>
+                  <td>
+                    <span title={st.hint}>
+                      <Status tone={st.tone}>{st.label}</Status>
+                    </span>
+                    {c.syncedAt && <div className="cell-sub mono">fetched {fmtTime(c.syncedAt)}</div>}
+                  </td>
+                  <td className="shrink">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={busy === c.secretId}
+                      onClick={() => void takeBack(c)}
+                    >
+                      Take back
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+      {!load.loading && given.length === 0 && (
+        <span className="faint">Nothing given yet: agents here cannot sign in to a model provider or use your API keys.</span>
+      )}
+      {available.length > 0 ? (
+        <form className="inset-form" onSubmit={(e) => void give(e)}>
+          <select
+            className="input"
+            aria-label={`Secret to give ${vmName}`}
+            value={pick}
+            onChange={(e) => setPick(e.target.value)}
+          >
+            <option value="">Choose a secret from the vault…</option>
+            {available.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name} ({s.scope === 'org' ? 'shared' : 'personal'})
+              </option>
+            ))}
+          </select>
+          <button type="submit" className="btn btn-primary btn-sm" disabled={!pick || busy === 'give'}>
+            Give
+          </button>
+        </form>
+      ) : (
+        !load.loading && (
+          <span className="field-hint">
+            {given.length > 0
+              ? 'Everything in your vault is already here.'
+              : 'Add a secret under Vault first (for example anthropic-api-key or gh-token), then give it here.'}
+          </span>
+        )
+      )}
+    </div>
+  );
+};
+
+/** Workspace → Machines: remote hubs, how a desktop reaches them, what they were given, and phones that get alerts. */
 export const MachinesSection: React.FC = () => {
   const { principal, sandboxMode, boatVms, setBoatVms, notify, recordAudit } = useSession();
   const ws = useWorkspaceApi();
@@ -39,6 +183,8 @@ export const MachinesSection: React.FC = () => {
   const [enrollment, setEnrollment] = useState<{ vmId: string; token: string } | null>(null);
   const [bridgeFor, setBridgeFor] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [credsFor, setCredsFor] = useState<string | null>(null);
+  const orgSlug = principal?.tenantSlug || '<your workspace>';
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,7 +199,7 @@ export const MachinesSection: React.FC = () => {
       setName('');
       setAdding(false);
     } catch (err) {
-      notify('error', errText(err, 'Could not create the Boat'));
+      notify('error', errText(err, 'Could not create the remote hub'));
     } finally {
       setBusy(null);
     }
@@ -67,7 +213,7 @@ export const MachinesSection: React.FC = () => {
           prev.map((v) => (v.id === vm.id ? { ...v, tunnelState: action === 'wake' ? 'connected_mtls' : 'stopped' } : v)),
         );
       } else {
-        // The server's answer is the truth: a woken Boat is `waking` until its tunnel dials in.
+        // The server's answer is the truth: a woken hub is `waking` until its tunnel dials in.
         const updated = action === 'wake' ? await api.wakeBoatVm(vm.id) : await api.stopBoatVm(vm.id);
         setBoatVms((prev) => prev.map((v) => (v.id === vm.id ? { ...v, ...updated } : v)));
       }
@@ -77,7 +223,7 @@ export const MachinesSection: React.FC = () => {
         action === 'wake' ? `Wake requested for ${vm.name}.` : `${vm.name} stopped.`,
       );
     } catch (err) {
-      notify('error', errText(err, `Could not ${action} the Boat`));
+      notify('error', errText(err, `Could not ${action} the remote hub`));
     } finally {
       setBusy(null);
     }
@@ -140,18 +286,18 @@ export const MachinesSection: React.FC = () => {
   return (
     <div className="stack lg-gap">
       <Panel
-        title="Boats"
+        title="Remote hubs"
         meta={boatVms.length || undefined}
         actions={
           canManage &&
           !adding && (
             <button type="button" className="btn btn-sm" onClick={() => setAdding(true)}>
-              New Boat
+              New remote hub
             </button>
           )
         }
       >
-        <div className="panel-note">Managed machines with KiCad and SolidCraft.</div>
+        <div className="panel-note">Managed machines with Backplane, KiCad and SolidCraft that keep working when your desktop is off.</div>
 
         {adding && (
           <form className="panel-foot inset-form" onSubmit={(e) => void handleCreate(e)}>
@@ -159,8 +305,8 @@ export const MachinesSection: React.FC = () => {
               className="input"
               required
               maxLength={80}
-              aria-label="Boat name"
-              placeholder="Boat name, e.g. layout-seat-2"
+              aria-label="Remote hub name"
+              placeholder="Name, e.g. layout-seat-2"
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
@@ -176,20 +322,20 @@ export const MachinesSection: React.FC = () => {
         {boatVms.length === 0 ? (
           !adding && (
             <Empty
-              title={canManage ? 'No Boats yet' : 'No Boat assigned'}
+              title={canManage ? 'No remote hubs yet' : 'No remote hub assigned'}
               icon="vm"
               variant="compact"
               actions={
                 canManage && (
                   <button type="button" className="btn btn-primary btn-sm" onClick={() => setAdding(true)}>
-                    New Boat
+                    New remote hub
                   </button>
                 )
               }
             >
               {canManage
-                ? 'Create a Boat and enroll it with a single-use token.'
-                : 'Ask an admin to assign a Boat to you.'}
+                ? 'Create a remote hub and enroll it with a single-use token.'
+                : 'Ask an admin to assign a remote hub to you.'}
             </Empty>
           )
         ) : (
@@ -197,7 +343,7 @@ export const MachinesSection: React.FC = () => {
             <table className="tbl">
               <thead>
                 <tr>
-                  <th>Boat</th>
+                  <th>Remote hub</th>
                   <th>Tunnel</th>
                   <th>Runtime</th>
                   <th>Assigned to</th>
@@ -257,6 +403,14 @@ export const MachinesSection: React.FC = () => {
                             >
                               Connect
                             </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              aria-expanded={credsFor === vm.id}
+                              onClick={() => setCredsFor(credsFor === vm.id ? null : vm.id)}
+                            >
+                              Credentials
+                            </button>
                             {canManage && (
                               <button
                                 type="button"
@@ -287,20 +441,28 @@ export const MachinesSection: React.FC = () => {
                           <td colSpan={5}>
                             <div className="stack sm-gap">
                               <div className="between">
-                                <span className="field-cap">Link your desktop app to {vm.name}</span>
+                                <span className="field-cap">Connect your desktop to {vm.name}</span>
                                 <button
                                   type="button"
                                   className="btn btn-sm"
-                                  onClick={() => void copyText(bridgeCommand(origin, vm.id)).then((ok) => setCopied(ok))}
+                                  onClick={() => void copyText(connectCommands(origin, orgSlug)).then((ok) => setCopied(ok))}
                                 >
-                                  {copied ? 'Copied' : 'Copy command'}
+                                  {copied ? 'Copied' : 'Copy commands'}
                                 </button>
                               </div>
-                              <pre className="code">{bridgeCommand(origin, vm.id)}</pre>
+                              <pre className="code">{connectCommands(origin, orgSlug)}</pre>
                               <span className="field-hint">
-                                Run on your workstation with a token from Access tokens.
+                                Run on your workstation. The first opens your browser to sign in (nothing to copy or
+                                edit); the second reaches {vm.name} through this server, with no VPN or open ports.
                               </span>
                             </div>
+                          </td>
+                        </tr>
+                      )}
+                      {credsFor === vm.id && (
+                        <tr className="ws-detail">
+                          <td colSpan={5}>
+                            <VmCredentials vmId={vm.id} vmName={vm.name} />
                           </td>
                         </tr>
                       )}

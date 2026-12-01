@@ -11,6 +11,7 @@ import type {
   SettingsSnapshot,
   SettingsSnapshotFull,
   VaultSecret,
+  VmCredential,
   workspaceApi,
 } from '../api/workspace';
 import type { BoatVm } from '../types/domain';
@@ -304,6 +305,8 @@ function assertNoCredentials(doc: unknown, path: string[] = []): void {
   }
 }
 
+const vmCredentials = new Map<string, VmCredential[]>();
+
 export const sandboxWorkspaceApi: WorkspaceApi = {
   // Settings sync
   settingsStatus: async () => ({
@@ -504,6 +507,29 @@ export const sandboxWorkspaceApi: WorkspaceApi = {
     state.devices = state.devices.filter((d) => d.id !== id);
   },
   sendTestPush: async () => ({ sent: state.devices.length, retired: 0, failed: 0 }),
+
+  // Credentials handed to a remote hub
+  listVmCredentials: async (vmId) => [...(vmCredentials.get(vmId) ?? [])],
+  grantVmCredential: async (vmId, secretId) => {
+    const secret = state.secrets.find((s) => s.id === secretId);
+    if (!secret) throw new ApiError(404, 'not_found', 'not found');
+    const held = vmCredentials.get(vmId) ?? [];
+    if (!held.some((c) => c.secretId === secretId)) {
+      held.push({
+        secretId,
+        name: secret.name,
+        scope: secret.scope,
+        envName: secret.name.toUpperCase().replace(/[^A-Z0-9_]/g, '_'),
+        version: secret.version,
+        grantedAt: new Date().toISOString(),
+        status: 'pending',
+      });
+    }
+    vmCredentials.set(vmId, held);
+  },
+  revokeVmCredential: async (vmId, secretId) => {
+    vmCredentials.set(vmId, (vmCredentials.get(vmId) ?? []).filter((c) => c.secretId !== secretId));
+  },
 
   // Boats
   createBoat: async (name) =>

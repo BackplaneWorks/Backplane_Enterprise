@@ -1,0 +1,154 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import { connectCommands } from '../views/workspace/MachinesSection';
+
+interface Write {
+  method: string;
+  path: string;
+}
+
+const me = {
+  tenantId: '8a4e9b20-0000-4000-8000-000000000001',
+  tenantSlug: 'aeroworks',
+  tenantName: 'AeroWorks Avionics',
+  userId: '11111111-0000-4000-8000-000000000001',
+  email: 'pat@aeroworks.example',
+  displayName: 'Pat Doe',
+  authKind: 'session',
+  role: 'engineer',
+  scopes: ['*'],
+  permissions: ['parts_read', 'boards_read', 'vm_use', 'llm_use', 'secrets_read'],
+};
+
+const VM = '7f000000-0000-4000-8000-0000000000aa';
+const vm = {
+  id: VM,
+  name: 'pat-hub',
+  assignedUserId: me.userId,
+  assignedUserEmail: me.email,
+  region: 'us-east-2',
+  kicadVersion: '10.99.0-bp.13.5',
+  state: 'running',
+  tunnelState: 'connected_mtls',
+  certExpiresAt: '2026-12-02T00:00:00Z',
+  idleMinutes: 0,
+  meteredHoursMonth: 1,
+};
+const secret = (id: string, name: string, scope: string) => ({
+  id,
+  scope,
+  name,
+  description: '',
+  allowedRoles: scope === 'org' ? ['engineer'] : [],
+  version: 1,
+  valueLength: 20,
+  createdAt: '2026-11-01T10:00:00Z',
+  updatedAt: '2026-11-01T10:00:00Z',
+  revealCount: 0,
+  canManage: scope === 'user',
+});
+
+/** A live session whose grants change as the page gives and takes back. */
+function serve() {
+  const writes: Write[] = [];
+  let given = [
+    {
+      secretId: 's-claude',
+      name: 'claude-code-oauth-token',
+      scope: 'user',
+      envName: 'CLAUDE_CODE_OAUTH_TOKEN',
+      version: 1,
+      grantedAt: '2026-11-30T10:00:00Z',
+      grantedBy: me.email,
+      status: 'delivered',
+      syncedVersion: 1,
+      syncedAt: '2026-11-30T10:01:00Z',
+    },
+  ];
+  const routes: Record<string, () => unknown> = {
+    '/v1/me': () => me,
+    '/v1/vms': () => [vm],
+    '/v1/vault/secrets': () => [secret('s-claude', 'claude-code-oauth-token', 'user'), secret('s-gh', 'gh-token', 'user'), secret('s-dk', 'digikey-api-key', 'org')],
+    [`/v1/vms/${VM}/secrets`]: () => given,
+    '/v1/push/status': () => ({ configured: false, mode: 'off' }),
+    '/v1/push/devices': () => [],
+  };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split('?')[0];
+      const method = init?.method ?? 'GET';
+      if (method !== 'GET') {
+        writes.push({ method, path });
+        expect((init?.headers as Record<string, string>)['X-BP-CSRF']).toBe('1');
+        expect(init?.body ?? undefined).toBeUndefined();
+        const id = path.split('/').pop() as string;
+        if (method === 'PUT') {
+          given = [...given, { secretId: id, name: 'gh-token', scope: 'user', envName: 'GH_TOKEN', version: 1, grantedAt: '2026-12-01T07:00:00Z', grantedBy: me.email, status: 'pending' } as never];
+        } else {
+          given = given.filter((g) => g.secretId !== id);
+        }
+        return { ok: true, status: 204, statusText: 'No Content', json: async () => ({}) };
+      }
+      const body = routes[path]?.();
+      if (body === undefined) {
+        return { ok: false, status: 404, statusText: 'Not Found', json: async () => ({ error: { code: 'not_found', message: 'not found' } }) };
+      }
+      return { ok: true, status: 200, statusText: 'OK', json: async () => body };
+    }),
+  );
+  return { writes };
+}
+
+describe('credentials on a remote hub', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('shows what a remote hub was given, gives another secret, and takes one back', async () => {
+    const { writes } = serve();
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
+    expect(screen.queryByText(/Boat/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Credentials' }));
+    await waitFor(() => expect(screen.getByText('CLAUDE_CODE_OAUTH_TOKEN')).toBeInTheDocument());
+    expect(screen.getByText('delivered')).toBeInTheDocument();
+
+    // Only what is not already there is offered; no value is ever on the page.
+    const pick = screen.getByLabelText('Secret to give pat-hub') as HTMLSelectElement;
+    expect(within(pick).getAllByRole('option').map((o) => o.textContent)).toEqual([
+      'Choose a secret from the vault…',
+      'gh-token (personal)',
+      'digikey-api-key (shared)',
+    ]);
+    expect(screen.getByRole('button', { name: 'Give' })).toBeDisabled();
+    fireEvent.change(pick, { target: { value: 's-gh' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Give' }));
+    await waitFor(() => expect(screen.getByText('GH_TOKEN')).toBeInTheDocument());
+    expect(screen.getByText('pending')).toBeInTheDocument();
+    expect(writes).toEqual([{ method: 'PUT', path: `/v1/vms/${VM}/secrets/s-gh` }]);
+
+    const row = screen.getByText('CLAUDE_CODE_OAUTH_TOKEN').closest('tr') as HTMLElement;
+    fireEvent.click(within(row).getByRole('button', { name: 'Take back' }));
+    await waitFor(() => expect(screen.queryByText('CLAUDE_CODE_OAUTH_TOKEN')).not.toBeInTheDocument());
+    expect(writes[1]).toEqual({ method: 'DELETE', path: `/v1/vms/${VM}/secrets/s-claude` });
+  });
+
+  it('tells a desktop how to connect without copying a token or editing a file', async () => {
+    serve();
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    const code = document.querySelector('pre.code')?.textContent ?? '';
+    expect(code).toContain('bp-ent-relay login --url ');
+    expect(code).toContain('--org aeroworks');
+    expect(code).toContain('bp-ent-relay connect');
+    expect(code).not.toMatch(/token|desktop-bridge|vm-id/);
+    expect(connectCommands('https://ent.example', 'acme').split('\n')).toHaveLength(2);
+  });
+});

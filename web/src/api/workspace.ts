@@ -50,6 +50,22 @@ export interface CreateSnapshotRequest {
 
 export type SecretScope = 'org' | 'user';
 
+/** A vault secret a remote hub (VM) was given. The value is never listed. */
+export interface VmCredential {
+  secretId: string;
+  name: string;
+  scope: SecretScope;
+  /** The environment variable agents on the remote hub see it as. */
+  envName: string;
+  version: number;
+  grantedAt: string;
+  grantedBy?: string;
+  /** `blocked`: whoever gave it can no longer use the hub or read the secret; nothing is delivered. */
+  status: 'pending' | 'delivered' | 'blocked';
+  syncedVersion?: number;
+  syncedAt?: string;
+}
+
 export interface VaultSecret {
   id: string;
   scope: SecretScope;
@@ -245,6 +261,13 @@ export const workspaceApi = {
         payload: { aps: { alert: { title: 'Backplane Enterprise', body: 'Test notification from the console.' } } },
       },
     }),
+
+  // Credentials handed to a remote hub (VM): vault secrets it may fetch.
+  listVmCredentials: (vmId: string) => apiRequest<VmCredential[]>(`/v1/vms/${enc(vmId)}/secrets`),
+  grantVmCredential: (vmId: string, secretId: string) =>
+    apiRequest<void>(`/v1/vms/${enc(vmId)}/secrets/${enc(secretId)}`, { method: 'PUT' }),
+  revokeVmCredential: (vmId: string, secretId: string) =>
+    apiRequest<void>(`/v1/vms/${enc(vmId)}/secrets/${enc(secretId)}`, { method: 'DELETE' }),
 
   // Boats
   createBoat: (name: string) => apiRequest<BoatVm>('/v1/vms', { method: 'POST', body: { name } }),
