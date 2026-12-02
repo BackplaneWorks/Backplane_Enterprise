@@ -153,10 +153,17 @@ async fn main() -> anyhow::Result<()> {
             // hub with it (nobody has to be at the VM), then keep the bridge up.
             let backplane_bin = PathBuf::from(f.get("backplane-bin").map(String::as_str).unwrap_or("backplane"));
             let over_link = !f.contains_key("no-over-link");
+            let pair_wait_secs: u64 = f
+                .get("pair-wait-secs")
+                .map(|s| s.parse::<u64>())
+                .transpose()
+                .context("--pair-wait-secs takes seconds")?
+                .unwrap_or(300)
+                .clamp(30, 600);
             let pairing = async {
                 let probe = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
                 let mut reached = false;
-                for _ in 0..90 {
+                for _ in 0..pair_wait_secs {
                     if matches!(probe.get(format!("http://{peer_listen}/healthz")).send().await, Ok(r) if r.status().is_success()) {
                         reached = true;
                         break;
@@ -164,7 +171,7 @@ async fn main() -> anyhow::Result<()> {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 if !reached {
-                    bail!("the remote hub did not answer through the relay within 90 seconds (it may still be starting)");
+                    bail!("the remote hub did not answer through the relay within {pair_wait_secs} seconds (it may still be starting)");
                 }
                 let Some((_, token)) = login::read_sign_in(&home)? else { bail!("not signed in: run `bp-ent-relay login` first") };
                 vm_pairing::pair_desktop(vm_pairing::DesktopPair { base: &base, token: &token, vm_id: vm.id, home: &home, door: peer_listen, backplane_bin: &backplane_bin, over_link }).await

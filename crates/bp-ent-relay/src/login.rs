@@ -406,6 +406,14 @@ pub struct VmInfo {
     pub state: String,
     pub tunnel: String,
     pub mine: bool,
+    pub kind: String,
+    pub managed: bool,
+}
+
+impl VmInfo {
+    pub fn is_desktop(&self) -> bool {
+        self.kind == "desktop"
+    }
 }
 
 /// The remote hubs this sign-in can see, the person's own first.
@@ -420,22 +428,27 @@ pub async fn list_vms(base: &str, token: &Secret<String>) -> anyhow::Result<(Val
         .unwrap_or_default()
         .iter()
         .filter_map(|v| {
+            let kind = v["kind"].as_str().unwrap_or("cloud").to_string();
+            let managed = v["managed"].as_bool().unwrap_or(kind != "desktop");
             Some(VmInfo {
                 id: Uuid::parse_str(v["id"].as_str()?).ok()?,
                 name: v["name"].as_str().unwrap_or("").to_string(),
                 state: v["state"].as_str().unwrap_or("").to_string(),
                 tunnel: v["tunnelState"].as_str().unwrap_or("").to_string(),
                 mine: v["assignedUserId"].as_str() == Some(my_id.as_str()),
+                kind,
+                managed,
             })
         })
         .filter(|v| v.state != "terminated")
         .collect();
-    out.sort_by_key(|v| (!v.mine, v.name.clone()));
+    out.sort_by_key(|v| (v.is_desktop(), !v.mine, v.name.clone()));
     Ok((me, out))
 }
 
 /// Which remote hub to connect to: the one named (by name or id), else the
-/// person's only one. Says what to do when that is not unambiguous.
+/// person's only Cloud Hub (ignoring linked desktop hubs unless named explicitly).
+/// Says what to do when that is not unambiguous.
 pub fn pick_vm(vms: &[VmInfo], want: Option<&str>) -> anyhow::Result<VmInfo> {
     if let Some(w) = want {
         let hits: Vec<&VmInfo> = vms.iter().filter(|v| v.id.to_string() == w || v.name == w).collect();
@@ -445,12 +458,13 @@ pub fn pick_vm(vms: &[VmInfo], want: Option<&str>) -> anyhow::Result<VmInfo> {
             _ => bail!("more than one remote hub is named {w:?}: pass its id instead ({})", names(vms)),
         };
     }
-    let mine: Vec<&VmInfo> = vms.iter().filter(|v| v.mine).collect();
-    match (mine.as_slice(), vms) {
+    let cloud: Vec<&VmInfo> = vms.iter().filter(|v| !v.is_desktop()).collect();
+    let mine: Vec<&VmInfo> = cloud.iter().copied().filter(|v| v.mine).collect();
+    match (mine.as_slice(), cloud.as_slice()) {
         ([one], _) => Ok((*one).clone()),
-        ([], [one]) => Ok(one.clone()),
+        ([], [one]) => Ok((*one).clone()),
         ([], []) => bail!("you have no remote hub yet. Ask a workspace admin to create one for you (Workspace → Machines), then run this again"),
-        _ => bail!("which remote hub? Pass --vm <name or id>: {}", names(vms)),
+        _ => bail!("which remote hub? Pass --vm <name or id>: {}", names_ref(&cloud)),
     }
 }
 
@@ -459,6 +473,28 @@ fn names(vms: &[VmInfo]) -> String {
         return "none".into();
     }
     vms.iter().map(|v| format!("{} ({})", v.name, v.id)).collect::<Vec<_>>().join(", ")
+}
+
+fn names_ref(vms: &[&VmInfo]) -> String {
+    if vms.is_empty() {
+        return "none".into();
+    }
+    vms.iter().map(|v| format!("{} ({})", v.name, v.id)).collect::<Vec<_>>().join(", ")
+}
+
+fn format_vm_status_line(v: &VmInfo) -> String {
+    if v.is_desktop() {
+        let link = if v.tunnel == "connected_mtls" { "online" } else { "offline" };
+        return format!("Desktop hub {}: {link}", v.name);
+    }
+    let link = match (v.state.as_str(), v.tunnel.as_str()) {
+        ("running", "connected_mtls") => "running, online",
+        ("running", _) => "running, not connected yet",
+        ("provisioning", _) => "being set up",
+        _ if v.managed => "stopped (connecting wakes it)",
+        _ => "stopped",
+    };
+    format!("Remote hub {}{}: {link}", v.name, if v.mine { "" } else { " (unassigned)" })
 }
 
 /// Who is signed in and what they can connect to.
@@ -470,13 +506,8 @@ pub async fn status(home: &Path) -> anyhow::Result<String> {
         out.push_str("No remote hub yet.");
     }
     for v in &vms {
-        let link = match (v.state.as_str(), v.tunnel.as_str()) {
-            ("running", "connected_mtls") => "running, online",
-            ("running", _) => "running, not connected yet",
-            ("provisioning", _) => "being set up",
-            _ => "stopped (connecting wakes it)",
-        };
-        out.push_str(&format!("Remote hub {}{}: {link}\n", v.name, if v.mine { "" } else { " (unassigned)" }));
+        out.push_str(&format_vm_status_line(v));
+        out.push('\n');
     }
     Ok(out.trim_end().to_string())
 }
@@ -569,15 +600,38 @@ mod tests {
 
     #[test]
     fn picking_a_remote_hub() {
-        let vm = |name: &str, mine: bool| VmInfo { id: Uuid::new_v4(), name: name.into(), state: "stopped".into(), tunnel: String::new(), mine };
+        let vm = |name: &str, mine: bool| VmInfo {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            state: "stopped".into(),
+            tunnel: String::new(),
+            mine,
+            kind: "cloud".into(),
+            managed: true,
+        };
+        let desk = VmInfo {
+            id: Uuid::new_v4(),
+            name: "my-laptop".into(),
+            state: "running".into(),
+            tunnel: "stopped".into(),
+            mine: true,
+            kind: "desktop".into(),
+            managed: false,
+        };
         let (a, b, c) = (vm("ann", true), vm("pool", false), vm("pool2", false));
         assert_eq!(pick_vm(&[a.clone(), b.clone()], None).unwrap(), a, "my own");
+        assert_eq!(pick_vm(&[a.clone(), desk.clone()], None).unwrap(), a, "linked desktop never shadows my Cloud Hub");
         assert_eq!(pick_vm(std::slice::from_ref(&b), None).unwrap(), b, "the only one");
+        assert!(pick_vm(std::slice::from_ref(&desk), None).unwrap_err().to_string().contains("no remote hub yet"), "desktop alone is not auto-picked");
+        assert_eq!(pick_vm(&[a.clone(), desk.clone()], Some("my-laptop")).unwrap(), desk, "explicit --vm can still pick a desktop hub");
         assert!(pick_vm(&[], None).unwrap_err().to_string().contains("no remote hub yet"));
         assert!(pick_vm(&[b.clone(), c.clone()], None).unwrap_err().to_string().contains("--vm"));
         assert_eq!(pick_vm(&[a.clone(), b.clone()], Some("pool")).unwrap(), b);
         assert_eq!(pick_vm(&[a.clone(), b.clone()], Some(&a.id.to_string())).unwrap(), a);
         assert!(pick_vm(&[a, b], Some("nope")).is_err());
+        assert_eq!(format_vm_status_line(&desk), "Desktop hub my-laptop: offline");
+        let desk_up = VmInfo { tunnel: "connected_mtls".into(), ..desk };
+        assert_eq!(format_vm_status_line(&desk_up), "Desktop hub my-laptop: online");
     }
 
     #[tokio::test]
