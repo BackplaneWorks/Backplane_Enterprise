@@ -699,6 +699,7 @@ export const INITIAL_BILLING: BillingSummary = {
   vmHoursThisCycle: 90.5,
   estimatedInvoiceUsd: 1642.5,
   stripeCustomerLinked: true,
+  subscriptionStatus: 'active',
 };
 
 export const INITIAL_IDPS: IdpConfig[] = [

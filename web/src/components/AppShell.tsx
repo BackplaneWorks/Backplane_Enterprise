@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useSession } from '../context/SessionContext';
 import { initials, personName } from '../lib/format';
 import { canAccessTab, roleLabel } from '../lib/rbac';
+import { useActiveInView } from '../lib/scrollActive';
 import type { NavTab } from '../types/domain';
 import { BillingBanner } from './BillingBanner';
 import { Icon, Mark, ThemeSwitch, type IconName } from './ui';
@@ -50,6 +51,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     }
   };
 
+  const navRef = useActiveInView<HTMLElement>(activeTab);
+
   if (!principal) return null;
 
   const pendingCount = pendingApprovals.filter((a) => a.status === 'pending').length;
@@ -75,7 +78,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           <div className="org-name trunc">{principal.tenantName}</div>
         </div>
 
-        <nav className="nav">
+        <nav className="nav" ref={navRef}>
           {TABS.filter((t) => canAccessTab(principal, t.id)).map((tab) => {
             const count = counts[tab.id];
             return (

@@ -6,6 +6,7 @@ import { BridgesPanel } from '../components/BridgesPanel';
 import { PageHead, Panel, Stat, Status } from '../components/ui';
 import { useSession } from '../context/SessionContext';
 import { fmtTime, humanize, usd } from '../lib/format';
+import { useActiveInView } from '../lib/scrollActive';
 import { sanitizeExternalUrl } from '../lib/safeUrl';
 import type { AdminSection } from '../types/domain';
 
@@ -38,6 +39,7 @@ export const AdminView: React.FC = () => {
     recordAudit,
   } = useSession();
 
+  const tabsRef = useActiveInView<HTMLDivElement>(subTab);
   const [chain, setChain] = useState<{ state: ChainState; count?: number }>({ state: 'unchecked' });
   // Whether this server bills at all: one that does not has no subscription to manage.
   const [billed, setBilled] = useState(true);
@@ -113,7 +115,7 @@ export const AdminView: React.FC = () => {
     <>
       <PageHead title="Admin" />
 
-      <div className="tabs" role="tablist" aria-label="Admin sections">
+      <div className="tabs" role="tablist" aria-label="Admin sections" ref={tabsRef}>
         {SECTIONS.map(([id, label]) => (
           <button
             key={id}

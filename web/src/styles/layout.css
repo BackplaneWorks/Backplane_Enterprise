@@ -654,3 +654,14 @@
     display: none;
   }
 }
+
+/* A strip that scrolls sideways says so: its right edge fades, and the last item clears the fade. */
+@media (max-width: 860px) {
+  .nav,
+  .tabs {
+    scrollbar-width: none;
+    padding-right: 28px;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
+}

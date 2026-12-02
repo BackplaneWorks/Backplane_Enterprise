@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { PageHead } from '../components/ui';
 import { useSession } from '../context/SessionContext';
 import { hasPermission } from '../lib/rbac';
+import { useActiveInView } from '../lib/scrollActive';
 import { AccessSection } from './workspace/AccessSection';
 import { AccountSection } from './workspace/AccountSection';
 import { BotsSection } from './workspace/BotsSection';
@@ -48,6 +49,7 @@ export const WorkspaceView: React.FC<{ initialSection?: WorkspaceSection }> = ({
     setWanted(next);
     window.history.replaceState(null, '', `#/workspace/${next}`);
   };
+  const tabsRef = useActiveInView<HTMLDivElement>(wanted);
   if (!principal) return null;
 
   const can: Record<WorkspaceSection, boolean> = {
@@ -63,7 +65,7 @@ export const WorkspaceView: React.FC<{ initialSection?: WorkspaceSection }> = ({
   return (
     <>
       <PageHead title="Workspace" />
-      <div className="tabs" role="tablist" aria-label="Workspace sections">
+      <div className="tabs" role="tablist" aria-label="Workspace sections" ref={tabsRef}>
         {sections.map((s) => (
           <button
             key={s.id}
