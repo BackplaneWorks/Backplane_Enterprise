@@ -269,14 +269,14 @@ export const VaultSection: React.FC = () => {
                       <span className="mono faint">{'•'.repeat(Math.min(secret.valueLength, 16))}</span>
                     )}
                   </td>
-                  <td className="mono">
+                  <td className="mono nowrap">
                     <div>v{secret.version}</div>
                     <div className="cell-sub">
                       <span className="phone-only">set </span>
                       {fmtTime(secret.updatedAt)}
                     </div>
                   </td>
-                  <td className="mono">
+                  <td className="mono nowrap">
                     <div>
                       <span className="phone-only">revealed </span>
                       {fmtTime(secret.lastRevealedAt, 'never')}

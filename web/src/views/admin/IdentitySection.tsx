@@ -586,7 +586,7 @@ export const IdentitySection: React.FC = () => {
                           {personName(u.displayName, u.email)}
                           {self && <span className="faint"> (you)</span>}
                         </div>
-                        <div className="cell-sub break">{u.email}</div>
+                        <div className="cell-sub break-soft">{u.email}</div>
                       </td>
                       <td>
                         <Status tone={u.status === 'active' ? 'ok' : u.status === 'invited' ? 'accent' : 'bad'}>
