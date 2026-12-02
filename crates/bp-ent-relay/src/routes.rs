@@ -518,6 +518,10 @@ async fn create_vm(
     if name.is_empty() || name.len() > 120 {
         return Err(Error::invalid("vm name must be 1..=120 chars"));
     }
+    // A name is one line of text: it is shown in lists, logs and the audit trail.
+    if name.chars().any(char::is_control) {
+        return Err(Error::invalid("vm name must not contain line breaks or control characters"));
+    }
 
     let vm_id = Uuid::new_v4();
     // A machine this server launches runs where the server launches them, whatever the caller names.

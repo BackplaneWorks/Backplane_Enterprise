@@ -146,6 +146,17 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
     .await
     .unwrap();
     assert_eq!((certs, tokens), (0, 0), "a refused request makes no certificate and no token");
+    // A name is one line: a line break or control character in it is refused.
+    for bad in ["two\nlines", "tab\there", "bell\u{7}"] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/vms")
+            .header(header::AUTHORIZATION, format!("Bearer {tok_admin_a}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({ "name": bad }).to_string()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}");
+    }
     // A VM assigned to nobody is enrolled by whoever may manage machines, and by nobody else.
     let unassigned = {
         let req = Request::builder()
