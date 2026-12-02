@@ -118,6 +118,8 @@ def main():
             thb = next((t.get("id") for t in tl.get("threads", []) if t.get("bot") == bub), "")
         if not check("4 the bot has its thread", bool(thb), json.dumps(listed)[:300]): return
         word = f"pelican{int(time.time()) % 100000}"; text = f"Reply with exactly this one word and nothing else: {word}"
+        sub = d.ok("subscribe", {"topic": "thread", "thread": thb})  # as the app does with a thread on screen: what moves in it is pushed
+        check("4 the phone follows the bot's thread", "_error" not in sub, json.dumps(sub)[:200])
         before = len(d.pushes)
         r = d.ok("message.send", {"thread": thb, "text": text, "clientId": f"live-{word}"})
         check("4 a message written on the phone is taken by the Cloud Hub", (r.get("entry") or {}).get("text") == text, json.dumps(r)[:300])
@@ -126,9 +128,9 @@ def main():
                 d.pump(4)
                 es = d.ok("thread.entries", {"thread": thb}).get("entries") or []
                 i = next((k for k, e in enumerate(es) if e.get("text") == text), None)
-                return None if i is None else next((e for e in es[i + 1:] if e.get("role") == "assistant" and word in (e.get("text") or "")), None)
+                return None if i is None else next((e for e in es[i + 1:] if (e.get("kind") or e.get("role")) == "assistant" and word in (e.get("text") or "")), None)
             ans = until(answered, 240, 2)
-            check("4 the agent runs on the VM and answers that message", bool(ans), json.dumps((d.ok("thread.entries", {"thread": thb}).get("entries") or [])[-3:])[:600])
+            check("4 the agent runs on the VM and answers that message", bool(ans), json.dumps([[e.get("kind") or e.get("role"), (e.get("text") or "")[:90]] for e in (d.ok("thread.entries", {"thread": thb}).get("entries") or [])])[:1800])
             check("4 and the answer streamed to the phone as it was written", len(d.pushes) > before, f"{len(d.pushes) - before} pushes")
             note(f"{len(d.pushes) - before} pushes while the answer was written")
         d2 = phone()
