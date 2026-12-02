@@ -320,7 +320,8 @@ def main():
         w1 = f"neonphone{int(time.time()) % 100000}"
         t1 = f"Reply with exactly this one word and nothing else: {w1}"
         # Subscribe the phone WS to this thread (as the mobile UI does when opening a thread)
-        phone_ws.ok("thread.entries", {"thread": thb})
+        sub1 = phone_ws.ok("subscribe", {"topic": "thread", "thread": thb})
+        check("3.4b Phone WS subscribes to Uberbot thread deltas", "_error" not in sub1, json.dumps(sub1)[:160])
         before_p = len(phone_ws.pushes)
         t_send1 = time.time()
         r1 = phone_ws.ok("message.send", {"thread": thb, "text": t1, "clientId": f"e2e-{w1}"})
@@ -412,8 +413,8 @@ def main():
 
         w2 = f"neondesk{int(time.time()) % 100000}"
         t2 = f"Reply with exactly this one word and nothing else: {w2}"
-        desk_ws.ok("thread.entries", {"thread": remote_thb})
-        phone_ws.ok("thread.entries", {"thread": thb})
+        desk_ws.ok("subscribe", {"topic": "thread", "thread": remote_thb})
+        phone_ws.ok("subscribe", {"topic": "thread", "thread": thb})
         before_d = len(desk_ws.pushes)
         before_p2 = len(phone_ws.pushes)
         t_send2 = time.time()

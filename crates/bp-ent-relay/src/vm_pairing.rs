@@ -262,12 +262,25 @@ pub async fn pair_desktop(p: DesktopPair<'_>) -> anyhow::Result<String> {
         anyhow::Ok(child.wait().await?)
     };
     let status = tokio::time::timeout(Duration::from_secs(150), done).await.map_err(|_| anyhow::anyhow!("the remote hub did not approve the pairing in time; run connect --pair again"))??;
-    if !status.success() {
-        let why = said_wrong.await.unwrap_or_default();
-        let why = if why.is_empty() { last } else { why };
+    let why = said_wrong.await.unwrap_or_default();
+    verify_join_outcome(status.success(), deposited, p.backplane_bin, &last, &why)
+}
+
+/// Check the outcome of `backplane pair --join`: an older or wrapper CLI that
+/// ignores `--join` (for example printing a phone QR code and exiting 0) must
+/// never be mistaken for a completed machine pairing.
+fn verify_join_outcome(success: bool, deposited: bool, backplane_bin: &Path, last: &str, stderr_reason: &str) -> anyhow::Result<String> {
+    if !success {
+        let why = if stderr_reason.is_empty() { last } else { stderr_reason };
         bail!("pairing did not complete{}", if why.is_empty() { String::new() } else { format!(": {why}") });
     }
-    Ok(if last.is_empty() { "Paired.".into() } else { last })
+    if !deposited {
+        bail!(
+            "pairing did not complete: {} exited without starting a machine pairing (no check code was shown; update Backplane or pass --backplane-bin)",
+            backplane_bin.display()
+        );
+    }
+    Ok(if last.is_empty() { "Paired.".into() } else { last.to_string() })
 }
 
 /// Why `backplane pair --join` failed, from what it printed: its own reason
@@ -325,5 +338,15 @@ mod tests {
         let spoof = "c41293f941ad43c9  check code 616010  http://127.0.0.1:1  check code 222222  100s left\n";
         assert!(requests_with_check(spoof, "616010").is_empty());
         assert_eq!(requests_with_check(spoof, "222222"), ["c41293f941ad43c9"]);
+    }
+
+    #[test]
+    fn exit_zero_without_check_code_is_refused() {
+        let bin = Path::new("/usr/local/bin/backplane");
+        let err = verify_join_outcome(true, false, bin, "QR as a picture: /home/u/pair-qr.png", "").unwrap_err().to_string();
+        assert!(err.contains("no check code was shown") && err.contains("--backplane-bin"), "{err}");
+        assert_eq!(verify_join_outcome(true, true, bin, "Paired with vm.", "").unwrap(), "Paired with vm.");
+        let fail = verify_join_outcome(false, true, bin, "", "rejected").unwrap_err().to_string();
+        assert!(fail.contains("rejected"), "{fail}");
     }
 }
