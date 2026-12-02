@@ -10,7 +10,7 @@ use crate::lifecycle::{
 use crate::protocol::{RelayChannel, RelayFrame, MAX_WS_MESSAGE_BYTES};
 use crate::registry::{ClientProbe, TunnelPacket, TunnelRegistry};
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Path, State, WebSocketUpgrade};
+use axum::extract::{Path, Query, State, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -1621,10 +1621,25 @@ async fn desktop_allow(
 
 // ------------------------------------------------------ WebSocket Bridges
 
+#[derive(Debug, Default, Deserialize)]
+struct DesktopConnectQuery {
+    /// Pass `wake=0` (or `wake=false`) on automatic reconnects so a stopped or
+    /// idle-reaped Cloud Hub stays stopped until explicitly woken again.
+    #[serde(default)]
+    wake: Option<String>,
+}
+
+impl DesktopConnectQuery {
+    fn allow_wake(&self) -> bool {
+        !matches!(self.wake.as_deref(), Some("0" | "false"))
+    }
+}
+
 async fn desktop_ws_connect(
     State(state): State<RelayState>,
     principal: Principal,
     Path(vm_id): Path<Uuid>,
+    Query(query): Query<DesktopConnectQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse> {
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
@@ -1655,6 +1670,9 @@ async fn desktop_ws_connect(
 
     let now = OffsetDateTime::now_utc();
     if vm_state != VmState::Running {
+        if !query.allow_wake() {
+            return Err(Error::conflict("this VM is stopped; wake it to reconnect"));
+        }
         ensure_may_start(&mut tx, state.gate.as_ref(), &state.guard, principal.tenant_id).await?;
         state.provisioner.start_vm(principal.tenant_id, vm_id).await?;
         sqlx::query(

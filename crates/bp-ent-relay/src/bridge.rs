@@ -1767,6 +1767,7 @@ pub async fn run_desktop_bridge(
         bail!("api_url must start with https:// or wss://");
     };
     let ws_url = format!("{ws_base}/v1/relay/desktop/connect/{vm_id}");
+    let ws_reconnect_url = format!("{ws_url}?wake=0");
     let parsed_ws = url::Url::parse(&ws_url).context("invalid api_url")?;
     let host = parsed_ws.host_str().context("api_url missing host")?;
     if parsed_ws.scheme() == "ws" && !is_loopback_host(host) {
@@ -1774,13 +1775,18 @@ pub async fn run_desktop_bridge(
     }
 
     let mut backoff = RECONNECT_MIN;
+    let mut has_connected = false;
     loop {
         // A plain token file, or the hub's `<home>/secrets/enterprise.json`.
         let token = crate::login::read_token_file(&token_file)?;
+        // First connect may auto-wake a stopped Cloud Hub; reconnects pass wake=0 so
+        // manual Stop or idle-reap is respected and does not immediately relaunch EC2.
+        let dial_url = if has_connected { &ws_reconnect_url } else { &ws_url };
 
-        match connect_desktop_ws(&ws_url, token.expose(), ca_cert.as_ref()).await {
+        match connect_desktop_ws(dial_url, token.expose(), ca_cert.as_ref()).await {
             Ok(ws) => {
                 drop(token);
+                has_connected = true;
                 tracing::info!(%vm_id, "desktop-bridge connected to enterprise relay");
                 let connected_at = Instant::now();
                 run_ws_session(ws, local_hub.clone(), tunnel.clone()).await;

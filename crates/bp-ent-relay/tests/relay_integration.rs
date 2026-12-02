@@ -1739,3 +1739,93 @@ async fn idle_reaper_isolates_tenant_failures_and_disconnects_reaped_mtls_tunnel
     mtls_task.abort();
     tdb.cleanup().await;
 }
+
+#[tokio::test]
+async fn desktop_ws_connect_with_wake_zero_refuses_stopped_vm_and_reconnects_after_wake() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+    let (state, _sink, _ca) = test_state(&tdb);
+    let tenant = tdb.tenant("wake-zero").await;
+    let owner = tdb.user(tenant, Role::Engineer).await;
+    let admin = tdb.user(tenant, Role::OrgAdmin).await;
+    let tok_owner = tdb.token(&owner, AuthKind::UserToken).await;
+    let tok_admin = tdb.token(&admin, AuthKind::UserToken).await;
+
+    let app = router_with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Create a stopped Cloud Hub assigned to owner.
+    let http = reqwest::Client::new();
+    let created: serde_json::Value = http
+        .post(format!("http://{addr}/v1/vms"))
+        .bearer_auth(&tok_admin)
+        .json(&serde_json::json!({ "name": "desk-wake-zero", "assignedUserId": owner.user_id.0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let vm_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+
+    let ws_status = |qs: &'static str| {
+        let tok = tok_owner.clone();
+        async move {
+            let mut req = format!("ws://{addr}/v1/relay/desktop/connect/{vm_id}{qs}")
+                .into_client_request()
+                .unwrap();
+            req.headers_mut()
+                .insert("Authorization", format!("Bearer {tok}").parse().unwrap());
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            match tokio_tungstenite::client_async(req, tcp).await {
+                Ok((mut ws, resp)) => {
+                    let _ = ws.close(None).await;
+                    resp.status().as_u16()
+                }
+                Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => resp.status().as_u16(),
+                Err(e) => panic!("unexpected ws error: {e}"),
+            }
+        }
+    };
+
+    // 1. Reconnect (?wake=0) against a stopped VM must return 409 and keep it stopped.
+    assert_eq!(ws_status("?wake=0").await, 409);
+    let st: String = sqlx::query_scalar("SELECT state FROM boat_vms WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant.0)
+        .bind(vm_id)
+        .fetch_one(tdb.admin_pool())
+        .await
+        .unwrap();
+    assert_eq!(st, "stopped", "?wake=0 must never wake a stopped Cloud Hub");
+
+    // 2. Explicit Wake transitions to running; ?wake=0 now reconnects cleanly (101).
+    let woke = http
+        .post(format!("http://{addr}/v1/vms/{vm_id}/wake"))
+        .bearer_auth(&tok_owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(woke.status(), 200);
+    assert_eq!(ws_status("?wake=0").await, 101);
+
+    // 3. Stop returns it to stopped; ?wake=0 again refuses (409), while default (no wake=0) still auto-wakes (101).
+    let stopped = http
+        .post(format!("http://{addr}/v1/vms/{vm_id}/stop"))
+        .bearer_auth(&tok_owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), 200);
+    assert_eq!(ws_status("?wake=0").await, 409);
+    assert_eq!(ws_status("").await, 101, "first connect without wake=0 still auto-wakes");
+
+    srv.abort();
+    tdb.cleanup().await;
+}
