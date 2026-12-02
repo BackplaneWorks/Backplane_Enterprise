@@ -51,6 +51,9 @@ async fn main() -> anyhow::Result<()> {
                 client_key,
                 local_hub,
                 peer_listen,
+                // The hub's own credential (`<hub home>/token`): with it, the person's phone
+                // reaches this hub through the control plane (`/v1/relay/hub/{vm}/…`).
+                f.get("hub-token-file").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| std::env::var_os("BP_HUB_TOKEN_FILE").filter(|v| !v.is_empty()).map(PathBuf::from)),
             )
             .await;
         }

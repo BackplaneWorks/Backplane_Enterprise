@@ -467,6 +467,7 @@ async fn bidirectional_relay_bridge_forwards_allowlisted_paths_and_blocks_ssrf()
                 key_path,
                 format!("http://{boat_hub_addr}"),
                 boat_peer_addr,
+                None,
             )
             .await;
         }
@@ -827,6 +828,7 @@ async fn relay_enforces_per_user_isolation_surface_separation_and_far_ws_bridgin
             key_path,
             format!("http://{boat_hub_addr}"),
             boat_peer_addr,
+            None,
         )
         .await;
     });

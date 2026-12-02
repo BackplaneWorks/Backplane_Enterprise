@@ -41,6 +41,7 @@ BP_TEST_ADMIN_DATABASE_URL="postgres://..." ./e2e/scripts/run-native-vm-e2e.sh
 BP_TEST_ADMIN_DATABASE_URL="postgres://..." ./e2e/scripts/run-native-oidc-e2e.sh
 BP_TEST_ADMIN_DATABASE_URL="postgres://..." ./e2e/scripts/run-native-oidc-e2e.sh --security
 python3 ./e2e/creds-handoff/run.py
+python3 ./e2e/mobile-hub/run.py --hub /path/to/backplane-hub --backplane-repo /path/to/Backplane   # a phone: SSO sign-in, wake, connect (see mobile-hub/README.md)
 ```
 
 ### 3. Live Zero-AWS Compose Stack E2E (API + Security + Workspace + Mocks + Browser OIDC)

@@ -21,6 +21,13 @@ describe('signup helpers', () => {
     expect(desktopParams(`?desktopRedirect=${encodeURIComponent('https://127.0.0.1:5000/cb')}&desktopChallenge=${c}`)).toBeNull();
     expect(desktopParams(`?desktopRedirect=${encodeURIComponent('http://127.0.0.1/cb')}&desktopChallenge=${c}`)).toBeNull();
     expect(desktopParams(`?desktopRedirect=${encodeURIComponent('http://127.0.0.1:5000/cb')}&desktopChallenge=short`)).toBeNull();
+    // A phone app: its one registered redirect, nothing near it.
+    expect(desktopParams(`?desktopRedirect=${encodeURIComponent('backplane://enterprise/callback')}&desktopChallenge=${c}`)).toEqual({
+      desktopRedirect: 'backplane://enterprise/callback',
+      desktopChallenge: c,
+    });
+    expect(desktopParams(`?desktopRedirect=${encodeURIComponent('backplane://enterprise/other')}&desktopChallenge=${c}`)).toBeNull();
+    expect(desktopParams(`?desktopRedirect=${encodeURIComponent('evil://enterprise/callback')}&desktopChallenge=${c}`)).toBeNull();
     expect(desktopParams('')).toBeNull();
   });
 
