@@ -574,6 +574,13 @@ async fn get_vm(
 
 /// Turn always-on for a Cloud Hub on or off. It is a spending decision (the
 /// VM then runs around the clock), so it takes `VmManage`, like creating one.
+///
+/// Who a hub is assigned to cannot be changed here or anywhere: it is set once,
+/// when the hub is made. If reassignment is ever added, it must, in the same
+/// transaction, revoke the hub's live device certificates and unspent
+/// enrollment tokens and then cut its tunnel: they were handed to the previous
+/// person ([`check_vm_identity_access`]), and whoever holds them can dial in as
+/// the hub and is sent the vault secrets of whoever it is assigned to next.
 async fn update_vm(
     State(state): State<RelayState>,
     principal: Principal,
