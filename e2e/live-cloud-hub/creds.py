@@ -76,7 +76,7 @@ def main():
         return s, b, sid
     def hub_restarted(seconds):
         """The hub stops answering and answers again: True when a gap was seen."""
-        gap = until(lambda: hello() != 200, seconds, 1)
+        gap = until(lambda: hello() != 200, seconds, 0.15)  # a restart can take about a second: ask without pause
         back = until(lambda: hello() == 200, 180, 2)
         return bool(gap), bool(back)
 
