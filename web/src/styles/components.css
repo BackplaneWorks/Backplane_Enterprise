@@ -1462,3 +1462,14 @@ ul.notes {
   margin: 0;
   padding-left: 18px;
 }
+
+/* Words a table cell needs only when its column caption is hidden (phone cards). */
+.phone-only {
+  display: none;
+}
+
+@media (max-width: 560px) {
+  .phone-only {
+    display: inline;
+  }
+}

@@ -384,11 +384,18 @@ export const PurchasingView: React.FC = () => {
                     <td>
                       <Status tone={LIFECYCLE_TONE[line.lifecycle]}>{line.lifecycle}</Status>
                     </td>
-                    <td className="num r">{line.qtyPerBoard}</td>
+                    <td className="num r">
+                      <span className="phone-only">qty </span>
+                      {line.qtyPerBoard}
+                    </td>
                     <td className={`num r${line.fabStockQty === 0 ? ' c-bad' : ''}`}>
                       {line.fabStockQty.toLocaleString()}
+                      <span className="phone-only"> in stock</span>
                     </td>
-                    <td className="num r">${line.unitPriceUsd.toFixed(2)}</td>
+                    <td className="num r">
+                      ${line.unitPriceUsd.toFixed(2)}
+                      <span className="phone-only"> each</span>
+                    </td>
                     <td className="r">
                       {line.alternates.length > 0 && canWriteOrders ? (
                         <button
@@ -398,7 +405,7 @@ export const PurchasingView: React.FC = () => {
                             setAlternatesLineId(alternatesLineId === line.id ? null : line.id)
                           }
                         >
-                          {line.alternates.length} Alternate(s)
+                          {line.alternates.length} {line.alternates.length === 1 ? 'alternate' : 'alternates'}
                         </button>
                       ) : (
                         <span className="faint">{line.alternates.length} available</span>
@@ -629,7 +636,7 @@ export const PurchasingView: React.FC = () => {
                       className="btn btn-sm btn-primary"
                       onClick={() => void handleApplyEmailStatus(evt.id)}
                     >
-                      Apply State Transition
+                      Apply
                     </button>
                   ) : (
                     <Status tone="idle">no transition</Status>

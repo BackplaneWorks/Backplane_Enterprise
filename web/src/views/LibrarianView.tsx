@@ -366,9 +366,7 @@ export const LibrarianView: React.FC = () => {
         <div className="split wide-right">
           <Panel
             title="Parts"
-            meta={
-              filtering ? `${filteredParts.length} of ${parts.length}` : `${parts.length} total`
-            }
+            meta={filtering ? `${filteredParts.length} of ${parts.length}` : undefined}
           >
             <div className="panel-body row nowrap">
               <input
@@ -486,7 +484,7 @@ export const LibrarianView: React.FC = () => {
                         partId: selectedPart.id,
                       })}
                     >
-                      Open in KiCad (Local)
+                      Open in KiCad
                     </a>
                     <a
                       className="btn btn-sm"
@@ -497,7 +495,7 @@ export const LibrarianView: React.FC = () => {
                         vmId: principal.assignedVmId,
                       })}
                     >
-                      Open in Remote VM KiCad
+                      Open on Cloud Hub
                     </a>
                     {safeDatasheet && (
                       <a

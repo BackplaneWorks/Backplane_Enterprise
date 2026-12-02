@@ -104,7 +104,7 @@ describe('Backplane Enterprise Web Portal E2E Workflows', () => {
       expect(screen.getByRole('heading', { name: 'Orders & BOM' })).toBeInTheDocument();
     });
 
-    const altButtons = screen.getAllByText(/1 Alternate\(s\)/);
+    const altButtons = screen.getAllByText(/1 alternate/);
     fireEvent.click(altButtons[altButtons.length - 1]);
     fireEvent.click(screen.getByText('Swap into BOM'));
     expect(screen.getByText('AMS1117-3.3')).toBeInTheDocument();
