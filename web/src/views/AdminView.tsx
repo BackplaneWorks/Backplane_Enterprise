@@ -136,8 +136,8 @@ export const AdminView: React.FC = () => {
 
       {subTab === 'gates' && (
         <div className="cols-2">
-          <GatesPanel />
           <ApprovalQueue />
+          <GatesPanel />
         </div>
       )}
 

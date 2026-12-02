@@ -167,24 +167,30 @@ export const LlmPolicySection: React.FC = () => {
               {llmPolicy.zdrRequired ? 'ZDR-Only Enforced: ON' : 'ZDR-Only Enforced: OFF'}
             </button>
           </dd>
-          <dt>External MCP servers</dt>
-          <dd className="between">
-            <span>{llmPolicy.allowExternalMcp ? 'allowed without approval' : 'need a second person’s approval'}</span>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              disabled={busy}
-              onClick={() =>
-                void save(
-                  { ...llmPolicy, allowExternalMcp: !llmPolicy.allowExternalMcp },
-                  'admin.llm_policy.external_mcp',
-                  String(!llmPolicy.allowExternalMcp),
-                )
-              }
-            >
-              {llmPolicy.allowExternalMcp ? 'Require approval' : 'Allow without approval'}
-            </button>
-          </dd>
+          {/* Admin › Approvals holds this setting (its external MCP gate). The row is here only to undo an older
+              policy that lets servers through without asking. */}
+          {llmPolicy.allowExternalMcp && (
+            <>
+            <dt>External MCP servers</dt>
+            <dd className="between">
+              <span>allowed without approval</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() =>
+                  void save(
+                    { ...llmPolicy, allowExternalMcp: false },
+                    'admin.llm_policy.external_mcp',
+                    'false',
+                  )
+                }
+              >
+                Require approval
+              </button>
+            </dd>
+            </>
+          )}
           <dt>Monthly budget</dt>
           <dd>
             {editingBudget ? (
@@ -213,7 +219,7 @@ export const LlmPolicySection: React.FC = () => {
                 </span>
                 <button
                   type="button"
-                  className="btn btn-ghost btn-sm"
+                  className="btn btn-sm"
                   onClick={() => {
                     setBudget(llmPolicy.monthlyBudgetCents !== null ? (llmPolicy.monthlyBudgetCents / 100).toString() : '');
                     setEditingBudget(true);
