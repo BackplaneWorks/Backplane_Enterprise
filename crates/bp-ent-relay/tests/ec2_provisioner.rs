@@ -390,6 +390,31 @@ async fn http_wake_with_ec2_provisioner_does_not_deadlock_and_retries_idempotent
     let vm_json: serde_json::Value = serde_json::from_slice(&create_bytes).unwrap();
     let vm_id = Uuid::parse_str(vm_json["id"].as_str().unwrap()).unwrap();
 
+    // A server that launches its machines hands nobody a machine's identity: with a device
+    // certificate or an enrollment token an admin could dial in as someone's Cloud Hub and be
+    // sent the vault secrets given to it.
+    for (path, body) in [("cert", "{}"), ("enroll", "")] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/vms/{vm_id}/{path}"))
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "/{path} on a server that launches machines");
+        let text = String::from_utf8(axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+        assert!(!text.contains("PRIVATE KEY") && !text.contains("bpe_enroll_"), "nothing of an identity in the refusal: {text}");
+    }
+    let (certs, tokens): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM boat_device_certs WHERE vm_id = $1), (SELECT count(*) FROM boat_enrollment_tokens WHERE vm_id = $1)",
+    )
+    .bind(vm_id)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!((certs, tokens), (0, 0), "and none was made");
+
     // 1. First wake: DescribeInstances returns empty, RunInstances simulates lost network response.
     // Bounded 5s timeout proves wake_vm (FOR NO KEY UPDATE) does not self-deadlock against
     // boat_enrollment_tokens FK KEY SHARE on the provisioner's second DB connection.

@@ -806,6 +806,7 @@ async fn issue_vm_cert(
     Json(req): Json<IssueCertRequest>,
 ) -> Result<Json<IssueCertResponse>> {
     principal.require(Permission::VmManage)?;
+    refuse_on_launched_machines(&state)?;
     let ttl_secs = req.ttl_secs.unwrap_or(MAX_DEVICE_CERT_TTL_SECS);
 
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
@@ -910,6 +911,7 @@ async fn mint_enrollment_token(
     Path(vm_id): Path<Uuid>,
 ) -> Result<Json<EnrollmentTokenResponse>> {
     principal.require(Permission::VmManage)?;
+    refuse_on_launched_machines(&state)?;
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     // Enrollment tokens are for cloud VMs only: a desktop hub links with its
     // owner's sign-in and never sees a token.
@@ -1158,6 +1160,21 @@ async fn boat_csr_renew(
 }
 
 // --------------------------------------------------- Desktop hub auto-link
+
+/// A device certificate or an enrollment token handed to a person is how a
+/// machine they bring themselves joins. Where this server launches the machines
+/// and enrolls them itself, nobody needs one, and one is the machine's identity:
+/// with it the holder dials in as that Cloud Hub and is sent the vault secrets
+/// its person gave it. So there the two requests are refused outright, for
+/// everyone, whatever their role.
+fn refuse_on_launched_machines(state: &RelayState) -> Result<()> {
+    if state.provisioner.launches_machines() {
+        return Err(Error::conflict(
+            "this server starts and enrolls its Cloud Hubs itself; a certificate or enrollment token is not handed out",
+        ));
+    }
+    Ok(())
+}
 
 fn refuse_desktop(state: &RelayState, row: &sqlx::postgres::PgRow, why: &'static str) -> Result<()> {
     if row.get::<String, _>("kind") != KIND_DESKTOP {
