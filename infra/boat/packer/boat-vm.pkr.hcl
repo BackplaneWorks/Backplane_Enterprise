@@ -125,6 +125,8 @@ source "amazon-ebs" "boat_vm" {
   ssh_username    = "ubuntu"
   ebs_optimized   = true
   encrypt_boot    = true
+  # The build instance takes SSH only from the machine running Packer.
+  temporary_security_group_source_public_ip = true
 
   source_ami_filter {
     filters = {
