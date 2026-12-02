@@ -415,17 +415,36 @@ async fn the_real_client_links_connects_is_reachable_by_its_owner_only_and_stops
         l.local_addr().unwrap()
     };
 
+    let hub_token_file = dir.join("hub.token");
+    std::fs::write(&hub_token_file, "local-desk-tok\n").unwrap();
+    let mock_hub_app = axum::Router::new().route(
+        "/hello",
+        axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+            if auth == "Bearer local-desk-tok" {
+                (StatusCode::OK, "hello-from-desktop")
+            } else {
+                (StatusCode::UNAUTHORIZED, "bad hub token")
+            }
+        }),
+    );
+    let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let _hub_srv = tokio::spawn(async move {
+        let _ = axum::serve(hub_listener, mock_hub_app).await;
+    });
+
     let opts = || LinkOpts {
         api_url: format!("http://127.0.0.1:{}", client_addr.port()),
         token_file: token_file.clone(),
         state_dir: state_dir.clone(),
         name: "Owner desk".into(),
-        local_hub: "http://127.0.0.1:9".into(),
+        local_hub: format!("http://{hub_addr}"),
         peer_listen: free_port(),
         ca_cert: None,
         relay_url: Some(format!("wss://localhost:{}/v1/relay/boat/connect", mtls_addr.port())),
         relink: false,
-        hub_token_file: None,
+        hub_token_file: Some(hub_token_file.clone()),
     };
     let mut client = tokio::spawn(run_desktop_link(opts()));
 
@@ -480,6 +499,17 @@ async fn the_real_client_links_connects_is_reachable_by_its_owner_only_and_stops
     assert_eq!(ws_status(tok_admin.clone()).await, 404, "an admin cannot reach someone's desktop");
     assert_eq!(ws_status(tok_colleague.clone()).await, 404);
     assert_eq!(ws_status(tok_owner.clone()).await, 101, "the owner can");
+
+    // With --hub-token-file set, the owner's phone reaches the linked desktop hub via /v1/relay/hub/{id}.
+    let http_client = reqwest::Client::new();
+    let hub_url = format!("http://127.0.0.1:{}/v1/relay/hub/{id}", client_addr.port());
+    let ok_resp = http_client.get(format!("{hub_url}/hello")).bearer_auth(&tok_owner).send().await.unwrap();
+    assert_eq!(ok_resp.status(), 200, "owner phone reaches linked desktop hub");
+    assert_eq!(ok_resp.headers().get("x-backplane-relay").and_then(|v| v.to_str().ok()), Some("hub"));
+    assert_eq!(ok_resp.text().await.unwrap(), "hello-from-desktop");
+    assert_eq!(http_client.get(format!("{hub_url}/hello")).bearer_auth(&tok_admin).send().await.unwrap().status(), 404);
+    assert_eq!(http_client.get(format!("{hub_url}/hello")).bearer_auth(&tok_colleague).send().await.unwrap().status(), 404);
+    assert_eq!(http_client.post(format!("{hub_url}/far/rpc")).bearer_auth(&tok_owner).send().await.unwrap().status(), 403);
 
     // A restart reuses the link: same machine, same certificate, no new link call.
     client.abort();
