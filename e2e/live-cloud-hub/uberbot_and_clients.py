@@ -319,19 +319,24 @@ def main():
 
         w1 = f"neonphone{int(time.time()) % 100000}"
         t1 = f"Reply with exactly this one word and nothing else: {w1}"
+        # Subscribe the phone WS to this thread (as the mobile UI does when opening a thread)
+        phone_ws.ok("thread.entries", {"thread": thb})
         before_p = len(phone_ws.pushes)
+        t_send1 = time.time()
         r1 = phone_ws.ok("message.send", {"thread": thb, "text": t1, "clientId": f"e2e-{w1}"})
         check("3.5 Phone sends message to Cloud Hub Uberbot", (r1.get("entry") or {}).get("text") == t1, json.dumps(r1)[:240])
 
         if provider_val:
             def phone_answered(ws, prompt_text, expected_word):
-                ws.pump(4)
+                ws.pump(3)
                 es = ws.ok("thread.entries", {"thread": thb}).get("entries") or []
                 idx = next((k for k, e in enumerate(es) if e.get("text") == prompt_text), None)
-                return None if idx is None else next((e for e in es[idx + 1:] if e.get("role") == "assistant" and expected_word in (e.get("text") or "")), None)
+                return None if idx is None else next((e for e in es[idx + 1:] if (e.get("kind") == "assistant" or e.get("role") == "assistant") and expected_word in (e.get("text") or "")), None)
 
-            ans1 = until(lambda: phone_answered(phone_ws, t1, w1), 240, 2)
+            ans1 = until(lambda: phone_answered(phone_ws, t1, w1), 120, 1)
             check("3.6 Uberbot answers Phone message via real model on Cloud Hub", bool(ans1))
+            if ans1:
+                note(f"phone->Uberbot answer in {time.time() - t_send1:.1f}s, {len(phone_ws.pushes) - before_p} streamed deltas")
             check("3.7 Uberbot reply streamed to Phone WS while writing", len(phone_ws.pushes) > before_p, f"{len(phone_ws.pushes) - before_p} pushes")
         else:
             note("E2E_PROVIDER_VALUE unset: skipping LLM answer assertion on phone message")
@@ -407,8 +412,11 @@ def main():
 
         w2 = f"neondesk{int(time.time()) % 100000}"
         t2 = f"Reply with exactly this one word and nothing else: {w2}"
+        desk_ws.ok("thread.entries", {"thread": remote_thb})
+        phone_ws.ok("thread.entries", {"thread": thb})
         before_d = len(desk_ws.pushes)
         before_p2 = len(phone_ws.pushes)
+        t_send2 = time.time()
         r2 = desk_ws.ok("message.send", {"thread": remote_thb, "text": t2, "clientId": f"e2e-{w2}"})
         check("4.5 Desktop sends message to Cloud Hub Uberbot over Enterprise relay",
               (r2.get("entry") or {}).get("text") == t2,
@@ -423,13 +431,16 @@ def main():
 
         if provider_val:
             def desk_answered(prompt_text, expected_word):
-                desk_ws.pump(4)
+                desk_ws.pump(2)
+                phone_ws.pump(1)
                 es = desk_ws.ok("thread.entries", {"thread": remote_thb}).get("entries") or []
                 idx = next((k for k, e in enumerate(es) if e.get("text") == prompt_text), None)
-                return None if idx is None else next((e for e in es[idx + 1:] if e.get("role") == "assistant" and expected_word in (e.get("text") or "")), None)
+                return None if idx is None else next((e for e in es[idx + 1:] if (e.get("kind") == "assistant" or e.get("role") == "assistant") and expected_word in (e.get("text") or "")), None)
 
-            ans2 = until(lambda: desk_answered(t2, w2), 240, 2)
+            ans2 = until(lambda: desk_answered(t2, w2), 120, 1)
             check("4.7 Uberbot reply returns to Desktop over Enterprise relay", bool(ans2))
+            if ans2:
+                note(f"desktop->Uberbot answer in {time.time() - t_send2:.1f}s, desk_deltas={len(desk_ws.pushes) - before_d} phone_deltas={len(phone_ws.pushes) - before_p2}")
             check("4.8 Uberbot reply streamed live to Desktop AND Phone simultaneously",
                   len(desk_ws.pushes) > before_d and len(phone_ws.pushes) > before_p2,
                   f"desk_pushes={len(desk_ws.pushes) - before_d} phone_pushes={len(phone_ws.pushes) - before_p2}")
