@@ -1,21 +1,21 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { billingApi } from '../api/billing';
 import { api } from '../api/endpoints';
 import { BillingPlans } from '../components/BillingPlans';
 import { BridgesPanel } from '../components/BridgesPanel';
-import { Empty, PageHead, Panel, Stat, Status, Tag } from '../components/ui';
+import { PageHead, Panel, Stat, Status } from '../components/ui';
 import { useSession } from '../context/SessionContext';
 import { fmtTime, humanize, usd } from '../lib/format';
 import { sanitizeExternalUrl } from '../lib/safeUrl';
-import type { AdminSection, BoatVm } from '../types/domain';
+import type { AdminSection } from '../types/domain';
 
 const SECTIONS: Array<[AdminSection, string]> = [
-  ['llm', 'LLM Policy & ZDR'],
-  ['sso', 'SSO & RBAC'],
-  ['vms', 'Remote VMs'],
-  ['gates', 'Approval Gates'],
-  ['bridges', 'External Bridges'],
-  ['billing', 'Mail & Stripe Billing'],
-  ['audit', 'KMS & Audit Log'],
+  ['sso', 'Members & SSO'],
+  ['llm', 'Models'],
+  ['gates', 'Approvals'],
+  ['bridges', 'Bridges'],
+  ['billing', 'Billing'],
+  ['audit', 'Audit & keys'],
 ];
 
 type ChainState = 'unchecked' | 'valid' | 'broken';
@@ -30,9 +30,6 @@ export const AdminView: React.FC = () => {
     adminSection: subTab,
     navigate,
     sandboxMode,
-    boatVms,
-    setBoatVms,
-    mailConnectors,
     billing,
     auditLogs,
     keyInfo,
@@ -42,56 +39,15 @@ export const AdminView: React.FC = () => {
   } = useSession();
 
   const [chain, setChain] = useState<{ state: ChainState; count?: number }>({ state: 'unchecked' });
-  const [unlinking, setUnlinking] = useState<string | null>(null);
-
-  const handleUnlinkDesktop = async (vm: BoatVm) => {
-    try {
-      if (!sandboxMode) await api.unlinkDesktopHub(vm.id);
-      setBoatVms((prev) => prev.filter((v) => v.id !== vm.id));
-      recordAudit('desktop_machine.unlinked', vm.name);
-      notify(
-        'success',
-        `${vm.name} unlinked. It stays unlinked until its owner links it again there, or, if it is not yours, until an admin allows it again.`,
-      );
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Could not unlink desktop hub');
-    } finally {
-      setUnlinking(null);
-    }
-  };
-
-  const handleToggleVm = async (vmId: string, action: 'wake' | 'stop') => {
-    try {
-      if (!sandboxMode) {
-        // The server's answer is the truth: a woken VM is `waking` until its tunnel dials in.
-        const updated = action === 'wake' ? await api.wakeBoatVm(vmId) : await api.stopBoatVm(vmId);
-        setBoatVms((prev) => prev.map((vm) => (vm.id === vmId ? { ...vm, ...updated } : vm)));
-        recordAudit(`vm.${action}`, vmId);
-        notify(
-          'success',
-          action === 'wake'
-            ? `Wake requested for ${updated.name ?? vmId}.`
-            : `VM ${updated.name ?? vmId} stopped.`,
-        );
-        return;
-      }
-      setBoatVms((prev) =>
-        prev.map((vm) =>
-          vm.id === vmId
-            ? {
-                ...vm,
-                tunnelState: action === 'wake' ? 'connected_mtls' : 'stopped',
-                idleMinutes: action === 'wake' ? 0 : vm.idleMinutes,
-              }
-            : vm,
-        ),
-      );
-      recordAudit(`vm.${action}`, vmId);
-      notify('success', `VM ${vmId} ${action === 'wake' ? 'woken' : 'stopped'}.`);
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'VM action failed');
-    }
-  };
+  // Whether this server bills at all: one that does not has no subscription to manage.
+  const [billed, setBilled] = useState(true);
+  useEffect(() => {
+    if (sandboxMode) return;
+    billingApi
+      .status()
+      .then((st) => setBilled(st.enforced))
+      .catch(() => setBilled(true));
+  }, [sandboxMode]);
 
   const handleVerifyAuditChain = async () => {
     try {
@@ -147,7 +103,6 @@ export const AdminView: React.FC = () => {
     }
   };
 
-  const vmsUp = boatVms.filter((vm) => vm.tunnelState === 'connected_mtls').length;
   // The server says `none` (or nothing) until a subscription exists.
   const subscribed = Boolean(billing.subscriptionStatus) && billing.subscriptionStatus !== 'none';
   // A cancelled or never-completed subscription can start a new checkout.
@@ -158,7 +113,7 @@ export const AdminView: React.FC = () => {
     <>
       <PageHead title="Admin" />
 
-      <div className="tabs" role="tablist">
+      <div className="tabs" role="tablist" aria-label="Admin sections">
         {SECTIONS.map(([id, label]) => (
           <button
             key={id}
@@ -174,154 +129,6 @@ export const AdminView: React.FC = () => {
       </div>
 
       {subTab === 'sso' && <IdentitySection />}
-
-      {subTab === 'vms' && (
-        <>
-          <div className="stats">
-            <Stat label="Enrolled" value={boatVms.length} sub="Remote VMs" />
-            <Stat
-              label="Connected"
-              value={vmsUp}
-              tone={vmsUp > 0 ? 'ok' : 'plain'}
-              sub="online"
-            />
-            <Stat
-              label="Metered this month"
-              value={
-                <>
-                  {boatVms
-                    .filter((vm) => vm.kind !== 'desktop')
-                    .reduce((acc, vm) => acc + vm.meteredHoursMonth, 0)
-                    .toFixed(1)}
-                  <small> h</small>
-                </>
-              }
-              sub="across the fleet"
-            />
-            <Stat label="Cert TTL" value="≤ 24 h" sub="auto-renewed" />
-          </div>
-
-          <Panel title="Managed VM fleet">
-            {boatVms.length === 0 ? (
-              <Empty title="No remote VMs enrolled" icon="vm" variant="canvas">
-                Enrolled remote VMs appear here with their status and usage.
-              </Empty>
-            ) : (
-              <div className="tbl-wrap">
-                <table className="tbl">
-                  <thead>
-                    <tr>
-                      <th>VM</th>
-                      <th>Assigned to</th>
-                      <th>KiCad</th>
-                      <th>Tunnel</th>
-                      <th>Cert expires</th>
-                      <th className="r">Idle</th>
-                      <th className="r">Metered</th>
-                      <th className="r">Control</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {boatVms.map((vm) => {
-                      const desktop = vm.kind === 'desktop';
-                      return (
-                        <tr key={vm.id}>
-                          <td>
-                            <div className="cell-main">
-                              {vm.name}
-                              {desktop && (
-                                <>
-                                  {' '}
-                                  <Tag>Desktop hub</Tag>
-                                </>
-                              )}
-                            </div>
-                            <div className="cell-sub">{desktop ? 'Linked on sign-in' : vm.region}</div>
-                          </td>
-                          <td className="dim">{vm.assignedUserEmail}</td>
-                          <td>{desktop ? <span className="faint">—</span> : vm.kicadVersion}</td>
-                          <td>
-                            {desktop ? (
-                              <Status tone={vm.tunnelState === 'connected_mtls' ? 'ok' : 'idle'}>
-                                {vm.tunnelState === 'connected_mtls' ? 'connected' : 'away'}
-                              </Status>
-                            ) : (
-                              <Status
-                                tone={
-                                  vm.tunnelState === 'connected_mtls'
-                                    ? 'ok'
-                                    : vm.tunnelState === 'waking'
-                                      ? 'accent'
-                                      : 'idle'
-                                }
-                                pulse={vm.tunnelState === 'waking'}
-                              >
-                                {vm.tunnelState}
-                              </Status>
-                            )}
-                          </td>
-                          <td className="faint nowrap">{fmtTime(vm.certExpiresAt)}</td>
-                          <td className="num r">{desktop ? <span className="faint">—</span> : `${vm.idleMinutes} min`}</td>
-                          <td className="num r">
-                            {desktop ? (
-                              <span className="faint">Unmetered</span>
-                            ) : (
-                              `${vm.meteredHoursMonth.toFixed(1)} h`
-                            )}
-                          </td>
-                          <td className="r shrink">
-                            {desktop ? (
-                              unlinking === vm.id ? (
-                                <div className="row tight nowrap">
-                                  <button
-                                    type="button"
-                                    className="btn btn-danger btn-sm"
-                                    onClick={() => void handleUnlinkDesktop(vm)}
-                                  >
-                                    Unlink desktop hub
-                                  </button>
-                                  <button type="button" className="btn btn-sm" onClick={() => setUnlinking(null)}>
-                                    Cancel
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost btn-sm"
-                                  aria-label={`Unlink ${vm.name}`}
-                                  onClick={() => setUnlinking(vm.id)}
-                                >
-                                  Unlink
-                                </button>
-                              )
-                            ) : vm.tunnelState === 'stopped' ? (
-                              <button
-                                type="button"
-                                className="btn btn-success btn-sm"
-                                onClick={() => void handleToggleVm(vm.id, 'wake')}
-                              >
-                                Wake VM
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                className="btn btn-danger btn-sm"
-                                onClick={() => void handleToggleVm(vm.id, 'stop')}
-                              >
-                                Stop VM
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Panel>
-        </>
-      )}
 
       {subTab === 'llm' && <LlmPolicySection />}
 
@@ -339,19 +146,25 @@ export const AdminView: React.FC = () => {
           <div className="stats">
             <Stat
               label="Plan"
-              value={<span className="stat-text">{billing.planName}</span>}
-              sub={subscribed ? humanize(billing.subscriptionStatus ?? '') : 'no subscription yet'}
+              value={<span className="stat-text">{billed ? billing.planName : 'Not billed'}</span>}
+              sub={
+                !billed
+                  ? 'this server does not bill'
+                  : subscribed
+                    ? humanize(billing.subscriptionStatus ?? '')
+                    : 'no subscription yet'
+              }
             />
             <Stat
               label="Seats"
               value={
                 <>
                   {billing.seatsActive}
-                  <small> / {billing.seatsIncluded} included</small>
+                  {billed && <small> / {billing.seatsIncluded} included</small>}
                 </>
               }
-              tone={seatsOver ? 'warn' : 'plain'}
-              sub={seatsOver ? 'over the included count' : 'active members'}
+              tone={billed && seatsOver ? 'warn' : 'plain'}
+              sub={billed && seatsOver ? 'over the included count' : 'active members'}
             />
             <Stat
               label="VM hours"
@@ -363,54 +176,59 @@ export const AdminView: React.FC = () => {
               }
               sub="this cycle"
             />
-            <Stat
-              label="Est. invoice"
-              value={usd(billing.estimatedInvoiceUsd)}
-              sub={
-                billing.currentPeriodEnd
-                  ? `period ends ${fmtTime(billing.currentPeriodEnd)}`
-                  : 'this cycle'
-              }
-            />
+            {billed && (
+              <Stat
+                label="Est. invoice"
+                value={usd(billing.estimatedInvoiceUsd)}
+                sub={
+                  billing.currentPeriodEnd
+                    ? `period ends ${fmtTime(billing.currentPeriodEnd)}`
+                    : 'this cycle'
+                }
+              />
+            )}
           </div>
 
-          <Panel
-            title="Subscription"
-            meta="Stripe"
-            actions={
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={() => void handleOpenBillingPortal()}
-              >
-                Open Stripe Billing Portal
-              </button>
-            }
-          >
-            <dl className="kv flush wide">
-              <dt>Stripe customer</dt>
-              <dd className={billing.stripeCustomerLinked ? 'c-ok' : 'faint'}>
-                {billing.stripeCustomerLinked ? 'linked' : 'not linked'}
-              </dd>
-              <dt>Subscription</dt>
-              <dd>{subscribed ? humanize(billing.subscriptionStatus ?? '') : 'none'}</dd>
-              <dt>Plan</dt>
-              <dd>
-<BillingPlans
+          {/* One job per state: subscribe when there is nothing, otherwise manage it in Stripe. */}
+          {!billed ? (
+            <Panel title="Subscription">
+              <div className="panel-note">
+                Nothing to manage and nothing is charged. VM hours are still counted, and the monthly VM-minute limit
+                still applies.
+              </div>
+            </Panel>
+          ) : canCheckout ? (
+            <Panel title="Subscribe" meta="Stripe Checkout">
+              <div className="panel-body">
+                <BillingPlans
                   sandboxMode={sandboxMode}
-                  subscribed={!canCheckout}
+                  subscribed={false}
                   seatsActive={billing.seatsActive}
                   notify={notify}
                 />
-              </dd>
-              <dt>Order mailboxes</dt>
-              <dd>
-                {mailConnectors.length === 0
-                  ? 'none connected'
-                  : mailConnectors.map((m) => m.mailboxEmail).join(', ')}
-              </dd>
-            </dl>
-          </Panel>
+              </div>
+              {billing.stripeCustomerLinked && (
+                <div className="panel-foot">
+                  <span>Past invoices and cards</span>
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => void handleOpenBillingPortal()}>
+                    Open Stripe Billing Portal
+                  </button>
+                </div>
+              )}
+            </Panel>
+          ) : (
+            <Panel
+              title="Subscription"
+              meta={humanize(billing.subscriptionStatus ?? '')}
+              actions={
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleOpenBillingPortal()}>
+                  Open Stripe Billing Portal
+                </button>
+              }
+            >
+              <div className="panel-note">Change plan or seats, update cards and download invoices in Stripe.</div>
+            </Panel>
+          )}
         </>
       )}
 

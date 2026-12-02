@@ -28,7 +28,7 @@ export type Permission =
 
 export type NavTab = 'overview' | 'codev' | 'librarian' | 'purchasing' | 'workspace' | 'admin';
 
-export type AdminSection = 'llm' | 'sso' | 'vms' | 'gates' | 'bridges' | 'billing' | 'audit';
+export type AdminSection = 'sso' | 'llm' | 'gates' | 'bridges' | 'billing' | 'audit';
 
 export interface Principal {
   tenantId: string;

@@ -31,7 +31,7 @@ describe('Backplane Enterprise Web Portal E2E Workflows', () => {
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Boards & Review' })).toBeInTheDocument();
     });
-    expect(screen.getByText(/DEMO DATA — Sandbox preview active/i)).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/Sandbox preview — demo data/i);
 
     // Drop a pin on the SVG board viewport
     const svg = screen.getByRole('img', { name: /Aether Flight Controller v4 pcb viewport/i });
@@ -113,7 +113,7 @@ describe('Backplane Enterprise Web Portal E2E Workflows', () => {
     expect(screen.getByText('ORD-2026-0901 transitioned to ordered.')).toBeInTheDocument();
   });
 
-  it('supports Org Admin ZDR toggle, Remote VM wake, approval queue, and KMS DEK rotation', async () => {
+  it('supports Org Admin ZDR toggle, approval queue, KMS DEK rotation and bridges', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByText('Enter as Org Admin')).toBeInTheDocument();
@@ -124,27 +124,27 @@ describe('Backplane Enterprise Web Portal E2E Workflows', () => {
       expect(screen.getByRole('heading', { name: 'Admin' })).toBeInTheDocument();
     });
 
-    // LLM Policy & ZDR toggle
+    // Admin opens on Members & SSO; the fleet is not an Admin tab any more (Workspace → Cloud Hubs).
+    expect(screen.getByRole('tab', { name: 'Members & SSO' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByRole('tab', { name: /VMs/ })).not.toBeInTheDocument();
+
+    // Models: ZDR toggle
+    fireEvent.click(screen.getByRole('tab', { name: 'Models' }));
     fireEvent.click(screen.getByText('ZDR-Only Enforced: OFF'));
     expect(screen.getByText('ZDR-Only Enforced: ON')).toBeInTheDocument();
 
-    // Remote VMs wake
-    fireEvent.click(screen.getByText('Remote VMs'));
-    fireEvent.click(screen.getByText('Wake VM'));
-    expect(screen.getByText(/VM .* woken\./)).toBeInTheDocument();
-
-    // Approval Gates
-    fireEvent.click(screen.getByText('Approval Gates'));
+    // Approvals
+    fireEvent.click(screen.getByRole('tab', { name: 'Approvals' }));
     fireEvent.click(screen.getByText('Approve'));
     await waitFor(() => expect(screen.getByText('Place an order: request approved.')).toBeInTheDocument());
 
-    // KMS & Audit Log
-    fireEvent.click(screen.getByText('KMS & Audit Log'));
+    // Audit & keys
+    fireEvent.click(screen.getByRole('tab', { name: 'Audit & keys' }));
     fireEvent.click(screen.getByText('Rotate Tenant DEK'));
     expect(screen.getByText('Tenant DEK rotated to version 4.')).toBeInTheDocument();
 
-    // External Bridges & Scoped Agent Peers
-    fireEvent.click(screen.getByText('External Bridges'));
+    // Bridges
+    fireEvent.click(screen.getByRole('tab', { name: 'Bridges' }));
     expect(screen.getByText('Dots + Grok Hardware Ops')).toBeInTheDocument();
 
     fireEvent.change(screen.getByPlaceholderText('Dots + Grok Hardware Bot'), {

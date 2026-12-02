@@ -29,9 +29,8 @@ import type {
 
 const NAV_TABS: readonly NavTab[] = ['overview', 'codev', 'librarian', 'purchasing', 'workspace', 'admin'];
 const ADMIN_SECTIONS: readonly AdminSection[] = [
-  'llm',
   'sso',
-  'vms',
+  'llm',
   'gates',
   'bridges',
   'billing',
@@ -64,6 +63,8 @@ const EMPTY_BILLING: BillingSummary = {
 /** `#/admin/audit` -> { tab: 'admin', section: 'audit' } */
 function parseHash(hash: string): { tab: NavTab | null; section: AdminSection | null } {
   const [rawTab, rawSection] = hash.replace(/^#\/?/, '').split('/');
+  // The VM fleet used to be an Admin section; Cloud Hubs now live in one place, the Workspace.
+  if (rawTab === 'admin' && rawSection === 'vms') return { tab: 'workspace', section: null };
   const tab = NAV_TABS.find((t) => t === rawTab) ?? null;
   const section = ADMIN_SECTIONS.find((sec) => sec === rawSection) ?? null;
   return { tab, section };
@@ -164,7 +165,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [loading, setLoading] = useState(true);
   const [sandboxMode, setSandboxMode] = useState(false);
   const [activeTab, setActiveTabState] = useState<NavTab>('codev');
-  const [adminSection, setAdminSection] = useState<AdminSection>('llm');
+  const [adminSection, setAdminSection] = useState<AdminSection>('sso');
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [loadErrors, setLoadErrors] = useState<string[]>([]);
   const [sessionEnded, setSessionEnded] = useState(false);
@@ -221,7 +222,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const next = activeTab === 'admin' ? `#/admin/${adminSection}` : `#/${activeTab}`;
     // Always land on `/#/tab`: a return path (`/purchasing?mail=…`, `/login?error=…`) is spent once read.
     const clean = window.location.pathname === '/' && window.location.search === '';
-    if (window.location.hash !== next || !clean) {
+    // The Workspace keeps its own section in the address (`#/workspace/vault`): leave it alone.
+    const within = activeTab === 'workspace' && window.location.hash.startsWith(`${next}/`);
+    if ((window.location.hash !== next && !within) || !clean) {
       window.history.replaceState(null, '', `/${next}`);
     }
   }, [principal, activeTab, adminSection]);
@@ -440,7 +443,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setPrincipal(nextPrincipal);
     setSandboxMode(true);
     setActiveTabState(getDefaultTabForRole(role));
-    setAdminSection('llm');
+    setAdminSection('sso');
     // The banner and the top bar already say this is the sandbox: no toast over the page.
     setToast(null);
     });

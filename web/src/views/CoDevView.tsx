@@ -167,9 +167,9 @@ export const CoDevView: React.FC = () => {
                     Part library
                   </button>
                 )}
-                {canAccessTab(principal, 'admin') && (
-                  <button type="button" className="btn" onClick={() => navigate('admin', 'vms')}>
-                    Enroll a remote VM
+                {canAccessTab(principal, 'workspace') && (
+                  <button type="button" className="btn" onClick={() => navigate('workspace')}>
+                    Start a Cloud Hub
                   </button>
                 )}
               </>

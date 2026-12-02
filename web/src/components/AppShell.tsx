@@ -2,35 +2,24 @@ import React, { useEffect, useState } from 'react';
 import { useSession } from '../context/SessionContext';
 import { initials, personName } from '../lib/format';
 import { canAccessTab, roleLabel } from '../lib/rbac';
-import type { AdminSection, NavTab } from '../types/domain';
+import type { NavTab } from '../types/domain';
 import { BillingBanner } from './BillingBanner';
-import { Icon, Mark, Status, ThemeSwitch, type IconName } from './ui';
+import { Icon, Mark, ThemeSwitch, type IconName } from './ui';
 
-const TABS: Array<{ id: NavTab; label: string; crumb: string; icon: IconName }> = [
-  { id: 'overview', label: 'Overview', crumb: 'overview', icon: 'overview' },
-  { id: 'codev', label: 'Boards & Review', crumb: 'boards', icon: 'board' },
-  { id: 'librarian', label: 'Library', crumb: 'library', icon: 'library' },
-  { id: 'purchasing', label: 'Orders', crumb: 'orders', icon: 'orders' },
-  { id: 'workspace', label: 'Workspace', crumb: 'workspace', icon: 'workspace' },
-  { id: 'admin', label: 'Admin', crumb: 'admin', icon: 'admin' },
+const TABS: Array<{ id: NavTab; label: string; icon: IconName }> = [
+  { id: 'overview', label: 'Overview', icon: 'overview' },
+  { id: 'codev', label: 'Boards & Review', icon: 'board' },
+  { id: 'librarian', label: 'Library', icon: 'library' },
+  { id: 'purchasing', label: 'Orders', icon: 'orders' },
+  { id: 'workspace', label: 'Workspace', icon: 'workspace' },
+  { id: 'admin', label: 'Admin', icon: 'admin' },
 ];
-
-const ADMIN_CRUMBS: Record<AdminSection, string> = {
-  llm: 'llm-policy',
-  sso: 'members',
-  vms: 'vm-fleet',
-  gates: 'approvals',
-  bridges: 'bridges',
-  billing: 'billing',
-  audit: 'audit',
-};
 
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
     principal,
     sandboxMode,
     activeTab,
-    adminSection,
     setActiveTab,
     toast,
     clearToast,
@@ -38,7 +27,6 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     refreshAll,
     loadErrors,
     enterSandboxAsRole,
-    boatVms,
     boards,
     parts,
     orders,
@@ -64,10 +52,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
   if (!principal) return null;
 
-  const connectedVmCount = boatVms.filter((vm) => vm.tunnelState === 'connected_mtls').length;
   const pendingCount = pendingApprovals.filter((a) => a.status === 'pending').length;
   const name = personName(principal.displayName, principal.email);
-  const current = TABS.find((t) => t.id === activeTab) ?? TABS[0];
 
   const counts: Partial<Record<NavTab, number>> = {
     codev: boards.length,
@@ -87,9 +73,6 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
         <div className="org">
           <div className="org-name trunc">{principal.tenantName}</div>
-          <div className="org-id trunc">
-            {principal.tenantSlug} · {principal.tenantId.slice(0, 8)}
-          </div>
         </div>
 
         <nav className="nav">
@@ -136,60 +119,33 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               {initials(name)}
             </span>
             <div className="who-text grow">
-              <div className="who-name trunc">{name}</div>
-              <div className="who-role trunc">{roleLabel(principal.role)}</div>
+              <div className="who-name trunc" title={principal.email}>
+                {name}
+              </div>
+              <div className="who-role trunc">
+                {roleLabel(principal.role)}
+                {!sandboxMode && (
+                  <>
+                    {' · '}
+                    <span className="who-live">live session</span>
+                  </>
+                )}
+              </div>
             </div>
           </div>
-          <button type="button" className="btn btn-sm" onClick={() => void signOut()}>
-            Sign Out
-          </button>
+          <div className="side-tools">
+            <ThemeSwitch />
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void signOut()}>
+              Sign out
+            </button>
+          </div>
         </div>
       </aside>
 
       <div className="main">
-        <header className="top">
-          <div className="crumbs">
-            <span>{principal.tenantSlug}</span>
-            <span>/</span>
-            <b>{current.crumb}</b>
-            {activeTab === 'admin' && (
-              <>
-                <span>/</span>
-                <b>{ADMIN_CRUMBS[adminSection]}</b>
-              </>
-            )}
-          </div>
-
-          <div className="top-meta">
-            <span className="hide-narrow">
-              {boatVms.length === 0 ? (
-                <Status tone="idle">no VMs</Status>
-              ) : (
-                <Status tone={connectedVmCount > 0 ? 'ok' : 'idle'}>
-                  {connectedVmCount}/{boatVms.length} VMs online
-                </Status>
-              )}
-            </span>
-            <span className="hide-phone">
-              {sandboxMode ? (
-                <Status tone="warn">sandbox preview</Status>
-              ) : (
-                <Status tone="ok">live session</Status>
-              )}
-            </span>
-            <span className="faint hide-narrow">{principal.email}</span>
-            <ThemeSwitch />
-            <button type="button" className="btn btn-sm show-narrow" onClick={() => void signOut()}>
-              Sign out
-            </button>
-          </div>
-        </header>
-
         {sandboxMode && (
           <div className="banner" role="alert">
-            <strong>
-              DEMO DATA — Sandbox preview active. Demo data only; not connected to a live tenant.
-            </strong>
+<strong>Sandbox preview</strong> — demo data only.
           </div>
         )}
 

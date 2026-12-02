@@ -22,9 +22,7 @@ export const BillingPlans: React.FC<{
   const [seats, setSeats] = useState(Math.max(1, seatsActive));
   const [busy, setBusy] = useState(false);
 
-  if (subscribed) {
-    return <span className="dim">Change plan or seats, update cards and download invoices in the billing portal.</span>;
-  }
+  if (subscribed) return null;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -47,7 +45,7 @@ export const BillingPlans: React.FC<{
   return (
     <form className="row tight" onSubmit={(e) => void submit(e)}>
       <select
-        className="input"
+        className="select fit"
         aria-label="Plan"
         value={plan}
         onChange={(e) => setPlan(e.target.value as BillingPlan)}
@@ -69,7 +67,7 @@ export const BillingPlans: React.FC<{
           onChange={(e) => setSeats(Math.min(10000, Math.max(1, Number(e.target.value) || 1)))}
         />
       )}
-      <button type="submit" className="btn btn-sm" disabled={busy}>
+      <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
         {busy ? 'Opening…' : 'Subscribe'}
       </button>
       <span className="dim">{PLANS.find((p) => p.id === plan)?.detail} · tax added at checkout</span>

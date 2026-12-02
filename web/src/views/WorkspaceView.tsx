@@ -9,14 +9,13 @@ import { MachinesSection } from './workspace/MachinesSection';
 import { SettingsSection } from './workspace/SettingsSection';
 import { VaultSection } from './workspace/VaultSection';
 
-export type WorkspaceSection = 'machines' | 'bots' | 'vault' | 'settings' | 'access' | 'account';
+export type WorkspaceSection = 'machines' | 'bots' | 'vault' | 'settings' | 'account';
 
 const SECTIONS: Array<{ id: WorkspaceSection; label: string }> = [
-  { id: 'machines', label: 'Machines' },
+  { id: 'machines', label: 'Cloud Hubs' },
   { id: 'bots', label: 'Shared bots' },
   { id: 'vault', label: 'Vault' },
   { id: 'settings', label: 'Settings sync' },
-  { id: 'access', label: 'Access tokens' },
   { id: 'account', label: 'Account' },
 ];
 
@@ -25,6 +24,8 @@ function sectionFromHash(): WorkspaceSection | null {
   if (typeof window === 'undefined') return null;
   const [tab, raw] = window.location.hash.replace(/^#\/?/, '').split('/');
   if (tab !== 'workspace') return null;
+  // Access tokens used to be a tab of their own; they are part of Account now.
+  if (raw === 'access') return 'account';
   return SECTIONS.find((s) => s.id === raw)?.id ?? null;
 }
 
@@ -54,7 +55,6 @@ export const WorkspaceView: React.FC<{ initialSection?: WorkspaceSection }> = ({
     bots: hasPermission(principal, 'LlmUse') || hasPermission(principal, 'BotsManage'),
     vault: hasPermission(principal, 'SecretsRead'),
     settings: true,
-    access: true,
     account: true,
   };
   const sections = SECTIONS.filter((s) => can[s.id]);
@@ -82,8 +82,12 @@ export const WorkspaceView: React.FC<{ initialSection?: WorkspaceSection }> = ({
         {section === 'bots' && <BotsSection />}
         {section === 'vault' && <VaultSection />}
         {section === 'settings' && <SettingsSection />}
-        {section === 'access' && <AccessSection />}
-        {section === 'account' && <AccountSection />}
+        {section === 'account' && (
+          <div className="stack lg-gap">
+            <AccessSection />
+            <AccountSection />
+          </div>
+        )}
       </div>
     </>
   );

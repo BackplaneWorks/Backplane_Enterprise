@@ -191,42 +191,15 @@
   min-height: 0;
 }
 
-.top {
-  flex: none;
+.side-tools {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  height: var(--top-h);
-  padding: 0 20px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg);
+  gap: 4px;
 }
 
-.crumbs {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--faint);
-  white-space: nowrap;
-}
-
-.crumbs b {
-  color: var(--text);
-  font-weight: 500;
-}
-
-.top-meta {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  min-width: 0;
-  font-family: var(--mono);
-  font-size: 11.5px;
-  white-space: nowrap;
+.who-live {
+  color: var(--ok);
 }
 
 .banner {
@@ -592,17 +565,28 @@
     display: none;
   }
 
+  /* No rail at this width: the foot's tools ride in the brand row, the rest of it goes. */
+  .side {
+    position: relative;
+  }
+
   .side-foot {
+    position: absolute;
+    top: 0;
+    right: 12px;
+    height: var(--top-h);
+    flex-direction: row;
+    align-items: center;
+    padding: 0;
+    border-top: 0;
+  }
+
+  .side-foot .field {
     display: none;
   }
 
-  .top-meta .hide-narrow {
-    display: none;
-  }
-
-  /* the sidebar's foot is gone at this width: sign-out moves to the top bar */
-  .top-meta .btn.show-narrow {
-    display: inline-flex;
+  .side-tools {
+    gap: 8px;
   }
 
   .login {
@@ -638,42 +622,8 @@
   }
 }
 
-.btn.show-narrow {
-  display: none;
-}
-
 .login-foot {
   align-items: center;
-}
-
-.crumbs {
-  overflow: hidden;
-}
-
-.top-meta {
-  flex: none;
-}
-
-@media (max-width: 560px) {
-  .top {
-    padding: 0 12px;
-    gap: 10px;
-  }
-
-  .top-meta {
-    gap: 8px;
-  }
-
-  .top-meta .hide-phone {
-    display: none;
-  }
-}
-
-/* The current place is cut with an ellipsis when the bar runs out of room. */
-.crumbs b:last-child {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* A load failure: said plainly above the page, with the way out beside it. */
@@ -696,4 +646,11 @@
 .boot-title {
   color: var(--text);
   font-size: 13px;
+}
+
+/* A phone has no room for the tier word beside the theme switch and sign-out. */
+@media (max-width: 560px) {
+  .brand-tier {
+    display: none;
+  }
 }

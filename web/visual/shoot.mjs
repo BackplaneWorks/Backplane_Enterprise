@@ -40,8 +40,8 @@ const VIEWPORTS = quick
       { name: '390', w: 390, h: 844, mobile: true },
     ];
 const THEMES = ['dark', 'light'];
-const ADMIN = ['llm', 'sso', 'vms', 'gates', 'bridges', 'billing', 'audit'].map((s) => `admin/${s}`);
-const WORKSPACE = ['machines', 'bots', 'vault', 'settings', 'access'].map((s) => `workspace/${s}`);
+const ADMIN = ['sso', 'llm', 'gates', 'bridges', 'billing', 'audit'].map((s) => `admin/${s}`);
+const WORKSPACE = ['machines', 'bots', 'vault', 'settings', 'account'].map((s) => `workspace/${s}`);
 // The sandbox button label on the sign-in page, and the routes worth a picture for that role.
 const ROLES = [
   { role: 'org_admin', button: 'Enter as Org Admin', routes: ['overview', 'codev', 'librarian', 'purchasing', ...WORKSPACE, ...ADMIN] },
@@ -59,7 +59,7 @@ const OPEN_STATES = {
     { route: 'workspace/vault', name: 'workspace-vault-open', press: ['Add org secret', 'Reveal'] },
     { route: 'workspace/settings', name: 'workspace-settings-open', press: ['View', 'Edit baseline'] },
     { route: 'workspace/machines', name: 'workspace-machines-open', press: ['Connect', 'Enroll'] },
-    { route: 'workspace/access', name: 'workspace-token-form', press: ['New access token', 'Only selected scopes'] },
+    { route: 'workspace/account', name: 'workspace-token-form', press: ['New access token', 'Only selected scopes'] },
   ],
 };
 const EXTRA_ROUTES = (process.env.VISUAL_ROUTES || '').split(',').filter(Boolean);
