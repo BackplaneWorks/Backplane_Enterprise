@@ -1494,3 +1494,22 @@ ul.notes {
     display: inline;
   }
 }
+
+@media (max-width: 560px) {
+  /* A stat strip is two columns on a phone: a lone last tile takes the whole row
+     instead of leaving an empty box beside it. */
+  .stats > .stat:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+
+  /* A list card has room for its whole title on a phone. */
+  .item .between > .trunc {
+    white-space: normal;
+  }
+}
+
+/* A table row's several actions: kept to the right, two to a line when the table is tight. */
+.row-actions {
+  justify-content: flex-end;
+  min-width: 190px;
+}

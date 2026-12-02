@@ -593,7 +593,10 @@ export const IdentitySection: React.FC = () => {
                           {u.status}
                         </Status>
                       </td>
-                      <td className="faint nowrap">{fmtTime(u.lastLoginAt, 'never')}</td>
+                      <td className="faint nowrap">
+                        <span className="phone-only">signed in </span>
+                        {fmtTime(u.lastLoginAt, 'never')}
+                      </td>
                       <td className="shrink">
                         {roleSelect(u.role, (role) => void handleRoleChange(u.id, role), `Role for ${u.email}`)}
                       </td>
