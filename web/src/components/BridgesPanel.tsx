@@ -299,9 +299,7 @@ export const BridgesPanel: React.FC = () => {
                 <tr>
                   <th>Name</th>
                   <th>Adapter</th>
-                  <th>Inbound endpoint</th>
                   <th>Peer scopes</th>
-                  <th>Secret</th>
                   <th>Status</th>
                   <th className="r">Actions</th>
                 </tr>
@@ -312,12 +310,14 @@ export const BridgesPanel: React.FC = () => {
                     <td>
                       <strong className="cell-main">{b.name}</strong>
                       <div className="cell-sub">{b.subscribedEvents.join(', ') || 'no events'}</div>
+                      <div className="cell-sub mono break" title="Inbound endpoint and the end of its signing secret">
+                        {b.inboundPath} · secret {b.secretHint}
+                      </div>
                     </td>
                     <td>
                       <div>{b.kind}</div>
                       <div className="cell-sub">{b.direction}</div>
                     </td>
-                    <td className="dim break">{b.inboundPath}</td>
                     <td>
                       {b.peerEnabled ? (
                         <div className="row tight">
@@ -331,7 +331,6 @@ export const BridgesPanel: React.FC = () => {
                         <span className="faint">peer off</span>
                       )}
                     </td>
-                    <td className="dim nowrap">{b.secretHint}</td>
                     <td>
                       <Status tone={b.enabled ? 'ok' : 'warn'}>
                         {b.enabled ? 'enabled' : 'paused'}

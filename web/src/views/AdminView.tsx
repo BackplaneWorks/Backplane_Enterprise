@@ -241,7 +241,7 @@ export const AdminView: React.FC = () => {
             actions={
               <button
                 type="button"
-                className="btn btn-primary btn-sm"
+                className="btn btn-sm"
                 onClick={() => void handleRotateDek()}
               >
                 Rotate Tenant DEK

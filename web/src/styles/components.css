@@ -651,6 +651,27 @@ button.stat:hover {
   padding-right: 12px;
 }
 
+/* On a phone a wide list stacks: the label over its value, a value's action wrapping beneath it. */
+@media (max-width: 560px) {
+  .kv.wide {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .kv.wide dt {
+    min-width: 0;
+    padding-bottom: 0;
+    border-bottom: 0;
+  }
+
+  .kv.wide.flush dd {
+    padding-left: 12px;
+  }
+
+  .kv.wide .between {
+    flex-wrap: wrap;
+  }
+}
+
 /* Row lists */
 .item {
   display: flex;
