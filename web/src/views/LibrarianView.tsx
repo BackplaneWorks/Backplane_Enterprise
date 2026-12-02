@@ -498,43 +498,47 @@ export const LibrarianView: React.FC = () => {
                   </div>
                 </div>
 
-                {(canWrite || canRelease) && selectedPart.lifecycle !== 'Obsolete' && (
-                  <div className="panel-foot">
-                    <span>Lifecycle</span>
-                    <div className="row tight">
-                      {canWrite && selectedPart.lifecycle === 'Draft' && (
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => void handleTransition(selectedPart, 'In Review')}
-                        >
-                          Submit for Review
-                        </button>
-                      )}
-                      {canRelease &&
-                        (selectedPart.lifecycle === 'In Review' ||
-                          selectedPart.lifecycle === 'Draft') && (
-                          <button
-                            type="button"
-                            className="btn btn-success btn-sm"
-                            onClick={() => void handleTransition(selectedPart, 'Released')}
-                          >
-                            Approve &amp; Release
-                          </button>
-                        )}
-                      {canRelease && (
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          onClick={() => void handleTransition(selectedPart, 'Obsolete')}
-                        >
-                          Mark Obsolete
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-                {canWrite && <PartActions key={selectedPart.id} part={selectedPart} onSelect={setSelectedPartId} />}
+                {(() => {
+                  // One footer: the lifecycle step on the left, the part's own actions on the right.
+                  const steps = (canWrite || canRelease) && selectedPart.lifecycle !== 'Obsolete' && (
+                <div className="row tight">
+                  {canWrite && selectedPart.lifecycle === 'Draft' && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleTransition(selectedPart, 'In Review')}
+                    >
+                      Submit for Review
+                    </button>
+                  )}
+                  {canRelease &&
+                    (selectedPart.lifecycle === 'In Review' ||
+                      selectedPart.lifecycle === 'Draft') && (
+                      <button
+                        type="button"
+                        className="btn btn-success btn-sm"
+                        onClick={() => void handleTransition(selectedPart, 'Released')}
+                      >
+                        Approve &amp; Release
+                      </button>
+                    )}
+                  {canRelease && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => void handleTransition(selectedPart, 'Obsolete')}
+                    >
+                      Mark Obsolete
+                    </button>
+                  )}
+                </div>
+                  );
+                  if (canWrite)
+                    return (
+                      <PartActions key={selectedPart.id} part={selectedPart} onSelect={setSelectedPartId} lead={steps} />
+                    );
+                  return steps ? <div className="panel-foot">{steps}</div> : null;
+                })()}
               </Panel>
 
               <div className="cols-2">
