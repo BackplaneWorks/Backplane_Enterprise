@@ -426,8 +426,13 @@ fn parse_enrollment_token(token: &str) -> Option<TenantId> {
 
 /// Background `HealthPing` keepalives prove tunnel liveness (`touch_heartbeat`)
 /// without resetting `boat_vms.last_active_at`, so idle VMs still reap cleanly.
+///
+/// `HubClient` frames do not count either: they are answers to what the control
+/// plane itself asked the hub (a phone's request, which its own handler already
+/// counts when it arrives, or the reaper asking whether the hub is busy). Counting
+/// them would let the reaper's own question keep every hub awake.
 fn should_touch_vm_activity(channel: RelayChannel) -> bool {
-    !matches!(channel, RelayChannel::HealthPing)
+    !matches!(channel, RelayChannel::HealthPing | RelayChannel::HubClient)
 }
 
 pub(crate) async fn touch_vm_activity(ctx: &AppCtx, tenant_id: TenantId, vm_id: Uuid) {
@@ -2359,6 +2364,7 @@ mod tests {
     #[test]
     fn health_ping_does_not_count_as_billable_vm_activity() {
         assert!(!should_touch_vm_activity(RelayChannel::HealthPing));
+        assert!(!should_touch_vm_activity(RelayChannel::HubClient), "the control plane's own questions are not the person's activity");
         for ch in [
             RelayChannel::BackplaneChat,
             RelayChannel::FileSync,

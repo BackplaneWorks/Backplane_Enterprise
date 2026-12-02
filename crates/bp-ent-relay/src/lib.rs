@@ -38,7 +38,7 @@ pub use guard::{
     ComputeVerdict, GuardConfig, GuardJob, ReconcileReport,
 };
 pub use lifecycle::{
-    reap_idle_vms, reap_idle_vms_with_registry, InMemoryUsageMeterSink, LocalMockProvisioner,
+    reap_idle_vms, reap_idle_vms_with_busy_ceiling, reap_idle_vms_with_registry, BUSY_CEILING, InMemoryUsageMeterSink, LocalMockProvisioner,
     NoopUsageMeterSink, UsageMeterSink, UsageRecord, VmProvisioner, VmState,
 };
 pub use mtls_server::MtlsRelayServer;

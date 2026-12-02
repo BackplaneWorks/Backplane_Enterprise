@@ -623,6 +623,57 @@ fn forwardable_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     out
 }
 
+/// How long the reaper waits for a hub to say whether it is busy.
+const BUSY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The `busy` count in a hub's `/hello` answer (CBOR from a hub, JSON from older
+/// ones and tests): how many turns its agents are running. Anything else (no such
+/// key, not a whole number, not an answer at all) is 0.
+pub fn busy_of(body: &[u8]) -> u64 {
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+        return v.get("busy").and_then(|b| b.as_u64()).unwrap_or(0);
+    }
+    // CBOR: the text key `busy` (0x64 then its 4 bytes), then an unsigned integer.
+    const KEY: &[u8] = b"\x64busy";
+    let Some(at) = body.windows(KEY.len()).position(|w| w == KEY) else {
+        return 0;
+    };
+    let rest = &body[at + KEY.len()..];
+    let be = |n: usize| rest.get(1..1 + n).map(|b| b.iter().fold(0u64, |a, x| (a << 8) | u64::from(*x)));
+    match rest.first() {
+        Some(&b) if b <= 0x17 => u64::from(b),
+        Some(0x18) => be(1).unwrap_or(0),
+        Some(0x19) => be(2).unwrap_or(0),
+        Some(0x1a) => be(4).unwrap_or(0),
+        Some(0x1b) => be(8).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Asks the hub on a connected VM how many turns it is running (`GET /hello`,
+/// the same way a phone's request reaches it). 0 whenever that cannot be learnt
+/// within [`BUSY_PROBE_TIMEOUT`]: no tunnel, an agent that does not serve this
+/// channel, a slow or failing hub. A hub that does not answer is never "busy".
+pub async fn hub_busy(registry: &crate::registry::TunnelRegistry, tenant_id: bp_ent_core::TenantId, vm_id: Uuid) -> u64 {
+    let Some((to_vm, mux)) = registry.hub_client(tenant_id, vm_id).await else {
+        return 0;
+    };
+    let Ok(permit) = mux.http_sem.clone().try_acquire_owned() else {
+        return 0;
+    };
+    let ask = async {
+        let resp = forward_http(to_vm, mux, permit, Method::GET, "/hello".to_string(), &HeaderMap::new(), Bytes::new()).await;
+        if resp.status() != StatusCode::OK {
+            return 0;
+        }
+        match axum::body::to_bytes(resp.into_body(), 4096).await {
+            Ok(b) => busy_of(&b),
+            Err(_) => 0,
+        }
+    };
+    tokio::time::timeout(BUSY_PROBE_TIMEOUT, ask).await.unwrap_or(0)
+}
+
 async fn forward_http(to_vm: mpsc::Sender<TunnelPacket>, mux: HubMux, permit: tokio::sync::OwnedSemaphorePermit, method: Method, target: String, headers: &HeaderMap, body: Bytes) -> Response {
     let id = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel::<HttpEvent>(32);

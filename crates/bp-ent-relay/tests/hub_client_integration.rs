@@ -370,3 +370,195 @@ async fn a_phone_reaches_its_vm_hub_through_the_control_plane() {
     let _ = std::fs::remove_dir_all(&dir);
     tdb.cleanup().await;
 }
+
+/// A hub's `/hello` as the real one sends it (CBOR), with `busy` turns running.
+fn hello_cbor(busy: u8) -> Vec<u8> {
+    let mut b = vec![0xa3, 0x69];
+    b.extend_from_slice(b"backplane");
+    b.push(0x66);
+    b.extend_from_slice(b"0.16.4");
+    b.push(0x64);
+    b.extend_from_slice(b"busy");
+    b.push(busy); // an unsigned integer below 24 is its own byte
+    b.push(0x66);
+    b.extend_from_slice(b"commit");
+    b.push(0x6a);
+    b.extend_from_slice(b"b9c8c1b58a");
+    b
+}
+
+#[test]
+fn busy_is_read_from_a_hubs_hello() {
+    use bp_ent_relay::hub_client::busy_of;
+    assert_eq!(busy_of(&hello_cbor(0)), 0);
+    assert_eq!(busy_of(&hello_cbor(2)), 2);
+    assert_eq!(busy_of(b"\xa1\x64busy\x18\xc8"), 200);
+    assert_eq!(busy_of(b"\xa1\x64busy\x19\x01\x00"), 256);
+    assert_eq!(busy_of(br#"{"backplane":"0.16.4","busy":3}"#), 3);
+    // Not a count: never "busy".
+    assert_eq!(busy_of(b"\xa1\x64busy\xf5"), 0, "true");
+    assert_eq!(busy_of(b"\xa1\x64busy\x61\x32"), 0, "the text 2");
+    assert_eq!(busy_of(b"\xa1\x64busy\x19\x01"), 0, "cut short");
+    assert_eq!(busy_of(br#"{"busy":"2"}"#), 0);
+    assert_eq!(busy_of(br#"{"busy":-1}"#), 0);
+    assert_eq!(busy_of(b"\xa1\x69backplane\x66\x30.16.4"), 0, "no such key");
+    assert_eq!(busy_of(b""), 0);
+}
+
+/// The idle reaper asks the hub on a VM it is about to stop whether its agents are
+/// working: a busy hub is spared (its idle clock moved), an idle one, one that does
+/// not answer, and one busy past the ceiling are stopped as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_idle_reaper_spares_a_hub_that_is_working() {
+    use bp_ent_relay::{reap_idle_vms_with_busy_ceiling, reap_idle_vms_with_registry};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+    let tenant = tdb.tenant("busy-org").await;
+    let admin = tdb.user(tenant, Role::OrgAdmin).await;
+    let owner = tdb.user(tenant, Role::Engineer).await;
+    let tok_admin = tdb.token(&admin, AuthKind::UserToken).await;
+    let tok_owner = tdb.token(&owner, AuthKind::UserToken).await;
+
+    let ca = Arc::new(BoatCa::generate_ephemeral("Test VM CA").unwrap());
+    let mut state = RelayState::with_ca(tdb.app_ctx(), ca.clone());
+    state.provisioner = Arc::new(LocalMockProvisioner::default());
+    let app = client_router_with_state(state.clone());
+    let (client_addr, client_task) = serve(app.clone()).await;
+    let mtls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mtls_port = mtls_listener.local_addr().unwrap().port();
+    let mtls_server = MtlsRelayServer::new(&ca, &["localhost"], mtls_router_with_state(state.clone())).unwrap();
+    let mtls_task = tokio::spawn(async move { let _ = mtls_server.serve(mtls_listener).await; });
+
+    let dir = std::env::temp_dir().join(format!("bp-busy-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let token_file = dir.join("token");
+    std::fs::write(&token_file, format!("{HUB_TOKEN}\n")).unwrap();
+
+    // A hub that says how busy it is, and can be made too slow to answer.
+    let busy = Arc::new(AtomicU64::new(0));
+    let slow = Arc::new(AtomicU64::new(0));
+    let asked = Arc::new(AtomicU64::new(0));
+    let (b, s, a) = (busy.clone(), slow.clone(), asked.clone());
+    let hub = axum::Router::new().route(
+        "/hello",
+        axum::routing::get(move || {
+            let (b, s, a) = (b.clone(), s.clone(), a.clone());
+            async move {
+                a.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(s.load(Ordering::SeqCst))).await;
+                ([(header::CONTENT_TYPE, "application/cbor")], hello_cbor(b.load(Ordering::SeqCst) as u8))
+            }
+        }),
+    );
+    let (hub_addr, hub_task) = serve(hub).await;
+    let (vm, agent_task) = vm_with_agent(&app, &tok_admin, owner.user_id.0, "busy-vm", mtls_port, hub_addr, &dir, Some(token_file.clone())).await;
+    // A second VM whose agent does not serve this channel at all (no hub token file).
+    let (vm_mute, agent_mute_task) = vm_with_agent(&app, &tok_admin, owner.user_id.0, "mute-vm", mtls_port, hub_addr, &dir, None).await;
+
+    // Both agents are connected, and the first serves the hub.
+    let http = reqwest::Client::new();
+    let mut up = false;
+    for _ in 0..100 {
+        let ok = http.get(format!("http://{client_addr}/v1/relay/hub/{vm}/hello")).bearer_auth(&tok_owner).send().await.unwrap().status() == 200;
+        if ok && state.registry.is_connected(tenant, vm_mute).await {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(up, "the VMs' agents connect");
+
+    let idle = Duration::from_secs(900);
+    let age = |vm: Uuid| {
+        let pool = tdb.admin_pool().clone();
+        async move {
+            sqlx::query("UPDATE boat_vms SET last_active_at = now() - interval '1 hour' WHERE id = $1").bind(vm).execute(&pool).await.unwrap();
+        }
+    };
+    let row = |vm: Uuid| {
+        let pool = tdb.admin_pool().clone();
+        async move {
+            let (st, fresh): (String, bool) = sqlx::query_as("SELECT state, last_active_at > now() - interval '1 minute' FROM boat_vms WHERE id = $1").bind(vm).fetch_one(&pool).await.unwrap();
+            (st, fresh)
+        }
+    };
+    let audits = || {
+        let pool = tdb.admin_pool().clone();
+        async move {
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE tenant_id = $1 AND action = 'boat_vm.idle_stopped'").bind(tenant.0).fetch_one(&pool).await.unwrap();
+            n
+        }
+    };
+    let sweep = || reap_idle_vms_with_registry(&state.ctx.db, &state.provisioner, &state.meter_sink, idle, Some(&state.registry));
+
+    // 1. Not idle yet: the hub is not even asked.
+    busy.store(2, Ordering::SeqCst);
+    let before = asked.load(Ordering::SeqCst);
+    assert_eq!(sweep().await.unwrap(), 0);
+    assert_eq!(asked.load(Ordering::SeqCst), before, "only a VM about to be stopped is asked");
+
+    // 2. Idle, and the hub says two turns are running: kept, its idle clock moved, no audit row.
+    age(vm).await;
+    assert_eq!(sweep().await.unwrap(), 0, "a working hub is not stopped");
+    assert_eq!(row(vm).await, ("running".to_string(), true), "and its idle clock starts again");
+    assert_eq!(asked.load(Ordering::SeqCst), before + 1);
+    assert_eq!(audits().await, 0);
+    assert!(state.registry.is_connected(tenant, vm).await);
+    // The hub's own answer is not the person's activity: left alone, the clock stays where the reaper put it.
+    age(vm).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(row(vm).await.1, false, "an answer to the reaper does not move the idle clock by itself");
+
+    // 3. Busy past the ceiling: stopped all the same.
+    assert_eq!(
+        reap_idle_vms_with_busy_ceiling(&state.ctx.db, &state.provisioner, &state.meter_sink, idle, Some(&state.registry), Duration::ZERO).await.unwrap(),
+        1,
+        "a hub busy past the ceiling is stopped"
+    );
+    assert_eq!(row(vm).await.0, "stopped");
+    assert_eq!(audits().await, 1);
+
+    // 4. Awake again and idle with nothing running: stopped.
+    assert_eq!(api(&app, Method::POST, &format!("/v1/vms/{vm}/wake"), &tok_admin, "").await.0, StatusCode::OK);
+    let mut back = false;
+    for _ in 0..150 {
+        if http.get(format!("http://{client_addr}/v1/relay/hub/{vm}/hello")).bearer_auth(&tok_owner).send().await.unwrap().status() == 200 {
+            back = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(back, "the agent dials in again after the wake");
+    busy.store(0, Ordering::SeqCst);
+    age(vm).await;
+    assert_eq!(sweep().await.unwrap(), 1, "an idle hub with nothing running is stopped");
+    assert_eq!(row(vm).await.0, "stopped");
+
+    // 5. A hub too slow to answer, and an agent that does not serve the question: stopped, and soon.
+    assert_eq!(api(&app, Method::POST, &format!("/v1/vms/{vm}/wake"), &tok_admin, "").await.0, StatusCode::OK);
+    let mut back = false;
+    for _ in 0..150 {
+        if http.get(format!("http://{client_addr}/v1/relay/hub/{vm}/hello")).bearer_auth(&tok_owner).send().await.unwrap().status() == 200 {
+            back = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(back);
+    busy.store(2, Ordering::SeqCst);
+    slow.store(20_000, Ordering::SeqCst);
+    age(vm).await;
+    age(vm_mute).await;
+    let t = std::time::Instant::now();
+    assert_eq!(sweep().await.unwrap(), 2, "a hub that does not answer is never kept alive");
+    assert!(t.elapsed() < Duration::from_secs(8), "and the reaper does not wait long for it: {:?}", t.elapsed());
+    assert_eq!((row(vm).await.0, row(vm_mute).await.0), ("stopped".to_string(), "stopped".to_string()));
+
+    for t in [agent_task, agent_mute_task, hub_task, mtls_task, client_task] {
+        t.abort();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    tdb.cleanup().await;
+}

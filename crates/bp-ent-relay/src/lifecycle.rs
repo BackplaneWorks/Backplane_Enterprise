@@ -283,15 +283,96 @@ async fn reap_single_idle_vm(
     Ok(true)
 }
 
+/// How long a hub that keeps saying it is busy is kept running with nobody
+/// attached, counted from the first time the reaper spared it (that is, from one
+/// idle timeout after the last client traffic). Past it the hub is stopped like
+/// any idle one: a stuck turn, or a hub that always claims work, must not run a
+/// machine for ever. Kept in memory, so a restart of this server starts it anew.
+pub const BUSY_CEILING: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+
+/// Two spared sweeps further apart than the idle timeout plus this belong to
+/// different stretches of work: client traffic moved the idle clock in between.
+const BUSY_STREAK_SLACK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// (tenant, vm) → when the reaper first, and last, spared it for being busy.
+static BUSY_SPARED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(Uuid, Uuid), (std::time::Instant, std::time::Instant)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether an idle VM is spared this sweep because the hub on it says its agents
+/// are working. Asked only of a VM about to be stopped. When spared, its idle
+/// clock is moved so the question is put again one idle timeout later.
+async fn spared_as_busy(
+    db: &Db,
+    registry: &TunnelRegistry,
+    tenant: TenantId,
+    vm_id: Uuid,
+    idle_timeout: std::time::Duration,
+    ceiling: std::time::Duration,
+) -> bool {
+    let key = (tenant.0, vm_id);
+    let busy = crate::hub_client::hub_busy(registry, tenant, vm_id).await;
+    if busy == 0 {
+        BUSY_SPARED.lock().unwrap().remove(&key);
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let first = {
+        let mut spared = BUSY_SPARED.lock().unwrap();
+        let e = spared.entry(key).or_insert((now, now));
+        if now.duration_since(e.1) > idle_timeout + BUSY_STREAK_SLACK {
+            e.0 = now;
+        }
+        e.1 = now;
+        e.0
+    };
+    if now.duration_since(first) >= ceiling {
+        BUSY_SPARED.lock().unwrap().remove(&key);
+        tracing::info!(%tenant, %vm_id, busy, ceiling_secs = ceiling.as_secs(), "idle VM still says it is busy past the ceiling: stopping it");
+        return false;
+    }
+    let touched = async {
+        let mut tx = db.tenant_tx(tenant).await?;
+        sqlx::query("UPDATE boat_vms SET last_active_at = now() WHERE tenant_id = $1 AND id = $2 AND state = 'running'")
+            .bind(tenant.0)
+            .bind(vm_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok::<(), Error>(())
+    }
+    .await;
+    if let Err(err) = touched {
+        // The clock could not be moved: stop as usual rather than ask every sweep.
+        tracing::warn!(%tenant, %vm_id, error = %err, "could not spare a busy idle VM");
+        return false;
+    }
+    tracing::info!(%tenant, %vm_id, busy, "idle VM not stopped: the hub on it is working");
+    true
+}
+
 /// Stop every `running` VM whose `last_active_at` exceeds `idle_timeout`,
 /// isolating errors per tenant and per VM and immediately severing any active
-/// tunnel in `registry`.
+/// tunnel in `registry`. With a registry, a VM whose hub says its agents are
+/// working is spared, up to [`BUSY_CEILING`].
 pub async fn reap_idle_vms_with_registry(
     db: &Db,
     provisioner: &Arc<dyn VmProvisioner>,
     sink: &Arc<dyn UsageMeterSink>,
     idle_timeout: std::time::Duration,
     registry: Option<&TunnelRegistry>,
+) -> Result<u64> {
+    reap_idle_vms_with_busy_ceiling(db, provisioner, sink, idle_timeout, registry, BUSY_CEILING).await
+}
+
+/// [`reap_idle_vms_with_registry`] with the busy ceiling given (tests).
+#[doc(hidden)]
+pub async fn reap_idle_vms_with_busy_ceiling(
+    db: &Db,
+    provisioner: &Arc<dyn VmProvisioner>,
+    sink: &Arc<dyn UsageMeterSink>,
+    idle_timeout: std::time::Duration,
+    registry: Option<&TunnelRegistry>,
+    busy_ceiling: std::time::Duration,
 ) -> Result<u64> {
     let tenants = db.all_tenants().await?;
     let cutoff =
@@ -331,6 +412,11 @@ pub async fn reap_idle_vms_with_registry(
         };
 
         for vm_id in candidate_ids {
+            if let Some(reg) = registry {
+                if spared_as_busy(db, reg, tenant, vm_id, idle_timeout, busy_ceiling).await {
+                    continue;
+                }
+            }
             match reap_single_idle_vm(
                 db,
                 tenant,
@@ -343,6 +429,7 @@ pub async fn reap_idle_vms_with_registry(
             .await
             {
                 Ok(true) => {
+                    BUSY_SPARED.lock().unwrap().remove(&(tenant.0, vm_id));
                     if let Some(reg) = registry {
                         reg.force_disconnect_vm(tenant, vm_id).await;
                     }
