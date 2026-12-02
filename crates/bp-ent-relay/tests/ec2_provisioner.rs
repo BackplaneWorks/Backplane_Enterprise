@@ -221,6 +221,11 @@ async fn ec2_provisioner_launches_hardened_vm_resumes_stopped_and_enforces_tenan
     assert!(!ud.contains("${"), "no unsubstituted placeholders: {ud}");
     assert!(ud.contains("RELAY_MTLS_API_URL=https://enterprise.backplaneworks.com:8443"));
     assert!(ud.contains("boat-relay-agent, enroll"));
+    assert!(ud.contains("\nhostname: cad-vm\n"), "the machine is named after its Cloud Hub: {ud}");
+    assert_eq!(bp_ent_relay::vm_hostname("Helmut's CAD box #2 ", vm_a), "helmut-s-cad-box-2");
+    assert_eq!(bp_ent_relay::vm_hostname("  ", vm_a), format!("cloud-hub-{}", &vm_a.simple().to_string()[..8]));
+    assert!(bp_ent_relay::vm_hostname(&"x".repeat(200), vm_a).len() <= 63);
+    assert_eq!(bp_ent_relay::vm_hostname("a\nruncmd: [x]", vm_a), "a-runcmd-x");
     assert!(!ud.contains("PRIVATE KEY"), "never bake static private keys in cloud-init");
 
     // Extract enrollment token from UserData and confirm DB holds only its SHA-256 hash.

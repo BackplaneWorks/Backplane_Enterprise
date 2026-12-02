@@ -6,6 +6,12 @@
 #   generated ECDSA P-256 CSR for a <=24h X.509 mTLS device certificate
 #   (private key never leaves the VM; enrollment token is deleted on success).
 
+# The machine is named after its Cloud Hub, so the person's other machines list it by
+# the name they gave it and not by an EC2 address.
+hostname: ${hostname}
+preserve_hostname: false
+manage_etc_hosts: true
+
 package_update: false
 package_upgrade: false
 

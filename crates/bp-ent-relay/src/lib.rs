@@ -30,7 +30,7 @@ pub use ca::{
     BoatCa, IssuedDeviceCert, SignedDeviceCert, VerifiedBoatIdentity, MAX_DEVICE_CERT_TTL_SECS,
 };
 pub use ec2_provisioner::{
-    provisioner_from_env, render_vm_cloud_init, Ec2Config, Ec2Transport, Ec2VmProvisioner,
+    provisioner_from_env, render_vm_cloud_init, render_vm_cloud_init_named, vm_hostname, Ec2Config, Ec2Transport, Ec2VmProvisioner,
     SigV4Input,
 };
 pub use guard::{

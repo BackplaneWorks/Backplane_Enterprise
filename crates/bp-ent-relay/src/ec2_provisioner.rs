@@ -222,6 +222,41 @@ pub fn render_vm_cloud_init(
     vm_id: Uuid,
     enrollment_token: &str,
 ) -> Result<String> {
+    render_vm_cloud_init_named(cfg, tenant_id, vm_id, enrollment_token, "")
+}
+
+/// A host name for the machine of a Cloud Hub called `name`: what a hub shows its
+/// owner's other machines is its host name, and EC2's own is an address
+/// (`ip-172-31-60-54`). Lower-case letters, digits and single hyphens, at most 63;
+/// a name with none of those gives `cloud-hub-<the id's first 8>`.
+pub fn vm_hostname(name: &str, vm_id: Uuid) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= 63 {
+            break;
+        }
+    }
+    let out = out.trim_end_matches('-');
+    if out.is_empty() {
+        format!("cloud-hub-{}", &vm_id.simple().to_string()[..8])
+    } else {
+        out.to_string()
+    }
+}
+
+/// [`render_vm_cloud_init`] for a Cloud Hub called `vm_name`.
+pub fn render_vm_cloud_init_named(
+    cfg: &Ec2Config,
+    tenant_id: TenantId,
+    vm_id: Uuid,
+    enrollment_token: &str,
+    vm_name: &str,
+) -> Result<String> {
     cfg.validate().map_err(|e| Error::invalid(e.to_string()))?;
     check_env_token_safe("enrollment_token", enrollment_token)?;
     let rendered = CLOUD_INIT_TMPL
@@ -230,6 +265,7 @@ pub fn render_vm_cloud_init(
         .replace("${relay_api_url}", cfg.relay_api_url.trim_end_matches('/'))
         .replace("${tenant_id}", &tenant_id.to_string())
         .replace("${vm_id}", &vm_id.to_string())
+        .replace("${hostname}", &vm_hostname(vm_name, vm_id))
         .replace("${enrollment_token}", enrollment_token);
     if rendered.contains("${") {
         return Err(Error::internal(anyhow::anyhow!(
@@ -1027,7 +1063,8 @@ impl Ec2VmProvisioner {
     /// token. An instance's user data can only be changed while it is stopped.
     async fn resume_stopped_instance(&self, tenant_id: TenantId, vm_id: Uuid, instance_id: &str) -> Result<()> {
         let token = self.mint_resume_token(tenant_id, vm_id).await?;
-        let user_data = render_vm_cloud_init(&self.cfg, tenant_id, vm_id, token.expose())?;
+        let name = self.vm_name(tenant_id, vm_id).await?;
+        let user_data = render_vm_cloud_init_named(&self.cfg, tenant_id, vm_id, token.expose(), &name)?;
         drop(token);
         let params = vec![
             ("Action".into(), "ModifyInstanceAttribute".into()),
@@ -1045,9 +1082,23 @@ impl Ec2VmProvisioner {
         Ok(())
     }
 
+    /// The name its person gave this Cloud Hub ("" when the row is gone).
+    async fn vm_name(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<String> {
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+        let name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM boat_vms WHERE tenant_id = $1 AND id = $2")
+                .bind(tenant_id.0)
+                .bind(vm_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(name.unwrap_or_default())
+    }
+
     async fn launch_instance(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
         let (client_token, token) = self.get_or_prepare_launch(tenant_id, vm_id).await?;
-        let user_data = render_vm_cloud_init(&self.cfg, tenant_id, vm_id, token.expose())?;
+        let name = self.vm_name(tenant_id, vm_id).await?;
+        let user_data = render_vm_cloud_init_named(&self.cfg, tenant_id, vm_id, token.expose(), &name)?;
         drop(token);
         let user_data_b64 = B64.encode(user_data.as_bytes());
         drop(user_data);
