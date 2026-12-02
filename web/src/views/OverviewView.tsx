@@ -77,8 +77,9 @@ export const OverviewView: React.FC = () => {
       section: 'gates',
     });
   }
-  // An admin's approval queue already holds every order that waits: say it once.
-  const ordersInQueue = isAdmin && pending.some((a) => a.gateKind === 'place_order');
+  // The approval queue (an admin's row above, an approver's panel on this page) already
+  // holds every order that waits: say it once.
+  const ordersInQueue = pending.some((a) => a.gateKind === 'place_order');
   if (seesOrders && awaitingPo.length > 0 && !ordersInQueue) {
     attention.push({
       key: 'orders',
