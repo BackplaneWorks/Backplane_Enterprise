@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { useFittingTables } from '../lib/fittingTables';
 import { useSession } from '../context/SessionContext';
 import { initials, personName } from '../lib/format';
 import { canAccessTab, roleLabel } from '../lib/rbac';
@@ -33,6 +34,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     orders,
     pendingApprovals,
   } = useSession();
+
+  const work = useRef<HTMLElement>(null);
+  useFittingTables(work);
 
   // Confirmations clear themselves; errors stay until dismissed.
   useEffect(() => {
@@ -166,7 +170,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           </div>
         )}
 
-        <main className="work">
+        <main className="work" ref={work}>
           <div className="page">{children}</div>
         </main>
       </div>
