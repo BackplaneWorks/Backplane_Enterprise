@@ -171,6 +171,7 @@ export const MachinesSection: React.FC = () => {
 
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState('');
+  const [alwaysOn, setAlwaysOn] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [enrollment, setEnrollment] = useState<{ vmId: string; token: string } | null>(null);
   const [bridgeFor, setBridgeFor] = useState<string | null>(null);
@@ -184,11 +185,18 @@ export const MachinesSection: React.FC = () => {
     if (!clean) return;
     setBusy('create');
     try {
-      const created = await ws.createBoat(clean);
+      // A hub made here is its maker's: only its own person can connect to it and hand it credentials.
+      const created = await ws.createBoat(clean, { assignedUserId: principal?.userId, alwaysOn });
       setBoatVms((prev) => [...prev, created]);
       recordAudit('boat_vm.created', created.name);
-      notify('success', `${created.name} created. Enroll it to bring it online.`);
+      notify(
+        'success',
+        created.managed
+          ? `${created.name} created. Wake it to start it.`
+          : `${created.name} created. Enroll it to bring it online.`,
+      );
       setName('');
+      setAlwaysOn(false);
       setAdding(false);
     } catch (err) {
       notify('error', errText(err, 'Could not create the remote hub'));
@@ -216,6 +224,25 @@ export const MachinesSection: React.FC = () => {
       );
     } catch (err) {
       notify('error', errText(err, `Could not ${action} the remote hub`));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleAlwaysOn = async (vm: BoatVm, on: boolean) => {
+    setBusy(vm.id);
+    try {
+      const updated = await ws.setBoatAlwaysOn(vm.id, on);
+      setBoatVms((prev) => prev.map((v) => (v.id === vm.id ? { ...v, alwaysOn: updated.alwaysOn ?? on } : v)));
+      recordAudit('boat_vm.always_on_changed', vm.name);
+      notify(
+        'success',
+        on
+          ? `${vm.name} now keeps running with nobody connected.`
+          : `${vm.name} stops again after 15 idle minutes.`,
+      );
+    } catch (err) {
+      notify('error', errText(err, 'Could not change always-on'));
     } finally {
       setBusy(null);
     }
@@ -324,6 +351,13 @@ export const MachinesSection: React.FC = () => {
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
+            <label
+              className="check"
+              title="Keeps running with nobody connected, for an Uberbot, schedules and phone alerts. Otherwise it stops after 15 idle minutes and starts again when you wake it."
+            >
+              <input type="checkbox" checked={alwaysOn} onChange={(e) => setAlwaysOn(e.target.checked)} />
+              <span>Always on</span>
+            </label>
             <button type="submit" className="btn btn-primary btn-sm" disabled={busy === 'create'}>
               Create
             </button>
@@ -348,7 +382,7 @@ export const MachinesSection: React.FC = () => {
               }
             >
               {canManage
-                ? 'Create a remote hub and enroll it with a single-use token.'
+                ? 'Create a remote hub, then wake it. Make it always on to host your Uberbot.'
                 : 'Ask an admin to assign a remote hub to you.'}
             </Empty>
           )
@@ -426,7 +460,15 @@ export const MachinesSection: React.FC = () => {
                     <React.Fragment key={vm.id}>
                       <tr>
                         <td>
-                          <div className="cell-main">{vm.name}</div>
+                          <div className="cell-main">
+                            {vm.name}
+                            {vm.alwaysOn && (
+                              <>
+                                {' '}
+                                <Tag>Always on</Tag>
+                              </>
+                            )}
+                          </div>
                           <div className="cell-sub mono">{vm.id}</div>
                         </td>
                         <td>
@@ -487,6 +529,22 @@ export const MachinesSection: React.FC = () => {
                               </button>
                             )}
                             {canManage && (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                disabled={busy === vm.id}
+                                title={
+                                  vm.alwaysOn
+                                    ? 'Stop it again after 15 idle minutes'
+                                    : 'Keep it running with nobody connected (for an Uberbot, schedules and phone alerts)'
+                                }
+                                onClick={() => void handleAlwaysOn(vm, !vm.alwaysOn)}
+                              >
+                                {vm.alwaysOn ? 'Stop when idle' : 'Keep running'}
+                              </button>
+                            )}
+                            {/* A machine the server launches enrolls itself; a token is only for one you bring. */}
+                            {canManage && !vm.managed && (
                               <button
                                 type="button"
                                 className="btn btn-ghost btn-sm"

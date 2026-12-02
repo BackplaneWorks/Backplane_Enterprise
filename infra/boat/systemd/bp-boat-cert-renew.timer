@@ -1,11 +1,13 @@
 [Unit]
-Description=Renew Backplane VM mTLS Certificate every 18 hours (before 24h expiry)
+Description=Renew Backplane VM mTLS Certificate every 6 hours (well before 24h expiry)
 
 [Timer]
-OnBootSec=18h
-OnUnitActiveSec=18h
+# The certificate is also checked at every boot (bp-vm-cert-ensure.service);
+# a renewal 18 hours after a boot would be too late for one that was already
+# hours old when the VM was stopped.
+OnBootSec=6h
+OnUnitActiveSec=6h
 RandomizedDelaySec=15m
-Persistent=true
 
 [Install]
 WantedBy=timers.target

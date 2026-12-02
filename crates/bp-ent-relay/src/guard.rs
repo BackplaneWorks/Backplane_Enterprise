@@ -177,12 +177,12 @@ pub async fn ensure_may_start(
 ) -> Result<()> {
     if !gate.verdict(tenant).await?.allows_start() {
         return Err(Error::conflict(
-            "Boat VMs need an active subscription with a valid payment method; update billing to start one",
+            "Cloud VMs need an active subscription with a valid payment method; update billing to start one",
         ));
     }
     if let Some(cap) = monthly_cap(tx, tenant, cfg).await? {
         if minutes_used(tx, tenant).await? >= cap {
-            return Err(Error::conflict("this workspace has used its Boat VM minutes for the month; raise the cap or wait for the next cycle"));
+            return Err(Error::conflict("this workspace has used its Cloud VM minutes for the month; raise the cap or wait for the next cycle"));
         }
     }
     Ok(())

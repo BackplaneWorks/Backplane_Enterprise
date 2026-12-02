@@ -532,10 +532,24 @@ export const sandboxWorkspaceApi: WorkspaceApi = {
   },
 
   // Remote VMs
-  createBoat: async (name) =>
+  setBoatAlwaysOn: async (id, alwaysOn) =>
+    ({
+      id,
+      name: '',
+      assignedUserEmail: '',
+      region: 'local',
+      kicadVersion: '10.99.0-bp.13',
+      tunnelState: 'stopped',
+      certExpiresAt: '',
+      idleMinutes: 0,
+      meteredHoursMonth: 0,
+      alwaysOn,
+    }) satisfies BoatVm,
+  createBoat: async (name, opts = {}) =>
     ({
       id: nextId('vm'),
       name,
+      alwaysOn: !!opts.alwaysOn,
       assignedUserEmail: '',
       region: 'local',
       kicadVersion: '10.99.0-bp.13',

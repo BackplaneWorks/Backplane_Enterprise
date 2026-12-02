@@ -270,7 +270,10 @@ export const workspaceApi = {
     apiRequest<void>(`/v1/vms/${enc(vmId)}/secrets/${enc(secretId)}`, { method: 'DELETE' }),
 
   // Remote VMs
-  createBoat: (name: string) => apiRequest<BoatVm>('/v1/vms', { method: 'POST', body: { name } }),
+  createBoat: (name: string, opts: { assignedUserId?: string; alwaysOn?: boolean } = {}) =>
+    apiRequest<BoatVm>('/v1/vms', { method: 'POST', body: { name, ...opts } }),
+  setBoatAlwaysOn: (id: string, alwaysOn: boolean) =>
+    apiRequest<BoatVm>(`/v1/vms/${enc(id)}`, { method: 'PATCH', body: { alwaysOn } }),
   enrollBoat: (id: string) =>
     apiRequest<BoatEnrollment>(`/v1/vms/${enc(id)}/enroll`, { method: 'POST' }),
 };

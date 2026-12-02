@@ -134,7 +134,7 @@ pub fn client_router_with_state(state: RelayState) -> Router {
         Router::new()
             .route("/v1/vms", get(list_vms).post(create_vm))
             .route("/v1/vms/usage", get(list_usage))
-            .route("/v1/vms/{id}", get(get_vm).delete(delete_vm))
+            .route("/v1/vms/{id}", get(get_vm).patch(update_vm).delete(delete_vm))
             .route("/v1/vms/{id}/wake", post(wake_vm))
             .route("/v1/vms/{id}/start", post(wake_vm))
             .route("/v1/vms/{id}/stop", post(stop_vm))
@@ -179,6 +179,10 @@ pub struct BoatVmDto {
     pub cert_expires_at: String,
     pub idle_minutes: i64,
     pub metered_hours_month: f64,
+    /// Kept running with nobody connected (the idle sweep skips it).
+    pub always_on: bool,
+    /// Waking it launches its machine, which enrolls itself (no token to carry).
+    pub managed: bool,
     /// `"cloud"` or `"desktop"`. Present only while desktop auto-link is on,
     /// so the response is unchanged for every deployment that has it off.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,6 +196,13 @@ pub struct CreateVmRequest {
     pub assigned_user_id: Option<Uuid>,
     pub region: Option<String>,
     pub kicad_version: Option<String>,
+    pub always_on: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateVmRequest {
+    pub always_on: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,7 +272,7 @@ async fn load_vm_dto(
 ) -> Result<BoatVmDto> {
     let row = sqlx::query(
         "SELECT v.id, v.name, v.assigned_user_id, COALESCE(u.email, '') AS assigned_email, \
-                v.region, v.kicad_version, v.state, v.last_active_at, v.kind, \
+                v.region, v.kicad_version, v.state, v.last_active_at, v.kind, v.always_on, \
                 (SELECT max(c.expires_at) FROM boat_device_certs c \
                   WHERE c.tenant_id = v.tenant_id AND c.vm_id = v.id AND c.revoked_at IS NULL) AS cert_exp, \
                 COALESCE((SELECT sum(r.duration_seconds) FROM boat_vm_usage_records r \
@@ -287,6 +298,7 @@ async fn row_to_dto(
 ) -> Result<BoatVmDto> {
     let registry = &state.registry;
     let autolink = state.desktop_autolink;
+    let launches = state.provisioner.launches_machines();
     let kind: String = row.get("kind");
     // A desktop machine does not exist for callers while auto-link is off.
     if kind == KIND_DESKTOP && !state.desktop_autolink {
@@ -323,6 +335,8 @@ async fn row_to_dto(
         cert_expires_at: cert_exp.map(fmt_rfc3339).unwrap_or_default(),
         idle_minutes,
         metered_hours_month: (sec_month as f64) / 3600.0,
+        always_on: row.get("always_on"),
+        managed: kind != KIND_DESKTOP && launches,
         kind: autolink.then_some(kind),
     })
 }
@@ -443,7 +457,7 @@ async fn list_vms(
     let rows = if is_mgr {
         sqlx::query(
             "SELECT v.id, v.name, v.assigned_user_id, COALESCE(u.email, '') AS assigned_email, \
-                    v.region, v.kicad_version, v.state, v.last_active_at, v.kind, \
+                    v.region, v.kicad_version, v.state, v.last_active_at, v.kind, v.always_on, \
                     (SELECT max(c.expires_at) FROM boat_device_certs c \
                       WHERE c.tenant_id = v.tenant_id AND c.vm_id = v.id AND c.revoked_at IS NULL) AS cert_exp, \
                     COALESCE((SELECT sum(r.duration_seconds) FROM boat_vm_usage_records r \
@@ -462,7 +476,7 @@ async fn list_vms(
     } else {
         sqlx::query(
             "SELECT v.id, v.name, v.assigned_user_id, COALESCE(u.email, '') AS assigned_email, \
-                    v.region, v.kicad_version, v.state, v.last_active_at, v.kind, \
+                    v.region, v.kicad_version, v.state, v.last_active_at, v.kind, v.always_on, \
                     (SELECT max(c.expires_at) FROM boat_device_certs c \
                       WHERE c.tenant_id = v.tenant_id AND c.vm_id = v.id AND c.revoked_at IS NULL) AS cert_exp, \
                     COALESCE((SELECT sum(r.duration_seconds) FROM boat_vm_usage_records r \
@@ -503,13 +517,14 @@ async fn create_vm(
     let vm_id = Uuid::new_v4();
     let region = req.region.unwrap_or_else(|| "us-east-1".into());
     let kicad_version = req.kicad_version.unwrap_or_else(|| "10.99.0-bp.13.5".into());
+    let always_on = req.always_on.unwrap_or(false);
 
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     // No VMs at all without entitlement and minutes left (anti-abuse gate).
     ensure_may_start(&mut tx, state.gate.as_ref(), &state.guard, principal.tenant_id).await?;
     sqlx::query(
-        "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, region, kicad_version, state) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'stopped')",
+        "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, region, kicad_version, state, always_on) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'stopped', $7)",
     )
     .bind(vm_id)
     .bind(principal.tenant_id.0)
@@ -517,6 +532,7 @@ async fn create_vm(
     .bind(req.assigned_user_id)
     .bind(&region)
     .bind(&kicad_version)
+    .bind(always_on)
     .execute(&mut *tx)
     .await?;
 
@@ -525,7 +541,7 @@ async fn create_vm(
         &principal,
         "boat_vm.created",
         &format!("vm:{vm_id}"),
-        serde_json::json!({ "region": region, "kicad_version": kicad_version }),
+        serde_json::json!({ "region": region, "kicad_version": kicad_version, "always_on": always_on }),
     )
     .await?;
 
@@ -542,6 +558,52 @@ async fn get_vm(
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     let dto = load_vm_dto(&mut tx, &state, principal.tenant_id, vm_id).await?;
     check_vm_access(&principal, dto.assigned_user_id)?;
+    tx.commit().await?;
+    Ok(Json(dto))
+}
+
+/// Turn always-on for a Cloud Hub on or off. It is a spending decision (the
+/// VM then runs around the clock), so it takes `VmManage`, like creating one.
+async fn update_vm(
+    State(state): State<RelayState>,
+    principal: Principal,
+    Path(vm_id): Path<Uuid>,
+    Json(req): Json<UpdateVmRequest>,
+) -> Result<Json<BoatVmDto>> {
+    principal.require(Permission::VmManage)?;
+    let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
+    let row = sqlx::query(
+        "SELECT state, kind, always_on FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+    )
+    .bind(principal.tenant_id.0)
+    .bind(vm_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::NotFound)?;
+    refuse_desktop(&state, &row, "a desktop hub starts and stops on its own computer")?;
+    if VmState::parse(&row.get::<String, _>("state"))? == VmState::Terminated {
+        return Err(Error::conflict("this VM has been terminated"));
+    }
+    if row.get::<bool, _>("always_on") != req.always_on {
+        // Turning it off starts the idle clock now, not at the last connection.
+        sqlx::query(
+            "UPDATE boat_vms SET always_on = $3, last_active_at = now() WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(principal.tenant_id.0)
+        .bind(vm_id)
+        .bind(req.always_on)
+        .execute(&mut *tx)
+        .await?;
+        audit::append(
+            &mut tx,
+            &principal,
+            "boat_vm.always_on_changed",
+            &format!("vm:{vm_id}"),
+            serde_json::json!({ "always_on": req.always_on }),
+        )
+        .await?;
+    }
+    let dto = load_vm_dto(&mut tx, &state, principal.tenant_id, vm_id).await?;
     tx.commit().await?;
     Ok(Json(dto))
 }
@@ -566,7 +628,7 @@ async fn wake_vm(
     refuse_desktop(&state, &row, "a desktop hub starts and stops on its own computer")?;
     let cur = VmState::parse(&row.get::<String, _>("state"))?;
     if cur == VmState::Terminated {
-        return Err(Error::conflict("boat vm has been terminated"));
+        return Err(Error::conflict("this VM has been terminated"));
     }
 
     let now = OffsetDateTime::now_utc();

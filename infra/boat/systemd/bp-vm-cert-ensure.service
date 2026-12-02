@@ -1,0 +1,23 @@
+[Unit]
+Description=Backplane Enterprise VM certificate check at boot (renew, or enroll again after a long stop)
+Documentation=https://github.com/BackplaneWorks/backplane-enterprise
+After=network-online.target
+Wants=network-online.target
+Before=bp-boat-relay-agent.service bp-vm-secrets-sync.service bp-vm-pairing.service
+ConditionPathExists=/etc/backplane-boat/certs/device.crt
+
+[Service]
+Type=oneshot
+# Root: it reads this instance's user data (the single-use enrollment token of
+# this start) and runs the enrollment itself as the VM user.
+EnvironmentFile=-/etc/backplane-boat/config.env
+ExecStart=/usr/local/bin/boat-relay-agent ensure-cert
+RemainAfterExit=yes
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target

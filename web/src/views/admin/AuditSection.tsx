@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { apiRequest } from '../../api/client';
 import { Empty, Panel } from '../../components/ui';
 import { useSession } from '../../context/SessionContext';
-import { fmtTime, shortHash } from '../../lib/format';
+import { auditAction, fmtTime, shortHash } from '../../lib/format';
 import { escapeCsvCell } from '../../lib/safeUrl';
 import type { AuditEntry } from '../../types/domain';
 
@@ -141,7 +141,7 @@ export const AuditLogPanel: React.FC<{ actions?: React.ReactNode }> = ({ actions
                               {actorOf(entry)}
                             </div>
                           </td>
-                          <td className="cell-main">{entry.action}</td>
+                          <td className="cell-main">{auditAction(entry.action)}</td>
                           <td className="break">{entry.target}</td>
                           <td className="nowrap">
                             <span className="faint" title={entry.prevHash}>

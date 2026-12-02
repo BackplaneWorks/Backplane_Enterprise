@@ -1,7 +1,9 @@
 //! Dedicated AWS EC2 VM provisioner for managed remote hub VMs.
 //!
 //! Security & tenancy properties:
-//! - Every VM launches in a private subnet with `AssociatePublicIpAddress=false`,
+//! - Every VM launches with `AssociatePublicIpAddress=false` in a private subnet
+//!   (or, with `BP_VM_ASSIGN_PUBLIC_IP=1`, with its own address in a subnet
+//!   that routes out through an internet gateway),
 //!   IMDSv2 required (`HttpTokens=required`, `HttpPutResponseHopLimit=1`),
 //!   encrypted EBS root volume, and the configured zero-inbound security group.
 //! - First boot receives only a single-use short-lived enrollment token
@@ -49,6 +51,10 @@ pub struct Ec2Config {
     pub relay_api_url: String,
     pub volume_gb: u32,
     pub instance_profile: Option<String>,
+    /// Give each VM a public IPv4 address of its own. Off: the subnet must
+    /// route out through a NAT. On: for a subnet whose route out is an
+    /// internet gateway; the security group still admits nothing inbound.
+    pub assign_public_ip: bool,
 }
 
 impl Ec2Config {
@@ -87,6 +93,11 @@ impl Ec2Config {
             None => 60,
         };
         let instance_profile = env_any(&["BP_VM_INSTANCE_PROFILE", "BP_BOAT_INSTANCE_PROFILE"]);
+        let assign_public_ip = match env_any(&["BP_VM_ASSIGN_PUBLIC_IP"]).as_deref() {
+            None | Some("0") | Some("false") => false,
+            Some("1") | Some("true") => true,
+            Some(_) => anyhow::bail!("BP_VM_ASSIGN_PUBLIC_IP must be 0 or 1"),
+        };
 
         let cfg = Self {
             aws_region,
@@ -99,6 +110,7 @@ impl Ec2Config {
             relay_api_url,
             volume_gb,
             instance_profile,
+            assign_public_ip,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -961,6 +973,72 @@ impl Ec2VmProvisioner {
         Ok(ids)
     }
 
+    /// A single-use enrollment token for an instance that is about to be
+    /// started again. Its device certificate lives at most 24 hours, so after
+    /// a longer stop the VM has nothing left to renew with; the image trades
+    /// this token for a new certificate at boot when it needs one.
+    async fn mint_resume_token(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<Secret<String>> {
+        let token = format!("bpe_enroll_{}_{}", tenant_id.0.simple(), random_token(32));
+        let token_hash = sha256(token.as_bytes());
+        let expires_at = OffsetDateTime::now_utc() + time::Duration::seconds(ENROLL_TOKEN_TTL_SECS);
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+        // Tokens of earlier resumes that were never used are of no use to anyone now.
+        sqlx::query(
+            "DELETE FROM boat_enrollment_tokens t \
+              WHERE t.tenant_id = $1 AND t.vm_id = $2 AND t.used_at IS NULL \
+                AND NOT EXISTS (SELECT 1 FROM boat_vm_launch_attempts a \
+                                 WHERE a.tenant_id = t.tenant_id AND a.token_hash = t.token_hash)",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO boat_enrollment_tokens (token_hash, tenant_id, vm_id, expires_at) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(token_hash.as_slice())
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+        audit::append_system(
+            &mut tx,
+            tenant_id,
+            "ec2-provisioner",
+            "boat_vm.enrollment_token_minted",
+            &format!("vm:{vm_id}"),
+            serde_json::json!({ "via": "ec2_start_instances" }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Secret::new(token))
+    }
+
+    /// Start a stopped instance (its disk, and so the hub's home, is kept),
+    /// first replacing its user data with one that carries a fresh enrollment
+    /// token. An instance's user data can only be changed while it is stopped.
+    async fn resume_stopped_instance(&self, tenant_id: TenantId, vm_id: Uuid, instance_id: &str) -> Result<()> {
+        let token = self.mint_resume_token(tenant_id, vm_id).await?;
+        let user_data = render_vm_cloud_init(&self.cfg, tenant_id, vm_id, token.expose())?;
+        drop(token);
+        let params = vec![
+            ("Action".into(), "ModifyInstanceAttribute".into()),
+            ("InstanceId".into(), instance_id.to_string()),
+            ("UserData.Value".into(), B64.encode(user_data.as_bytes())),
+        ];
+        drop(user_data);
+        let _ = self.transport.call(params).await?;
+        let params = vec![
+            ("Action".into(), "StartInstances".into()),
+            ("InstanceId.1".into(), instance_id.to_string()),
+        ];
+        let _ = self.transport.call(params).await?;
+        tracing::info!(%tenant_id, %vm_id, %instance_id, "started stopped EC2 remote hub VM");
+        Ok(())
+    }
+
     async fn launch_instance(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
         let (client_token, token) = self.get_or_prepare_launch(tenant_id, vm_id).await?;
         let user_data = render_vm_cloud_init(&self.cfg, tenant_id, vm_id, token.expose())?;
@@ -981,7 +1059,10 @@ impl Ec2VmProvisioner {
                 "NetworkInterface.1.SecurityGroupId.1".into(),
                 self.cfg.security_group_id.clone(),
             ),
-            ("NetworkInterface.1.AssociatePublicIpAddress".into(), "false".into()),
+            (
+                "NetworkInterface.1.AssociatePublicIpAddress".into(),
+                self.cfg.assign_public_ip.to_string(),
+            ),
             ("MetadataOptions.HttpTokens".into(), "required".into()),
             ("MetadataOptions.HttpPutResponseHopLimit".into(), "1".into()),
             ("BlockDeviceMappings.1.DeviceName".into(), "/dev/sda1".into()),
@@ -1035,12 +1116,7 @@ impl VmProvisioner for Ec2VmProvisioner {
                 return Err(Error::conflict("managed VM is stopping; retry shortly"));
             }
             if let Some(stopped) = existing.iter().find(|i| i.state == "stopped") {
-                let params = vec![
-                    ("Action".into(), "StartInstances".into()),
-                    ("InstanceId.1".into(), stopped.instance_id.clone()),
-                ];
-                let _ = self.transport.call(params).await?;
-                tracing::info!(%tenant_id, %vm_id, instance_id = %stopped.instance_id, "started stopped EC2 remote hub VM");
+                self.resume_stopped_instance(tenant_id, vm_id, &stopped.instance_id).await?;
                 return Ok(());
             }
         }
@@ -1054,11 +1130,7 @@ impl VmProvisioner for Ec2VmProvisioner {
                         return Ok(());
                     }
                     Some(info) if info.state == "stopped" => {
-                        let params = vec![
-                            ("Action".into(), "StartInstances".into()),
-                            ("InstanceId.1".into(), info.instance_id),
-                        ];
-                        let _ = self.transport.call(params).await?;
+                        self.resume_stopped_instance(tenant_id, vm_id, &info.instance_id).await?;
                         return Ok(());
                     }
                     Some(info) if info.state == "stopping" => {
@@ -1108,6 +1180,10 @@ impl VmProvisioner for Ec2VmProvisioner {
         }
         self.clear_pending_launch(tenant_id, vm_id).await;
         Ok(())
+    }
+
+    fn launches_machines(&self) -> bool {
+        true
     }
 
     async fn list_running_all(&self) -> Result<Option<Vec<(TenantId, Uuid)>>> {

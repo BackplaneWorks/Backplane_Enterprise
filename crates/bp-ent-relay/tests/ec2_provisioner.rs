@@ -33,6 +33,7 @@ fn test_cfg() -> Ec2Config {
         relay_api_url: "https://enterprise.backplaneworks.com".into(),
         volume_gb: 60,
         instance_profile: Some("bp-managed-vm-profile".into()),
+        assign_public_ip: false,
     }
 }
 
@@ -212,12 +213,40 @@ async fn ec2_provisioner_launches_hardened_vm_resumes_stopped_and_enforces_tenan
 
     // 2. Stopped instance: calls StartInstances (preserves EBS home), NOT RunInstances.
     transport.push_ok(describe_xml(&[("i-0aaa111", "stopped", tenant_a, vm_a)], None));
+    // Before it starts, its user data is replaced with one carrying a fresh
+    // single-use enrollment token: after a stop longer than its certificate's
+    // 24 hours the VM has nothing left to renew with.
+    transport.push_ok("<ModifyInstanceAttributeResponse/>");
     transport.push_ok("<StartInstancesResponse/>");
     prov.start_vm(tenant_a, vm_a).await.unwrap();
     let calls = transport.take_calls();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(param_val(&calls[1], "Action"), Some("StartInstances"));
-    assert_eq!(param_val(&calls[1], "InstanceId.1"), Some("i-0aaa111"));
+    assert_eq!(calls.len(), 3);
+    assert_eq!(param_val(&calls[1], "Action"), Some("ModifyInstanceAttribute"));
+    assert_eq!(param_val(&calls[1], "InstanceId"), Some("i-0aaa111"));
+    let resume_ud = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(param_val(&calls[1], "UserData.Value").unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let resume_tok = resume_ud
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("ENROLLMENT_TOKEN="))
+        .expect("resume user data carries an enrollment token")
+        .to_string();
+    assert_ne!(resume_tok, raw_tok, "a resume gets its own token");
+    let resume_row: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT vm_id, used_at IS NULL AND expires_at > now() FROM boat_enrollment_tokens \
+         WHERE tenant_id = $1 AND token_hash = $2",
+    )
+    .bind(tenant_a.0)
+    .bind(sha256(resume_tok.as_bytes()).as_slice())
+    .fetch_optional(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(resume_row, Some((vm_a, true)));
+    assert_eq!(param_val(&calls[2], "Action"), Some("StartInstances"));
+    assert_eq!(param_val(&calls[2], "InstanceId.1"), Some("i-0aaa111"));
 
     // 3. Running instance: idempotent (DescribeInstances only).
     transport.push_ok(describe_xml(&[("i-0aaa111", "running", tenant_a, vm_a)], None));
@@ -735,4 +764,42 @@ async fn stop_and_terminate_refuse_to_clear_ambiguous_launch_attempts() {
     .await
     .unwrap();
     assert_eq!(count_c, 0, "confirmed termination clears persisted launch attempt");
+}
+
+#[tokio::test]
+async fn public_address_is_given_only_when_configured() {
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+    let tenant = tdb.tenant("acme-pub").await;
+    let vm = Uuid::new_v4();
+    let mut tx = tdb.app_ctx().db.tenant_tx(tenant).await.unwrap();
+    sqlx::query("INSERT INTO boat_vms (id, tenant_id, name, state) VALUES ($1, $2, 'cad-vm', 'stopped')")
+        .bind(vm)
+        .bind(tenant.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let transport = Arc::new(MockTransport::default());
+    let prov = Ec2VmProvisioner::with_transport(
+        tdb.app_ctx().db.clone(),
+        tdb.app_ctx().cipher.clone(),
+        Ec2Config { assign_public_ip: true, ..test_cfg() },
+        transport.clone(),
+    )
+    .unwrap();
+    transport.push_ok(describe_xml(&[], None));
+    transport.push_ok("<RunInstancesResponse><instancesSet><item><instanceId>i-0pub111</instanceId></item></instancesSet></RunInstancesResponse>");
+    prov.start_vm(tenant, vm).await.unwrap();
+    let calls = transport.take_calls();
+    let run = &calls[1];
+    assert_eq!(param_val(run, "NetworkInterface.1.AssociatePublicIpAddress"), Some("true"));
+    // Everything else about the launch is as hardened as without it.
+    assert_eq!(param_val(run, "NetworkInterface.1.SecurityGroupId.1"), Some(test_cfg().security_group_id.as_str()));
+    assert_eq!(param_val(run, "MetadataOptions.HttpTokens"), Some("required"));
+    assert_eq!(param_val(run, "MetadataOptions.HttpPutResponseHopLimit"), Some("1"));
+    assert_eq!(param_val(run, "BlockDeviceMappings.1.Ebs.Encrypted"), Some("true"));
+    tdb.cleanup().await;
 }

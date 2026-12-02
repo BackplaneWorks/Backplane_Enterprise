@@ -238,6 +238,10 @@ export interface BoatVm {
   tunnelState: 'connected_mtls' | 'stopped' | 'waking';
   /** Sent only by a server with desktop auto-link on. Absent means a cloud VM. */
   kind?: 'cloud' | 'desktop';
+  /** Kept running with nobody connected (the idle stop skips it). */
+  alwaysOn?: boolean;
+  /** Waking it launches its machine, which enrolls itself: no enrollment token to carry. */
+  managed?: boolean;
   certExpiresAt: string;
   idleMinutes: number;
   meteredHoursMonth: number;

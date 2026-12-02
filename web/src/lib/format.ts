@@ -35,3 +35,11 @@ export function initials(name: string): string {
 export function humanize(value: string): string {
   return value.replace(/_/g, ' ');
 }
+
+/**
+ * An audit action as shown on screen. The stored names of VM events carry an
+ * old internal prefix; the log itself (and its export) keeps them as written.
+ */
+export function auditAction(action: string): string {
+  return action.replace(/^boat_vm\./, 'vm.').replace(/^boat\./, 'vm.');
+}

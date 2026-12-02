@@ -40,7 +40,7 @@ impl VmState {
             "stopping" => Ok(Self::Stopping),
             "stopped" => Ok(Self::Stopped),
             "terminated" => Ok(Self::Terminated),
-            _ => Err(Error::invalid("unknown boat vm state")),
+            _ => Err(Error::invalid("unknown VM state")),
         }
     }
 }
@@ -134,6 +134,12 @@ pub trait VmProvisioner: Send + Sync {
     async fn list_running_all(&self) -> Result<Option<Vec<(TenantId, Uuid)>>> {
         Ok(None)
     }
+    /// Whether starting a VM here launches its machine (and that machine
+    /// enrolls itself). `false`: someone brings the machine and enrolls it
+    /// with a token.
+    fn launches_machines(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -226,7 +232,7 @@ async fn reap_single_idle_vm(
     let mut tx = db.tenant_tx(tenant).await?;
     let row = sqlx::query(
         "SELECT started_at FROM boat_vms \
-         WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' AND state = 'running' AND last_active_at < $3 \
+         WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' AND state = 'running' AND NOT always_on AND last_active_at < $3 \
          FOR UPDATE SKIP LOCKED",
     )
     .bind(tenant.0)
@@ -299,7 +305,7 @@ pub async fn reap_idle_vms_with_registry(
             };
             match sqlx::query_scalar(
                 "SELECT id FROM boat_vms \
-                 WHERE tenant_id = $1 AND kind = 'cloud' AND state = 'running' AND last_active_at < $2",
+                 WHERE tenant_id = $1 AND kind = 'cloud' AND state = 'running' AND NOT always_on AND last_active_at < $2",
             )
             .bind(tenant.0)
             .bind(cutoff)

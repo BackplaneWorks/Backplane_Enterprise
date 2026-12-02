@@ -157,10 +157,10 @@ describe('Web Portal Security Hardening', () => {
       tenantSlug: 'aeroworks',
       target: 'boat_vm',
       boardId: 'brd-fc-rev4',
-      vmId: 'vm-boat-01',
+      vmId: 'vm-hub-01',
     });
     expect(link).toBe(
-      'backplane://open-kicad?tenant=aeroworks&target=boat_vm&board_id=brd-fc-rev4&vm_id=vm-boat-01',
+      'backplane://open-kicad?tenant=aeroworks&target=boat_vm&board_id=brd-fc-rev4&vm_id=vm-hub-01',
     );
   });
 });

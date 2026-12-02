@@ -93,6 +93,30 @@ variable "backplane_release_base_url" {
   default = "https://releases.backplane.works"
 }
 
+# A folder on the machine running Packer laid out like the release host
+# (backplane-hub/<version>/backplane-hub-<version>-linux-<arch>, likewise
+# backplane/ and bp-ent-relay/). When set, the binaries are uploaded from it
+# instead of downloaded; the SHA-256 pins are checked either way.
+variable "local_artifact_dir" {
+  type    = string
+  default = ""
+}
+
+# Claude Code, the agent CLI a hub's bots run. "" leaves it out of the image.
+variable "claude_code_version" {
+  type    = string
+  default = "stable"
+}
+
+variable "root_volume_gb" {
+  type    = number
+  default = 60
+}
+
+locals {
+  release_base_url = var.local_artifact_dir == "" ? var.backplane_release_base_url : "file:///tmp/bp-local-artifacts"
+}
+
 source "amazon-ebs" "boat_vm" {
   ami_name        = "backplane-enterprise-vm-{{timestamp}}"
   ami_description = "Managed Backplane Enterprise Remote Hub VM (backplane-hub + bp-ent-relay + SolidCraft + Zero-Tailscale Outbound mTLS Agent)"
@@ -114,7 +138,7 @@ source "amazon-ebs" "boat_vm" {
 
   launch_block_device_mappings {
     device_name           = "/dev/sda1"
-    volume_size           = 60
+    volume_size           = var.root_volume_gb
     volume_type           = "gp3"
     encrypted             = true
     delete_on_termination = true
@@ -134,6 +158,15 @@ source "amazon-ebs" "boat_vm" {
 build {
   name    = "backplane-managed-vm"
   sources = ["source.amazon-ebs.boat_vm"]
+
+  provisioner "shell" {
+    inline = ["mkdir -p /tmp/bp-local-artifacts"]
+  }
+
+  provisioner "file" {
+    source      = var.local_artifact_dir == "" ? "${path.root}/no-local-artifacts/" : "${trimsuffix(var.local_artifact_dir, "/")}/"
+    destination = "/tmp/bp-local-artifacts"
+  }
 
   provisioner "file" {
     source      = "${path.root}/../agent/boat-relay-agent.sh"
@@ -170,6 +203,11 @@ build {
     destination = "/tmp/bp-vm-pairing.service"
   }
 
+  provisioner "file" {
+    source      = "${path.root}/../systemd/bp-vm-cert-ensure.service"
+    destination = "/tmp/bp-vm-cert-ensure.service"
+  }
+
   provisioner "shell" {
     inline_shebang = "/bin/bash -e"
     environment_vars = [
@@ -180,7 +218,8 @@ build {
       "BP_ENT_RELAY_VERSION=${var.bp_ent_relay_version}",
       "BP_ENT_RELAY_SHA256=${var.architecture == "arm64" ? var.bp_ent_relay_sha256_aarch64 : var.bp_ent_relay_sha256_x86_64}",
       "BACKPLANE_KICAD_VERSION=${var.backplane_kicad_version}",
-      "BACKPLANE_RELEASE_BASE_URL=${var.backplane_release_base_url}",
+      "BACKPLANE_RELEASE_BASE_URL=${local.release_base_url}",
+      "CLAUDE_CODE_VERSION=${var.claude_code_version}",
       "SOLIDCRAFT_VERSION=${var.solidcraft_version}",
       "TARGET_ARCH=${var.architecture == "arm64" ? "aarch64" : "x86_64"}",
       "SOLIDCRAFT_SHA256=${var.architecture == "arm64" ? var.solidcraft_sha256_aarch64 : var.solidcraft_sha256_x86_64}",
@@ -228,7 +267,10 @@ build {
       "sudo install -o root -g root -m 0644 /tmp/bp-boat-cert-renew.timer /etc/systemd/system/bp-boat-cert-renew.timer",
       "sudo install -o root -g root -m 0644 /tmp/bp-vm-secrets-sync.service /etc/systemd/system/bp-vm-secrets-sync.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-vm-pairing.service /etc/systemd/system/bp-vm-pairing.service",
-      "sudo rm -f /tmp/boat-relay-agent.sh /tmp/bp-boat-*.service /tmp/bp-boat-*.timer /tmp/bp-vm-secrets-sync.service /tmp/bp-vm-pairing.service",
+      "sudo install -o root -g root -m 0644 /tmp/bp-vm-cert-ensure.service /etc/systemd/system/bp-vm-cert-ensure.service",
+      "sudo rm -rf /tmp/boat-relay-agent.sh /tmp/bp-boat-*.service /tmp/bp-boat-*.timer /tmp/bp-vm-secrets-sync.service /tmp/bp-vm-pairing.service /tmp/bp-vm-cert-ensure.service /tmp/bp-local-artifacts",
+      # Claude Code for the hub's bots: its own installer (it checks the download against its release manifest), into a root-owned folder the VM user can run but not change.
+      "if [ -n \"$${CLAUDE_CODE_VERSION}\" ]; then sudo install -d -m 0755 /opt/claude-code && curl --fail --silent --show-error --location https://claude.ai/install.sh -o /tmp/claude-install.sh && sudo env HOME=/opt/claude-code bash /tmp/claude-install.sh \"$${CLAUDE_CODE_VERSION}\" && rm -f /tmp/claude-install.sh && sudo chmod -R a+rX /opt/claude-code && sudo ln -sfn /opt/claude-code/.local/bin/claude /usr/local/bin/claude && sudo -u boat env HOME=/var/lib/backplane DISABLE_AUTOUPDATER=1 /usr/local/bin/claude --version; fi",
       # Verify every required runtime binary is installed, executable, and compatible with Ubuntu 24.04 Noble (glibc <= 2.39) before sealing the AMI.
       "test -x /usr/local/bin/backplane-hub && test -x /usr/local/bin/backplane && test -x /usr/local/bin/bp-ent-relay && test -x /usr/local/bin/solidcraft-cli && test -x /usr/local/bin/boat-relay-agent",
       "for b in /usr/local/bin/backplane-hub /usr/local/bin/backplane /usr/local/bin/bp-ent-relay; do ldd_out=\"$(ldd \"$${b}\" 2>&1)\" || { echo \"ldd failed for $${b}: $${ldd_out}\" >&2; exit 1; }; if printf '%s\\n' \"$${ldd_out}\" | grep -Eq 'not found|GLIBC_2\\.(4[0-9]|[5-9][0-9])'; then echo \"incompatible shared library or glibc > 2.39 requirement in $${b}\" >&2; exit 1; fi; done",
@@ -240,7 +282,7 @@ build {
       "sudo ufw --force enable",
       "sudo systemctl disable --now ssh.service ssh.socket || true",
       "sudo systemctl daemon-reload",
-      "sudo systemctl enable bp-boat-hub.service bp-boat-relay-agent.service bp-boat-cert-renew.timer bp-vm-secrets-sync.service bp-vm-pairing.service",
+      "sudo systemctl enable bp-boat-hub.service bp-boat-relay-agent.service bp-boat-cert-renew.timer bp-vm-secrets-sync.service bp-vm-pairing.service bp-vm-cert-ensure.service",
       "sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*"
     ]
   }

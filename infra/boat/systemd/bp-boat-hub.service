@@ -14,6 +14,8 @@ RuntimeDirectoryPreserve=restart
 Environment=HOME=/var/lib/backplane
 Environment=BOAT_HOME=/var/lib/backplane/home
 Environment=BOAT_PORT=3798
+# Agent CLIs are part of the image (read-only to this user): they never update themselves here.
+Environment=DISABLE_AUTOUPDATER=1
 EnvironmentFile=-/etc/backplane-boat/config.env
 EnvironmentFile=-/var/lib/backplane/home/secrets/provider.env
 ExecStart=/usr/local/bin/backplane-hub --home ${BOAT_HOME} --port ${BOAT_PORT} --host 127.0.0.1 --no-tailscale --foreground

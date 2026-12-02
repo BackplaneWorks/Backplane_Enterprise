@@ -44,7 +44,7 @@ export function buildSandboxPrincipal(role: Role): Principal {
     role,
     authKind: 'session',
     scopes: ['enterprise:portal'],
-    assignedVmId: 'vm-boat-01',
+    assignedVmId: 'vm-hub-01',
   };
 }
 
@@ -565,7 +565,7 @@ export const INITIAL_ORDER_EMAILS: OrderEmailEvent[] = [
 
 export const INITIAL_BOAT_VMS: BoatVm[] = [
   {
-    id: 'vm-boat-01',
+    id: 'vm-hub-01',
     name: 'vm-liam-us-east',
     assignedUserEmail: 'liam.ortiz@aeroworks.example',
     region: 'us-east-1',
@@ -576,7 +576,7 @@ export const INITIAL_BOAT_VMS: BoatVm[] = [
     meteredHoursMonth: 62.5,
   },
   {
-    id: 'vm-boat-02',
+    id: 'vm-hub-02',
     name: 'vm-priya-us-east',
     assignedUserEmail: 'priya.nair@aeroworks.example',
     region: 'us-east-1',

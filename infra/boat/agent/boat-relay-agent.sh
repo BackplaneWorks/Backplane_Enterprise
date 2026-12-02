@@ -165,6 +165,51 @@ renew_cert() {
   echo "vm-relay-agent: renewed <=24h mTLS device certificate via local CSR"
 }
 
+# At every boot after the first: make sure this VM holds a certificate it can
+# dial in with. One that is still valid is renewed now (the timer may be hours
+# away and the certificate nearly over). One that has run out, as after a stop
+# of more than a day, cannot renew itself: the control plane put a single-use
+# enrollment token into this instance's user data when it started it again,
+# and that is traded for a new certificate. Runs as root (it reads the
+# instance metadata and hands the token to the VM user); a first boot, with no
+# certificate yet, is left to cloud-init.
+ensure_cert() {
+  if [[ ! -s "${DEVICE_CERT}" ]]; then
+    echo "vm-relay-agent: no certificate yet; first boot enrolls from cloud-init"
+    return 0
+  fi
+  local as_vm_user=()
+  if [[ "$(id -u)" == 0 ]]; then
+    as_vm_user=(runuser -u "${VM_USER:-boat}" --)
+  fi
+  if openssl x509 -in "${DEVICE_CERT}" -noout -checkend 300 >/dev/null 2>&1; then
+    local attempt
+    for attempt in 1 2 3; do
+      if "${as_vm_user[@]}" "$0" renew; then
+        return 0
+      fi
+      sleep 5
+    done
+    echo "vm-relay-agent: renewal failed; trying the enrollment token of this start" >&2
+  else
+    echo "vm-relay-agent: certificate has run out; enrolling with the token of this start"
+  fi
+
+  local imds="${IMDS_URL:-http://169.254.169.254}"
+  local imds_token user_data enroll_tok
+  imds_token="$(curl --fail --silent --show-error --max-time 5 -X PUT \
+    -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "${imds}/latest/api/token")"
+  user_data="$(curl --fail --silent --show-error --max-time 5 \
+    -H "X-aws-ec2-metadata-token: ${imds_token}" "${imds}/latest/user-data")"
+  enroll_tok="$(printf '%s\n' "${user_data}" | sed -n 's/^[[:space:]]*ENROLLMENT_TOKEN=\([A-Za-z0-9_-]\{1,200\}\)[[:space:]]*$/\1/p' | head -n 1)"
+  if [[ -z "${enroll_tok}" ]]; then
+    echo "vm-relay-agent: this start carries no enrollment token; stop and wake the remote hub again" >&2
+    exit 1
+  fi
+  # In the environment (runuser keeps it), never on a command line.
+  ENROLLMENT_TOKEN="${enroll_tok}" "${as_vm_user[@]}" "$0" enroll
+}
+
 run_tunnel() {
   require_certs
   if [[ "${RELAY_MTLS_URL}" != wss://* ]]; then
@@ -198,8 +243,11 @@ case "${MODE}" in
   renew)
     renew_cert
     ;;
+  ensure-cert)
+    ensure_cert
+    ;;
   *)
-    echo "Usage: $0 {enroll|run|renew}" >&2
+    echo "Usage: $0 {enroll|run|renew|ensure-cert}" >&2
     exit 2
     ;;
 esac
