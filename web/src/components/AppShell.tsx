@@ -1,24 +1,22 @@
-import React, { useEffect, useState } from "react";
-import { useSession } from "../context/SessionContext";
-import { initials, personName } from "../lib/format";
-import { canAccessTab, roleLabel } from "../lib/rbac";
-import { useActiveInView } from "../lib/scrollActive";
-import type { NavTab } from "../types/domain";
-import { BillingBanner } from "./BillingBanner";
-import { Icon, Mark, ThemeSwitch, type IconName } from "./ui";
+import React, { useEffect, useState } from 'react';
+import { useSession } from '../context/SessionContext';
+import { initials, personName } from '../lib/format';
+import { canAccessTab, roleLabel } from '../lib/rbac';
+import { useActiveInView } from '../lib/scrollActive';
+import type { NavTab } from '../types/domain';
+import { BillingBanner } from './BillingBanner';
+import { Icon, Mark, ThemeSwitch, type IconName } from './ui';
 
 const TABS: Array<{ id: NavTab; label: string; icon: IconName }> = [
-  { id: "overview", label: "Overview", icon: "overview" },
-  { id: "codev", label: "Boards & Review", icon: "board" },
-  { id: "librarian", label: "Library", icon: "library" },
-  { id: "purchasing", label: "Orders", icon: "orders" },
-  { id: "workspace", label: "Workspace", icon: "workspace" },
-  { id: "admin", label: "Admin", icon: "admin" },
+  { id: 'overview', label: 'Overview', icon: 'overview' },
+  { id: 'codev', label: 'Boards & Review', icon: 'board' },
+  { id: 'librarian', label: 'Library', icon: 'library' },
+  { id: 'purchasing', label: 'Orders', icon: 'orders' },
+  { id: 'workspace', label: 'Workspace', icon: 'workspace' },
+  { id: 'admin', label: 'Admin', icon: 'admin' },
 ];
 
-export const AppShell: React.FC<{ children: React.ReactNode }> = ({
-  children,
-}) => {
+export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
     principal,
     sandboxMode,
@@ -38,7 +36,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({
 
   // Confirmations clear themselves; errors stay until dismissed.
   useEffect(() => {
-    if (!toast || toast.kind === "error") return;
+    if (!toast || toast.kind === 'error') return;
     const timer = window.setTimeout(clearToast, 7000);
     return () => window.clearTimeout(timer);
   }, [toast, clearToast]);
@@ -57,9 +55,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({
 
   if (!principal) return null;
 
-  const pendingCount = pendingApprovals.filter(
-    (a) => a.status === "pending",
-  ).length;
+  const pendingCount = pendingApprovals.filter((a) => a.status === 'pending').length;
   const name = personName(principal.displayName, principal.email);
 
   const counts: Partial<Record<NavTab, number>> = {
@@ -89,18 +85,14 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({
               <button
                 key={tab.id}
                 type="button"
-                className={`nav-item${activeTab === tab.id ? " on" : ""}`}
-                aria-current={activeTab === tab.id ? "page" : undefined}
+                className={`nav-item${activeTab === tab.id ? ' on' : ''}`}
+                aria-current={activeTab === tab.id ? 'page' : undefined}
                 onClick={() => setActiveTab(tab.id)}
               >
                 <Icon name={tab.icon} />
                 <span className="nav-label trunc">{tab.label}</span>
                 {count !== undefined && count > 0 && (
-                  <span
-                    className={`nav-count${tab.id === "admin" ? " hot" : ""}`}
-                  >
-                    {count}
-                  </span>
+                  <span className={`nav-count${tab.id === 'admin' ? ' hot' : ''}`}>{count}</span>
                 )}
               </button>
             );
@@ -115,9 +107,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({
                 aria-label="Preview Role Switch"
                 className="select"
                 value={principal.role}
-                onChange={(e) =>
-                  enterSandboxAsRole(e.target.value as typeof principal.role)
-                }
+                onChange={(e) => enterSandboxAsRole(e.target.value as typeof principal.role)}
               >
                 <option value="org_admin">Org Admin</option>
                 <option value="engineer">Engineer</option>
@@ -139,7 +129,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({
               {!sandboxMode && (
                 <div className="who-role trunc">
                   {roleLabel(principal.role)}
-                  {" · "}
+                  {' · '}
                   <span className="who-live">live session</span>
                 </div>
               )}
@@ -147,11 +137,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({
           </div>
           <div className="side-tools">
             <ThemeSwitch />
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => void signOut()}
-            >
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void signOut()}>
               Sign out
             </button>
           </div>
@@ -161,33 +147,21 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({
       <div className="main">
         {sandboxMode && (
           <div className="banner" role="alert">
-            <strong>Sandbox preview</strong> — demo data only.
+<strong>Sandbox preview</strong> — demo data only.
           </div>
         )}
 
         {/* External reviewers see only boards: no billing request for them. */}
-        <BillingBanner
-          enabled={
-            Boolean(principal) &&
-            principal?.role !== "external_reviewer" &&
-            !sandboxMode
-          }
-        />
+        <BillingBanner enabled={Boolean(principal) && principal?.role !== 'external_reviewer' && !sandboxMode} />
 
         {loadErrors.length > 0 && (
           <div className="banner bad" role="alert">
             <span>
-              Could not load {loadErrors.join(", ")}. What you see for{" "}
-              {loadErrors.length === 1 ? "it" : "them"} may be empty or out of
-              date.
+              Could not load {loadErrors.join(', ')}. What you see for {loadErrors.length === 1 ? 'it' : 'them'} may be
+              empty or out of date.
             </span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={retrying}
-              onClick={() => void retry()}
-            >
-              {retrying ? "Retrying…" : "Retry"}
+            <button type="button" className="btn btn-sm" disabled={retrying} onClick={() => void retry()}>
+              {retrying ? 'Retrying…' : 'Retry'}
             </button>
           </div>
         )}
@@ -201,11 +175,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({
         <div className="toasts">
           <div className={`toast ${toast.kind}`} role="status">
             <span>{toast.text}</span>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={clearToast}
-            >
+            <button type="button" className="btn btn-ghost btn-sm" onClick={clearToast}>
               Dismiss
             </button>
           </div>
