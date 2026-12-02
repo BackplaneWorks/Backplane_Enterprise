@@ -13,7 +13,7 @@ is removed. Each line is one check; exit 1 when any failed.
 The values are random and made here: no real credential is used, and none is printed. `--vm` uses a Cloud Hub that
 already exists (it is left as it was found, apart from being started); without it one is made and deleted.
 """
-import argparse, json, os, secrets as rnd, sys, time, urllib.request, urllib.error
+import argparse, base64, json, os, secrets as rnd, socket, ssl, sys, time, urllib.parse, urllib.request, urllib.error
 
 FAILED = []; STARTED = time.time()
 
@@ -74,9 +74,40 @@ def main():
         sid = jbody(b).get("id", "")
         if sid: made[name] = sid
         return s, b, sid
+    def hub_socket():
+        """A socket to the hub through the control plane, as a phone opens one (None when the hub does not take it)."""
+        u = urllib.parse.urlsplit(api); port = u.port or (443 if u.scheme == "https" else 80)
+        try:
+            k = socket.create_connection((u.hostname, port), timeout=10)
+            if u.scheme == "https": k = ssl.create_default_context().wrap_socket(k, server_hostname=u.hostname)
+            k.sendall((f"GET /v1/relay/hub/{vm}/ws?data=1&enc=json&token={urllib.parse.quote(token)} HTTP/1.1\r\nHost: {u.hostname}\r\n"
+                       f"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n\r\n").encode())
+            head = b""
+            while b"\r\n\r\n" not in head:
+                d = k.recv(4096)
+                if not d: break
+                head += d
+            if head.split(b" ", 2)[1:2] == [b"101"]: return k
+            k.close()
+        except (OSError, IndexError): pass
+        return None
+
     def hub_restarted(seconds):
-        """The hub stops answering and answers again: True when a gap was seen."""
-        gap = until(lambda: hello() != 200, seconds, 0.15)  # a restart can take about a second: ask without pause
+        """The hub goes away and answers again. Known by a socket held open to it, which a restart must end: a
+        restart can be over between two requests, so asking again and again misses some (seen live: 1 run in 7)."""
+        k = hub_socket(); gap = k is None  # not taking a socket right now: it is already on its way down or up
+        end = time.time() + seconds; last = 0
+        while k is not None and not gap and time.time() < end:
+            try:
+                if time.time() - last > 20: k.sendall(bytes([0x8A, 0x80]) + os.urandom(4)); last = time.time()  # a pong: we are here
+                k.settimeout(0.5)
+                d = k.recv(65536)
+                gap = d == b"" or d[:1] == b"\x88"  # ended, or the close frame
+            except TimeoutError: pass
+            except OSError as e: gap = "timed out" not in str(e)
+        if k is not None:
+            try: k.close()
+            except OSError: pass
         back = until(lambda: hello() == 200, 180, 2)
         return bool(gap), bool(back)
 
