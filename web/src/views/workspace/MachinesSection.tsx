@@ -290,15 +290,17 @@ const HubRow: React.FC<HubRowProps> = ({
             ))
           ) : (
             <>
-              {vm.tunnelState === 'stopped' ? (
-                <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => onPower(vm, 'wake')}>
-                  Wake
-                </button>
-              ) : (
-                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => onPower(vm, 'stop')}>
-                  Stop
-                </button>
-              )}
+              {/* The server lets only a hub's own person, or whoever manages hubs, start and stop it. */}
+              {(mine || canManage) &&
+                (vm.tunnelState === 'stopped' ? (
+                  <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => onPower(vm, 'wake')}>
+                    Wake
+                  </button>
+                ) : (
+                  <button type="button" className="btn btn-sm" disabled={busy} onClick={() => onPower(vm, 'stop')}>
+                    Stop
+                  </button>
+                ))}
               {canCreds && (
                 <button type="button" className="btn btn-sm" aria-expanded={open === 'creds'} onClick={() => toggle('creds')}>
                   Credentials
@@ -651,7 +653,14 @@ export const MachinesSection: React.FC = () => {
                     <span className="field-cap">
                       {i === 0 ? '1 · Sign in (opens your browser)' : '2 · Pair this computer with your Cloud Hub'}
                     </span>
-                    <pre className="code">{command}</pre>
+                    <pre className="code">
+                      {command.split(/ (?=--)/).map((part, n) => (
+                        <React.Fragment key={part}>
+                          {n > 0 && ' '}
+                          <span className="ws-arg">{part}</span>
+                        </React.Fragment>
+                      ))}
+                    </pre>
                   </li>
                 ))}
             </ol>

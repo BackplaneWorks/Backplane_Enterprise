@@ -178,8 +178,14 @@
 @media (max-width: 860px) {
   .ws-connect .code {
     white-space: pre-wrap;
-    overflow-wrap: anywhere;
   }
+}
+
+/* One flag with its value: a command wraps between flags, never inside one (unless it is wider than the line). */
+.ws-arg {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 /* Numbered steps, each a caption over its command. */
