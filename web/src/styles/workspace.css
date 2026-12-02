@@ -243,3 +243,13 @@
     padding-bottom: 2px;
   }
 }
+
+/* A sentence of help under an inline form: it takes its own line. */
+.ws-form-hint {
+  flex: 1 0 100%;
+}
+
+/* The name field keeps a readable width when the form wraps on a phone. */
+.inset-form .input {
+  min-width: 180px;
+}

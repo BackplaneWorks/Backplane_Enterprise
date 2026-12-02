@@ -170,8 +170,11 @@ const VmCredentials: React.FC<{ vmId: string; vmName: string; running: boolean; 
   );
 };
 
-const ALWAYS_ON_HINT =
-  'Keeps running with nobody connected, so your Uberbot, schedules and phone alerts stay up. Off: it stops after 15 idle minutes and starts again when you wake it.';
+// What counts as idle is traffic from a connected device, not agent work: the server stops a hub that
+// is not always on 15 minutes after the last device goes, even in the middle of an agent's turn.
+const STOPS_WHEN_IDLE =
+  'it stops 15 minutes after the last device disconnects or goes quiet, even if an agent is still working, and starts again when you wake it';
+const ALWAYS_ON_HINT = `Always on keeps a Cloud Hub running with no device connected: pick it when agents, your Uberbot, schedules or phone alerts should keep working while you are away. Off: ${STOPS_WHEN_IDLE}.`;
 
 interface HubRowProps {
   vm: BoatVm;
@@ -356,7 +359,17 @@ const HubRow: React.FC<HubRowProps> = ({
               )}
             </div>
           )}
-          {canManage && <span className="field-hint">{ALWAYS_ON_HINT}</span>}
+          {canManage ? (
+            <span className="field-hint">{ALWAYS_ON_HINT}</span>
+          ) : (
+            !desktop && (
+              <span className="field-hint">
+                {vm.alwaysOn
+                  ? 'Always on: it keeps running with no device connected, so agents work while you are away.'
+                  : `Not always on: ${STOPS_WHEN_IDLE}. Ask an admin for Always on if agents should work while you are away.`}
+              </span>
+            )
+          )}
           {enrollmentToken && (
             <OneTimeValue
               label={`Enrollment token for ${vm.name}`}
@@ -561,7 +574,7 @@ export const MachinesSection: React.FC = () => {
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
-            <label className="check" title={ALWAYS_ON_HINT}>
+            <label className="check">
               <input type="checkbox" checked={alwaysOn} onChange={(e) => setAlwaysOn(e.target.checked)} />
               <span>Always on</span>
             </label>
@@ -571,6 +584,9 @@ export const MachinesSection: React.FC = () => {
             <button type="button" className="btn btn-sm" onClick={() => setAdding(false)}>
               Cancel
             </button>
+            <span className="field-hint ws-form-hint">
+              Tick Always on if agents should keep working while you are away. Without it, {STOPS_WHEN_IDLE}.
+            </span>
           </form>
         )}
 
