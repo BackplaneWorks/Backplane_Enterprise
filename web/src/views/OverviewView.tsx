@@ -2,6 +2,7 @@ import React from 'react';
 import { Empty, PageHead, Panel, Stat, Status, type Tone } from '../components/ui';
 import { useSession } from '../context/SessionContext';
 import { auditAction, fmtTime, personName, usd } from '../lib/format';
+import { softBreaks } from '../components/ui';
 import { canAccessTab, hasPermission, roleLabel } from '../lib/rbac';
 import type { AdminSection, NavTab } from '../types/domain';
 
@@ -326,7 +327,7 @@ export const OverviewView: React.FC = () => {
                       <tr key={entry.seq}>
                         <td className="num faint shrink">#{entry.seq}</td>
                         <td>
-                          <div className="break">{auditAction(entry.action)}</div>
+                          <div className="break-soft">{softBreaks(auditAction(entry.action))}</div>
                           <div className="cell-sub break">{entry.target}</div>
                         </td>
                         <td className="dim">

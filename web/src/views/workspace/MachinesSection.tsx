@@ -590,6 +590,14 @@ export const MachinesSection: React.FC = () => {
                                 pairs your desktop with it; nobody has to be at the remote hub. After the first time you
                                 can leave out --pair.
                               </span>
+                              <span className="field-cap">From your phone</span>
+                              <span className="field-hint">
+                                In the Backplane app choose Sign in with Backplane Enterprise, enter{' '}
+                                <span className="mono">{origin}</span> as the server address and{' '}
+                                <span className="mono">{orgSlug}</span> as the organization. {vm.name} is then listed
+                                under Cloud Hubs: Wake it if it is stopped, then Connect. Only the person it is assigned
+                                to sees it there.
+                              </span>
                             </div>
                           </td>
                         </tr>
@@ -629,7 +637,7 @@ export const MachinesSection: React.FC = () => {
         ) : devices.length === 0 ? (
           !push.loading && (
             <Empty title="No phone registered" icon="mail" variant="compact">
-              In the Backplane iOS app, open Settings → Notifications → Enterprise Push.
+              Sign in with Backplane Enterprise in the Backplane app on your phone: it registers for alerts by itself.
             </Empty>
           )
         ) : (

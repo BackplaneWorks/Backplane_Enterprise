@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { billingApi } from '../api/billing';
 import { api } from '../api/endpoints';
 import { BillingPlans } from '../components/BillingPlans';
 import { BridgesPanel } from '../components/BridgesPanel';
@@ -43,6 +44,15 @@ export const AdminView: React.FC = () => {
 
   const [chain, setChain] = useState<{ state: ChainState; count?: number }>({ state: 'unchecked' });
   const [unlinking, setUnlinking] = useState<string | null>(null);
+  // Whether this server bills at all: one that does not has no subscription to manage.
+  const [billed, setBilled] = useState(true);
+  useEffect(() => {
+    if (sandboxMode) return;
+    billingApi
+      .status()
+      .then((st) => setBilled(st.enforced))
+      .catch(() => setBilled(true));
+  }, [sandboxMode]);
 
   const handleUnlinkDesktop = async (vm: BoatVm) => {
     try {
@@ -238,7 +248,7 @@ export const AdminView: React.FC = () => {
                             </div>
                             <div className="cell-sub">{desktop ? 'Linked on sign-in' : vm.region}</div>
                           </td>
-                          <td className="dim">{vm.assignedUserEmail}</td>
+                          <td className="dim">{vm.assignedUserEmail || <span className="faint">unassigned</span>}</td>
                           <td>{desktop ? <span className="faint">—</span> : vm.kicadVersion}</td>
                           <td>
                             {desktop ? (
@@ -297,7 +307,7 @@ export const AdminView: React.FC = () => {
                             ) : vm.tunnelState === 'stopped' ? (
                               <button
                                 type="button"
-                                className="btn btn-success btn-sm"
+                                className="btn btn-sm"
                                 onClick={() => void handleToggleVm(vm.id, 'wake')}
                               >
                                 Wake VM
@@ -305,7 +315,7 @@ export const AdminView: React.FC = () => {
                             ) : (
                               <button
                                 type="button"
-                                className="btn btn-danger btn-sm"
+                                className="btn btn-sm"
                                 onClick={() => void handleToggleVm(vm.id, 'stop')}
                               >
                                 Stop VM
@@ -339,19 +349,19 @@ export const AdminView: React.FC = () => {
           <div className="stats">
             <Stat
               label="Plan"
-              value={<span className="stat-text">{billing.planName}</span>}
-              sub={subscribed ? humanize(billing.subscriptionStatus ?? '') : 'no subscription yet'}
+              value={<span className="stat-text">{billed ? billing.planName : 'Not billed'}</span>}
+              sub={!billed ? 'this server does not bill' : subscribed ? humanize(billing.subscriptionStatus ?? '') : 'no subscription yet'}
             />
             <Stat
               label="Seats"
               value={
                 <>
                   {billing.seatsActive}
-                  <small> / {billing.seatsIncluded} included</small>
+                  {billed && <small> / {billing.seatsIncluded} included</small>}
                 </>
               }
-              tone={seatsOver ? 'warn' : 'plain'}
-              sub={seatsOver ? 'over the included count' : 'active members'}
+              tone={billed && seatsOver ? 'warn' : 'plain'}
+              sub={billed && seatsOver ? 'over the included count' : 'active members'}
             />
             <Stat
               label="VM hours"
@@ -374,43 +384,60 @@ export const AdminView: React.FC = () => {
             />
           </div>
 
-          <Panel
-            title="Subscription"
-            meta="Stripe"
-            actions={
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={() => void handleOpenBillingPortal()}
-              >
-                Open Stripe Billing Portal
-              </button>
-            }
-          >
-            <dl className="kv flush wide">
-              <dt>Stripe customer</dt>
-              <dd className={billing.stripeCustomerLinked ? 'c-ok' : 'faint'}>
-                {billing.stripeCustomerLinked ? 'linked' : 'not linked'}
-              </dd>
-              <dt>Subscription</dt>
-              <dd>{subscribed ? humanize(billing.subscriptionStatus ?? '') : 'none'}</dd>
-              <dt>Plan</dt>
-              <dd>
-<BillingPlans
-                  sandboxMode={sandboxMode}
-                  subscribed={!canCheckout}
-                  seatsActive={billing.seatsActive}
-                  notify={notify}
-                />
-              </dd>
-              <dt>Order mailboxes</dt>
-              <dd>
-                {mailConnectors.length === 0
-                  ? 'none connected'
-                  : mailConnectors.map((m) => m.mailboxEmail).join(', ')}
-              </dd>
-            </dl>
-          </Panel>
+          {billed ? (
+            <Panel
+              title="Subscription"
+              meta="Stripe"
+              actions={
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => void handleOpenBillingPortal()}
+                >
+                  Open Stripe Billing Portal
+                </button>
+              }
+            >
+              <dl className="kv flush wide">
+                <dt>Stripe customer</dt>
+                <dd className={billing.stripeCustomerLinked ? 'c-ok' : 'faint'}>
+                  {billing.stripeCustomerLinked ? 'linked' : 'not linked'}
+                </dd>
+                <dt>Subscription</dt>
+                <dd>{subscribed ? humanize(billing.subscriptionStatus ?? '') : 'none'}</dd>
+                <dt>Plan</dt>
+                <dd>
+  <BillingPlans
+                    sandboxMode={sandboxMode}
+                    subscribed={!canCheckout}
+                    seatsActive={billing.seatsActive}
+                    notify={notify}
+                  />
+                </dd>
+                <dt>Order mailboxes</dt>
+                <dd>
+                  {mailConnectors.length === 0
+                    ? 'none connected'
+                    : mailConnectors.map((m) => m.mailboxEmail).join(', ')}
+                </dd>
+              </dl>
+            </Panel>
+          ) : (
+            <Panel title="Subscription">
+              <div className="panel-note">
+                This server does not bill, so there is no subscription to manage and nothing is charged. VM hours are
+                still counted, and the monthly VM-minute limit still applies.
+              </div>
+              <dl className="kv flush wide">
+                <dt>Order mailboxes</dt>
+                <dd>
+                  {mailConnectors.length === 0
+                    ? 'none connected'
+                    : mailConnectors.map((m) => m.mailboxEmail).join(', ')}
+                </dd>
+              </dl>
+            </Panel>
+          )}
         </>
       )}
 

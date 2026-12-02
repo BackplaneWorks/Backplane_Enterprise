@@ -515,7 +515,12 @@ async fn create_vm(
     }
 
     let vm_id = Uuid::new_v4();
-    let region = req.region.unwrap_or_else(|| "us-east-1".into());
+    // A machine this server launches runs where the server launches them, whatever the caller names.
+    let region = state
+        .provisioner
+        .region()
+        .or(req.region)
+        .unwrap_or_else(|| "us-east-1".into());
     let kicad_version = req.kicad_version.unwrap_or_else(|| "10.99.0-bp.13.5".into());
     let always_on = req.always_on.unwrap_or(false);
 

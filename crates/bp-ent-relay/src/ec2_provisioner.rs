@@ -1186,6 +1186,10 @@ impl VmProvisioner for Ec2VmProvisioner {
         true
     }
 
+    fn region(&self) -> Option<String> {
+        Some(self.cfg.aws_region.clone())
+    }
+
     async fn list_running_all(&self) -> Result<Option<Vec<(TenantId, Uuid)>>> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
