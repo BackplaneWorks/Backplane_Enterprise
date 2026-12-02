@@ -108,12 +108,10 @@ def main():
         # ---- 4: the phone's socket, a bot on the Cloud Hub, a message and its answer
         d = until(lambda: (lambda p: p if p.status == 101 and p.hello_frame else None)(phone()), 60)
         if not check("4 the phone's data socket opens through /v1/relay/hub and the hub greets it", bool(d)): return
-        made_bot = d.ok("bots.create", {"name": "bub"}); bub = (made_bot.get("bot") if isinstance(made_bot.get("bot"), str) else (made_bot.get("bot") or {}).get("id")) or made_bot.get("id", "")
-        if not check("4 a persistent bot is made on the Cloud Hub", bool(bub), json.dumps(made_bot)[:300]): return
-        u = d.ok("bots.uber", {"bot": bub})
-        check("4 and made this person's Uberbot there", "_error" not in u, json.dumps(u)[:200])
-        listed = until(lambda: next((x for x in (d.ok("bots.list").get("bots") or []) if x.get("id") == bub), None), 60)
-        check("4 the phone lists it", bool(listed), json.dumps(d.ok("bots.list"))[:300])
+        # A phone cannot make a bot: the Cloud Hub's image makes its Uberbot at the first start (bp-vm-uberbot.service).
+        listed = until(lambda: next((x for x in (d.ok("bots.list").get("bots") or []) if x.get("uber")), None), 90)
+        if not check("4 the Cloud Hub has its Uberbot, and the phone lists it", bool(listed), json.dumps(d.ok("bots.list"))[:300]): return
+        bub = listed.get("id", "")
         thb = (listed or {}).get("thread", "")
         if not thb:
             tl = d.ok("threads.list", {}); note("threads: " + json.dumps(tl)[:300])

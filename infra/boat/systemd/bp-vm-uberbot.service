@@ -1,0 +1,37 @@
+[Unit]
+Description=Backplane Enterprise Cloud Hub Uberbot (made once, at the first start)
+Documentation=https://github.com/BackplaneWorks/backplane-enterprise
+After=bp-boat-hub.service
+Wants=bp-boat-hub.service
+
+[Service]
+Type=oneshot
+User=boat
+Group=boat
+Environment=HOME=/var/lib/backplane
+Environment=BOAT_HOME=/var/lib/backplane/home
+Environment=BOAT_PORT=3798
+EnvironmentFile=-/etc/backplane-boat/config.env
+
+# A hub makes its Uberbot in setup at the computer it runs on, and a phone
+# cannot ask for one. Nobody is at a Cloud Hub, so this asks the local hub
+# for it (over the hub's own socket, with the hub's own token) the first time
+# the hub is up. Later starts find the mark in the hub's home and do nothing.
+ExecStart=/usr/bin/python3 /usr/local/bin/bp-vm-ensure-uberbot --home ${BOAT_HOME} --port ${BOAT_PORT}
+Restart=on-failure
+RestartSec=10
+
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/backplane
+ReadOnlyPaths=/etc/backplane-boat
+
+[Install]
+WantedBy=multi-user.target
