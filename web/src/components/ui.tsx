@@ -269,3 +269,14 @@ export const ThemeSwitch: React.FC = () => {
     </div>
   );
 };
+
+/** A dotted or underscored name that may wrap after a separator, never inside a word. */
+export function softBreaks(text: string): React.ReactNode {
+  const parts = text.split(/(?<=[._])/);
+  return parts.map((part, i) => (
+    <React.Fragment key={i}>
+      {i > 0 && <wbr />}
+      {part}
+    </React.Fragment>
+  ));
+}

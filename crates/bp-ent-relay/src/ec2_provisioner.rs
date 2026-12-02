@@ -1065,11 +1065,11 @@ impl Ec2VmProvisioner {
             ),
             ("MetadataOptions.HttpTokens".into(), "required".into()),
             ("MetadataOptions.HttpPutResponseHopLimit".into(), "1".into()),
-            ("BlockDeviceMappings.1.DeviceName".into(), "/dev/sda1".into()),
-            ("BlockDeviceMappings.1.Ebs.VolumeSize".into(), self.cfg.volume_gb.to_string()),
-            ("BlockDeviceMappings.1.Ebs.VolumeType".into(), "gp3".into()),
-            ("BlockDeviceMappings.1.Ebs.Encrypted".into(), "true".into()),
-            ("BlockDeviceMappings.1.Ebs.DeleteOnTermination".into(), "true".into()),
+            ("BlockDeviceMapping.1.DeviceName".into(), "/dev/sda1".into()),
+            ("BlockDeviceMapping.1.Ebs.VolumeSize".into(), self.cfg.volume_gb.to_string()),
+            ("BlockDeviceMapping.1.Ebs.VolumeType".into(), "gp3".into()),
+            ("BlockDeviceMapping.1.Ebs.Encrypted".into(), "true".into()),
+            ("BlockDeviceMapping.1.Ebs.DeleteOnTermination".into(), "true".into()),
             ("UserData".into(), user_data_b64),
             ("TagSpecification.1.ResourceType".into(), "instance".into()),
             ("TagSpecification.1.Tag.1.Key".into(), "Name".into()),
@@ -1184,6 +1184,10 @@ impl VmProvisioner for Ec2VmProvisioner {
 
     fn launches_machines(&self) -> bool {
         true
+    }
+
+    fn region(&self) -> Option<String> {
+        Some(self.cfg.aws_region.clone())
     }
 
     async fn list_running_all(&self) -> Result<Option<Vec<(TenantId, Uuid)>>> {

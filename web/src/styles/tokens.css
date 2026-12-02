@@ -227,6 +227,11 @@ code {
   overflow-wrap: anywhere;
 }
 
+/* Wraps where the text offers a break (softBreaks), and inside a word only when nothing else fits. */
+.break-soft {
+  overflow-wrap: break-word;
+}
+
 .c-ok {
   color: var(--ok);
 }

@@ -140,6 +140,10 @@ pub trait VmProvisioner: Send + Sync {
     fn launches_machines(&self) -> bool {
         false
     }
+    /// Where the machines it launches run, when it launches them itself.
+    fn region(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Default)]

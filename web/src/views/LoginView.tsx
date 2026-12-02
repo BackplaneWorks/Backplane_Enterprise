@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { apiRequest } from '../api/client';
 import { api } from '../api/endpoints';
 import { Mark, Tag, ThemeSwitch } from '../components/ui';
 import { useSession } from '../context/SessionContext';
@@ -23,6 +24,15 @@ export const LoginView: React.FC = () => {
   const [discoveredProviders, setDiscoveredProviders] = useState<AuthProviderOption[] | null>(null);
   const [lookedUpSlug, setLookedUpSlug] = useState<string | null>(null);
   const sandboxEnabled = isSandboxEnabled();
+  // Self-service sign-up is offered only where the server has it switched on.
+  const [signupOpen, setSignupOpen] = useState(false);
+
+  useEffect(() => {
+    if (sandboxEnabled) return;
+    apiRequest<{ enabled: boolean }>('/v1/signup/config')
+      .then((c) => setSignupOpen(!!c.enabled))
+      .catch(() => setSignupOpen(false));
+  }, [sandboxEnabled]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -246,12 +256,14 @@ export const LoginView: React.FC = () => {
             </section>
           )}
 
-          <div className="stack sm-gap">
-            <a className="btn btn-block" href="/signup">
-              <span>New here? Create an account or sign in with Google / GitHub</span>
-              <span className="arrow">→</span>
-            </a>
-          </div>
+          {signupOpen && (
+            <div className="stack sm-gap">
+              <a className="btn btn-block" href="/signup">
+                <span>New here? Create a workspace</span>
+                <span className="arrow">→</span>
+              </a>
+            </div>
+          )}
 
           <div className="login-foot">
             <span />
