@@ -25,6 +25,12 @@ const KIND: Record<LiveCredential['kind'], string> = {
 
 const PAGE = 12;
 
+/** What a row adds to its kind: the credential's own name, unless it only repeats the kind. */
+function detail(cred: LiveCredential): string {
+  const named = cred.name.trim().toLowerCase() !== KIND[cred.kind].toLowerCase();
+  return [named ? cred.name : '', cred.current ? 'this session' : ''].filter(Boolean).join(' · ');
+}
+
 /**
  * Admin → SSO & RBAC: every live credential in the organization (browser sessions, API
  * tokens, KiCad device tokens) and the way to end one. Token values are never shown.
@@ -146,16 +152,13 @@ export const CredentialsPanel: React.FC = () => {
                 {shown.slice(0, limit).map((cred) => (
                   <tr key={cred.id}>
                     <td className="cell-main">
-                      <div className="clip" title={owner.get(cred.userId) ?? cred.userId}>
+                      <div className="break-soft">
                         {owner.get(cred.userId) ?? <span className="dim">former member</span>}
                       </div>
                     </td>
                     <td>
                       <div>{KIND[cred.kind]}</div>
-                      <div className="cell-sub">
-                        {cred.name}
-                        {cred.current ? ' · this session' : ''}
-                      </div>
+                      {detail(cred) && <div className="cell-sub">{detail(cred)}</div>}
                     </td>
                     <td className="mono sm">
                       {cred.scopes.includes('*') ? (
