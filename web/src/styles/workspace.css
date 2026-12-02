@@ -216,7 +216,7 @@
 
 /* On a phone a table row is already a card (components.css), so its detail row needs no
    box of its own and no pinned width: the content simply fills the card. */
-@media (max-width: 560px) {
+.tbl-wrap.cards {
   .tbl tr.ws-detail td,
   .tbl tbody tr.ws-detail:hover td {
     padding: 0;

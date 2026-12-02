@@ -1394,10 +1394,13 @@ button.item-link:hover {
   white-space: normal;
 }
 
-/* On a phone a table row reads as a card: the first cell is its heading, the other values
-   wrap beneath it and the row's actions take the last line. Column captions are hidden
-   (still read by screen readers), so nothing sits behind a sideways scroll. */
-@media (max-width: 560px) {
+/* A table that does not fit its panel reads as cards: the first cell is a row's heading, the
+   other values wrap beneath it and the row's actions take the last line. Column captions are
+   hidden (still read by screen readers), so nothing sits behind a sideways scroll. `cards` is
+   set by lib/fittingTables: always on a phone, otherwise whenever the table is wider than its panel. */
+.tbl-wrap.cards {
+  overflow-x: visible;
+
   .tbl,
   .tbl tbody {
     display: block;
@@ -1485,9 +1488,13 @@ ul.notes {
   padding-left: 18px;
 }
 
-/* Words a table cell needs only when its column caption is hidden (phone cards). */
+/* Words a table cell needs only when its column caption is hidden (a table shown as cards). */
 .phone-only {
   display: none;
+}
+
+.tbl-wrap.cards .phone-only {
+  display: inline;
 }
 
 @media (max-width: 560px) {
