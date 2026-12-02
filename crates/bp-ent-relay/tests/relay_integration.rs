@@ -190,7 +190,7 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
     assert_eq!(st, StatusCode::OK, "{first}");
     let (st, v) = make(serde_json::json!({ "name": "  bench ", "assignedUserId": eng_a1.user_id.0 })).await;
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
-    assert!(v["error"]["message"].as_str().unwrap().contains("already has a Cloud Hub called bench"), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("already has a Cloud Hub called Bench"), "{v}");
     assert_eq!(make(serde_json::json!({ "name": "bench", "assignedUserId": eng_a2.user_id.0 })).await.0, StatusCode::OK, "another person's");
     assert_eq!(make(serde_json::json!({ "name": "bench" })).await.0, StatusCode::OK, "assigned to nobody");
     let (st, v) = make(serde_json::json!({ "name": "BENCH" })).await;
@@ -200,7 +200,7 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
     assert_eq!(st, StatusCode::OK, "{v}");
     let (st, v) = make(serde_json::json!({ "name": "Mine", "assignedUserId": admin_a.user_id.0 })).await;
     assert_eq!(st, StatusCode::CONFLICT);
-    assert!(v["error"]["message"].as_str().unwrap().contains("you already have a Cloud Hub called Mine"), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("you already have a Cloud Hub called mine"), "{v}");
     // Two at once: one is made.
     let (a, b) = tokio::join!(
         make(serde_json::json!({ "name": "twin", "assignedUserId": eng_a1.user_id.0 })),

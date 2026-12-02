@@ -554,8 +554,8 @@ async fn create_vm(
         .bind(format!("boat_vm_name|{}|{whose}|{}", principal.tenant_id.0, name.to_lowercase()))
         .execute(&mut *tx)
         .await?;
-    let taken: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM boat_vms WHERE tenant_id = $1 AND kind = 'cloud' AND state <> 'terminated' \
+    let taken: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM boat_vms WHERE tenant_id = $1 AND kind = 'cloud' AND state <> 'terminated' \
          AND assigned_user_id IS NOT DISTINCT FROM $2 AND lower(btrim(name)) = lower($3) LIMIT 1",
     )
     .bind(principal.tenant_id.0)
@@ -563,7 +563,8 @@ async fn create_vm(
     .bind(name)
     .fetch_optional(&mut *tx)
     .await?;
-    if taken.is_some() {
+    // (named as the one that is there is spelled, not as this request typed it)
+    if let Some(name) = taken.as_deref() {
         return Err(Error::conflict(match req.assigned_user_id {
             Some(u) if u == principal.user_id.0 => format!("you already have a Cloud Hub called {name}"),
             Some(_) => format!("that person already has a Cloud Hub called {name}"),
