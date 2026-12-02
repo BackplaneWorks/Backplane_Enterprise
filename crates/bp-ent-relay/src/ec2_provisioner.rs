@@ -1218,7 +1218,17 @@ impl VmProvisioner for Ec2VmProvisioner {
             for (idx, id) in ids.iter().enumerate() {
                 params.push((format!("InstanceId.{}", idx + 1), id.clone()));
             }
-            let _ = self.transport.call(params).await?;
+            if let Err(e) = self.transport.call(params).await {
+                // EC2 stops no instance that has not reached `running` yet: a Stop pressed
+                // in the first seconds after a Wake. That is the person being early, not
+                // a fault here or at EC2, so it is said as such and not as a 502.
+                if matches!(&e, Error::Upstream(cause) if cause.to_string().contains("IncorrectInstanceState")) {
+                    return Err(Error::conflict(
+                        "managed VM is still starting; stop it again in a moment",
+                    ));
+                }
+                return Err(e);
+            }
             tracing::info!(%tenant_id, %vm_id, count = ids.len(), "stopped EC2 remote hub VM(s)");
         }
         self.clear_pending_launch(tenant_id, vm_id).await;

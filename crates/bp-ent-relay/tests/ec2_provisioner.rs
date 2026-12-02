@@ -654,6 +654,16 @@ async fn ec2_retry_across_provisioner_restart_reuses_client_token_and_userdata()
     assert!(matches!(expired_err, Error::Conflict(_)), "expired unconfirmed attempt must fail closed, got {expired_err:?}");
     assert_eq!(transport3.take_calls().len(), 1, "expired unconfirmed attempt must not call RunInstances");
 
+    // A Stop while the instance is still pending is refused by EC2: the person hears that the
+    // machine is still starting (a conflict), not that something upstream broke.
+    transport3.push_ok(describe_xml(&[("i-0reborn", "pending", tenant, vm_id)], None));
+    transport3.push_err(Error::upstream(anyhow::anyhow!(
+        "EC2 API error: IncorrectInstanceState: Instance 'i-0reborn' cannot be stopped as it has never reached the 'running' state."
+    )));
+    let early = prov3.stop_vm(tenant, vm_id).await.unwrap_err();
+    assert!(matches!(&early, Error::Conflict(m) if m.contains("still starting")), "got {early:?}");
+    let _ = transport3.take_calls();
+
     // ...but it must not hold the VM forever: with the token expired and EC2 showing no
     // instance, Stop finds nothing to tear down, clears the attempt, and a Wake launches anew.
     transport3.push_ok(describe_xml(&[], None));
