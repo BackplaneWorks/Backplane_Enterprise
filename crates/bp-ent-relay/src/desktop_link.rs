@@ -58,6 +58,9 @@ pub struct LinkOpts {
     /// the portal: link at once, saying so. Said once per run, so a later
     /// Unlink in the portal still sticks while this process lives.
     pub relink: bool,
+    /// Optional path to the local hub's credential (`<home>/token`) so the
+    /// owner's phone can reach this linked desktop hub through `/v1/relay/hub/{id}/...`.
+    pub hub_token_file: Option<PathBuf>,
 }
 
 pub struct UnlinkOpts {
@@ -337,7 +340,10 @@ pub async fn run_desktop_link(opts: LinkOpts) -> anyhow::Result<Stop> {
     ensure_state_dir(&opts.state_dir)?;
     let device = device_id(&opts.state_dir)?;
 
-    let tunnel = TunnelHandle::new();
+    let mut tunnel = TunnelHandle::new();
+    if let Some(token_file) = opts.hub_token_file.clone() {
+        tunnel = tunnel.with_hub_client(crate::hub_client::HubAgentConfig { token_file });
+    }
     let bound = bridge::spawn_peer_listener(opts.peer_listen, tunnel.clone()).await?;
     tracing::info!(%bound, local_hub = %opts.local_hub, "desktop-link peer listener ready");
 

@@ -425,6 +425,7 @@ async fn the_real_client_links_connects_is_reachable_by_its_owner_only_and_stops
         ca_cert: None,
         relay_url: Some(format!("wss://localhost:{}/v1/relay/boat/connect", mtls_addr.port())),
         relink: false,
+        hub_token_file: None,
     };
     let mut client = tokio::spawn(run_desktop_link(opts()));
 

@@ -87,6 +87,11 @@ async fn main() -> anyhow::Result<()> {
                 ca_cert: f.get("ca-cert").filter(|v| !v.is_empty()).map(PathBuf::from),
                 relay_url: f.get("relay-url").filter(|v| !v.is_empty()).cloned(),
                 relink: f.contains_key("relink"),
+                hub_token_file: f
+                    .get("hub-token-file")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::var_os("BP_HUB_TOKEN_FILE").filter(|v| !v.is_empty()).map(PathBuf::from)),
             })
             .await?;
             bp_ent_relay::desktop_link::finish(stop)
