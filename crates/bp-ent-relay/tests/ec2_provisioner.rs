@@ -649,6 +649,27 @@ async fn ec2_retry_across_provisioner_restart_reuses_client_token_and_userdata()
     assert!(matches!(expired_err, Error::Conflict(_)), "expired unconfirmed attempt must fail closed, got {expired_err:?}");
     assert_eq!(transport3.take_calls().len(), 1, "expired unconfirmed attempt must not call RunInstances");
 
+    // ...but it must not hold the VM forever: with the token expired and EC2 showing no
+    // instance, Stop finds nothing to tear down, clears the attempt, and a Wake launches anew.
+    transport3.push_ok(describe_xml(&[], None));
+    prov3.stop_vm(tenant, vm_expired).await.expect("stop settles an expired attempt that launched nothing");
+    let stop_calls = transport3.take_calls();
+    assert_eq!(stop_calls.len(), 1, "nothing to stop: only the describe");
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_expired)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(left, 0, "the settled attempt is cleared");
+    transport3.push_ok(describe_xml(&[], None));
+    transport3.push_ok("<RunInstancesResponse><instancesSet><item><instanceId>i-0again</instanceId></item></instancesSet></RunInstancesResponse>");
+    prov3.start_vm(tenant, vm_expired).await.expect("a wake after the settled attempt launches");
+    let again = transport3.take_calls();
+    assert_eq!(param_val(&again[again.len() - 1], "Action"), Some("RunInstances"));
+
     // Unconfirmed already-consumed enrollment token must also refuse relaunch.
     let vm_used = Uuid::new_v4();
     {

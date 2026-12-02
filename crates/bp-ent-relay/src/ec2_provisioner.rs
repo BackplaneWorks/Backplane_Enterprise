@@ -947,7 +947,13 @@ impl Ec2VmProvisioner {
         if let Some(attempt) = self.load_persisted_attempt(tenant_id, vm_id).await? {
             match attempt.instance_id.as_deref() {
                 None => {
-                    if existing.is_empty() {
+                    // A launch whose reply never came may still have made an instance the
+                    // tag filter does not show yet. Once its enrollment token has expired
+                    // (minutes later, and no launch is sent that close to expiry) an empty
+                    // answer is the outcome: nothing was launched, so there is nothing to
+                    // tear down and the caller clears the attempt. Without this a launch
+                    // EC2 refused outright left the VM impossible to wake, stop or delete.
+                    if existing.is_empty() && attempt.token_expires_at > OffsetDateTime::now_utc() {
                         return Err(Error::conflict(
                             "managed VM launch outcome is still unconfirmed; retry after reconciliation",
                         ));
