@@ -79,7 +79,8 @@ VM_ID=$(curl -fsS -X POST "$API/v1/vms" \
   -d '{"name":"my-remote-hub"}' | jq -r '.id')
 curl -fsS -X POST "$API/v1/vms/$VM_ID/wake" -H "Authorization: Bearer $TOKEN" >/dev/null
 
-# Mint a single-use enrollment token (valid 15m):
+# Mint a single-use enrollment token (valid 15m). This VM is assigned to nobody, so an
+# admin's token may ask; for a VM made with "assignedUserId", only that person may:
 ENROLL_TOKEN=$(curl -fsS -X POST "$API/v1/vms/$VM_ID/enroll" \
   -H "Authorization: Bearer $TOKEN" | jq -r '.enrollmentToken')
 ```

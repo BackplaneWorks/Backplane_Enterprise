@@ -111,6 +111,69 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
         .unwrap();
     assert_eq!(r_a2.status(), StatusCode::NOT_FOUND);
 
+    // 3b. A machine's identity (certificate, or the enrollment token that buys one) goes only to
+    //     the person the VM is assigned to. The org admin who made it is refused, and told whose
+    //     it must be; a colleague is told it does not exist; nothing of an identity is in a refusal
+    //     and none is made.
+    let tok_device_a1 = tdb.token(&eng_a1, AuthKind::DeviceToken).await;
+    for path in ["cert", "enroll"] {
+        for (who, tok, want) in [
+            ("the admin", &tok_admin_a, StatusCode::FORBIDDEN),
+            ("a colleague", &tok_eng_a2, StatusCode::NOT_FOUND),
+            ("the owner's device token", &tok_device_a1, StatusCode::FORBIDDEN),
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/vms/{vm_id}/{path}"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let r = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(r.status(), want, "{who} on /{path}");
+            let text = String::from_utf8(axum::body::to_bytes(r.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+            assert!(!text.contains("PRIVATE KEY") && !text.contains("bpe_enroll_"), "{who} on /{path}: {text}");
+            if who == "the admin" {
+                assert!(text.contains("\"code\":\"forbidden\"") && text.contains("the person it is assigned to"), "the admin is told why: {text}");
+            }
+        }
+    }
+    let (certs, tokens): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM boat_device_certs WHERE vm_id = $1), (SELECT count(*) FROM boat_enrollment_tokens WHERE vm_id = $1)",
+    )
+    .bind(vm_id)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!((certs, tokens), (0, 0), "a refused request makes no certificate and no token");
+    // A VM assigned to nobody is enrolled by whoever may manage machines, and by nobody else.
+    let unassigned = {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/vms")
+            .header(header::AUTHORIZATION, format!("Bearer {tok_admin_a}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"name":"pool-machine"}"#))
+            .unwrap();
+        let r = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 65536).await.unwrap()).unwrap();
+        assert!(v["assignedUserId"].is_null(), "{v}");
+        v["id"].as_str().unwrap().to_string()
+    };
+    for (who, tok, want) in [("an engineer", &tok_eng_a1, StatusCode::FORBIDDEN), ("the admin", &tok_admin_a, StatusCode::OK)] {
+        for path in ["enroll", "cert"] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/vms/{unassigned}/{path}"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), want, "{who} on an unassigned VM's /{path}");
+        }
+    }
+
     // 4. Enrollment token -> CSR enroll -> single-use replay rejection.
     let r_enroll_tok = app
         .clone()
@@ -118,7 +181,7 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/vms/{vm_id}/enroll"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok_admin_a}"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_eng_a1}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -302,7 +365,7 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/vms/{vm_id}/cert"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok_admin_a}"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_eng_a1}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"ttlSecs": 90000}"#))
                 .unwrap(),
@@ -662,7 +725,7 @@ async fn relay_enforces_per_user_isolation_surface_separation_and_far_ws_bridgin
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/vms/{vm_id}/cert"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok_admin_a}"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_eng_a1}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from("{}"))
                 .unwrap(),
@@ -1026,7 +1089,7 @@ async fn solidcraft_ipc_channel_round_trips_through_relay() {
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/vms/{vm_id}/cert"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok_admin}"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_eng}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from("{}"))
                 .unwrap(),
@@ -1323,7 +1386,7 @@ async fn health_ping_does_not_prevent_idle_reaper_while_workload_traffic_updates
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/vms/{vm_id}/cert"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok_admin}"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_eng}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from("{}"))
                 .unwrap(),
@@ -1626,14 +1689,14 @@ async fn idle_reaper_isolates_tenant_failures_and_disconnects_reaped_mtls_tunnel
     };
 
     let vm_fail = create_and_wake("fail-boat", eng_fail.user_id.0, tok_admin_fail, tok_eng_fail).await;
-    let vm_ok = create_and_wake("ok-boat", eng_ok.user_id.0, tok_admin_ok.clone(), tok_eng_ok).await;
+    let vm_ok = create_and_wake("ok-boat", eng_ok.user_id.0, tok_admin_ok.clone(), tok_eng_ok.clone()).await;
 
     let cert_resp = client_app
         .oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/vms/{vm_ok}/cert"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok_admin_ok}"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_eng_ok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from("{}"))
                 .unwrap(),

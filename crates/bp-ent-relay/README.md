@@ -16,6 +16,6 @@ Manages Backplane Enterprise Boat VMs (`boat_vms`), short-lived (`<= 24h`) X.509
 
 ## Enrollment & Self-Renewal (Key Never Leaves VM)
 
-1. An admin calls `POST /v1/vms/{id}/enroll` to mint a 15-minute single-use `bpe_enroll_...` token.
+1. The person the VM is assigned to (or, for a VM assigned to nobody, an admin) calls `POST /v1/vms/{id}/enroll` to mint a 15-minute single-use `bpe_enroll_...` token. Nobody else is handed a VM's identity, an org admin included; a server that launches its VMs itself refuses the request for everyone.
 2. On boot, the Boat VM generates an ECDSA keypair locally and exchanges `(enrollmentToken, csrPem)` at `POST /v1/relay/boat/enroll` for its initial `<= 24h` mTLS cert.
 3. Every 18 hours, the Boat VM generates a fresh keypair + CSR and calls `POST /v1/relay/boat/renew` over its active mTLS connection (`Extension<VerifiedBoatIdentity>`).

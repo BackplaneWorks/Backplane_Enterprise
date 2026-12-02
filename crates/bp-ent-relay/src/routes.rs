@@ -804,21 +804,28 @@ async fn issue_vm_cert(
     principal: Principal,
     Path(vm_id): Path<Uuid>,
     Json(req): Json<IssueCertRequest>,
-) -> Result<Json<IssueCertResponse>> {
-    principal.require(Permission::VmManage)?;
-    refuse_on_launched_machines(&state)?;
+) -> Result<axum::response::Response> {
+    if state.provisioner.launches_machines() {
+        principal.require(Permission::VmManage)?;
+        refuse_on_launched_machines(&state)?;
+    }
     let ttl_secs = req.ttl_secs.unwrap_or(MAX_DEVICE_CERT_TTL_SECS);
 
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     // Server-made keys are for cloud VMs only: a desktop hub's key never leaves it.
-    let exists: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM boat_vms WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud'")
+    let assigned: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT assigned_user_id FROM boat_vms WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud'")
             .bind(principal.tenant_id.0)
             .bind(vm_id)
             .fetch_optional(&mut *tx)
             .await?;
-    if exists.is_none() {
+    let Some(assigned) = assigned else {
+        // (a caller who may not manage machines learns nothing more than this)
+        principal.require(Permission::VmUse)?;
         return Err(Error::NotFound);
+    };
+    if let Err(refusal) = check_vm_identity_access(&principal, assigned) {
+        return refusal;
     }
 
     let issued = state
@@ -856,7 +863,8 @@ async fn issue_vm_cert(
         key_pem: issued.key_pem.expose().clone(),
         ca_cert_pem: issued.ca_cert_pem,
         expires_at: fmt_rfc3339(issued.expires_at),
-    }))
+    })
+    .into_response())
 }
 
 async fn revoke_vm_certs(
@@ -909,21 +917,27 @@ async fn mint_enrollment_token(
     State(state): State<RelayState>,
     principal: Principal,
     Path(vm_id): Path<Uuid>,
-) -> Result<Json<EnrollmentTokenResponse>> {
-    principal.require(Permission::VmManage)?;
-    refuse_on_launched_machines(&state)?;
+) -> Result<axum::response::Response> {
+    if state.provisioner.launches_machines() {
+        principal.require(Permission::VmManage)?;
+        refuse_on_launched_machines(&state)?;
+    }
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     // Enrollment tokens are for cloud VMs only: a desktop hub links with its
     // owner's sign-in and never sees a token.
-    let vm_state: Option<String> = sqlx::query_scalar(
-        "SELECT state FROM boat_vms WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud'",
+    let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT state, assigned_user_id FROM boat_vms WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud'",
     )
     .bind(principal.tenant_id.0)
     .bind(vm_id)
     .fetch_optional(&mut *tx)
     .await?;
-    if vm_state.is_none() || vm_state.as_deref() == Some("terminated") {
+    let Some((_, assigned)) = row.filter(|(st, _)| st != "terminated") else {
+        principal.require(Permission::VmUse)?;
         return Err(Error::NotFound);
+    };
+    if let Err(refusal) = check_vm_identity_access(&principal, assigned) {
+        return refusal;
     }
 
     let token = format!(
@@ -956,7 +970,8 @@ async fn mint_enrollment_token(
     Ok(Json(EnrollmentTokenResponse {
         enrollment_token: token,
         expires_at: fmt_rfc3339(expires_at),
-    }))
+    })
+    .into_response())
 }
 
 async fn list_usage(
@@ -1160,6 +1175,35 @@ async fn boat_csr_renew(
 }
 
 // --------------------------------------------------- Desktop hub auto-link
+
+/// Whose request may be handed a machine's identity (its device certificate,
+/// or the enrollment token that buys one) on a server where people bring their
+/// own machines. The identity is what the machine dials in with and what the
+/// vault sends its person's secrets to, so it goes only to that person: for a
+/// hub assigned to someone, to them and nobody else, an org admin included (the
+/// rule [`check_vm_connect_access`] sets for reaching the hub); for a hub not
+/// assigned to anyone, to whoever may manage machines.
+///
+/// `Err(Ok(response))` is the refusal for an admin who can see the hub: a 403
+/// that says whose it must be. Anyone else is told it does not exist.
+fn check_vm_identity_access(principal: &Principal, assigned_user_id: Option<Uuid>) -> std::result::Result<(), Result<axum::response::Response>> {
+    if principal.auth == AuthKind::DeviceToken {
+        return Err(Err(Error::Forbidden));
+    }
+    match assigned_user_id {
+        None => principal.require(Permission::VmManage).map_err(Err),
+        Some(owner) if owner == principal.user_id.0 => principal.require(Permission::VmUse).map_err(Err),
+        Some(_) if principal.can(Permission::VmManage) => Err(Ok((
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": {
+                "code": "forbidden",
+                "message": "forbidden: a machine is enrolled by the person it is assigned to; ask them to enroll it, or make the Cloud Hub without assigning it",
+            } })),
+        )
+            .into_response())),
+        Some(_) => Err(Err(Error::NotFound)),
+    }
+}
 
 /// A device certificate or an enrollment token handed to a person is how a
 /// machine they bring themselves joins. Where this server launches the machines

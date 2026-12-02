@@ -123,13 +123,18 @@ async fn api(app: &axum::Router, method: Method, uri: &str, token: &str, body: &
 
 /// A VM for `owner`, running, with its agent connected (serving phones when `token_file` is given).
 #[allow(clippy::too_many_arguments)]
-async fn vm_with_agent(app: &axum::Router, admin_tok: &str, owner: Uuid, name: &str, mtls_port: u16, hub: std::net::SocketAddr, dir: &std::path::Path, token_file: Option<PathBuf>) -> (Uuid, tokio::task::JoinHandle<()>) {
+async fn vm_with_agent(app: &axum::Router, admin_tok: &str, owner_tok: &str, owner: Uuid, name: &str, mtls_port: u16, hub: std::net::SocketAddr, dir: &std::path::Path, token_file: Option<PathBuf>) -> (Uuid, tokio::task::JoinHandle<()>) {
     let (s, created) = api(app, Method::POST, "/v1/vms", admin_tok, &serde_json::json!({ "name": name, "assignedUserId": owner }).to_string()).await;
     assert_eq!(s, StatusCode::OK, "{created}");
     let vm_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
     assert_eq!(api(app, Method::POST, &format!("/v1/vms/{vm_id}/wake"), admin_tok, "").await.0, StatusCode::OK);
-    let (s, cert) = api(app, Method::POST, &format!("/v1/vms/{vm_id}/cert"), admin_tok, "{}").await;
-    assert_eq!(s, StatusCode::OK);
+    // A machine's identity goes to the person the hub is assigned to, not to the admin who made it.
+    let (s, refused) = api(app, Method::POST, &format!("/v1/vms/{vm_id}/cert"), admin_tok, "{}").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("assigned to") && refused.get("keyPem").is_none(), "{refused}");
+    assert_eq!(api(app, Method::POST, &format!("/v1/vms/{vm_id}/enroll"), admin_tok, "").await.0, StatusCode::FORBIDDEN);
+    let (s, cert) = api(app, Method::POST, &format!("/v1/vms/{vm_id}/cert"), owner_tok, "{}").await;
+    assert_eq!(s, StatusCode::OK, "{cert}");
     let d = dir.join(name);
     std::fs::create_dir_all(&d).unwrap();
     for (f, k) in [("ca.pem", "caCertPem"), ("device.crt", "certPem"), ("device.key", "keyPem")] {
@@ -205,9 +210,9 @@ async fn a_phone_reaches_its_vm_hub_through_the_control_plane() {
     std::fs::write(&token_file, format!("{HUB_TOKEN}\n")).unwrap();
 
     let (hub_addr, hub_task) = serve(mock_hub()).await;
-    let (vm, agent_task) = vm_with_agent(&app, &tok_admin, owner.user_id.0, "phone-vm", mtls_port, hub_addr, &dir, Some(token_file.clone())).await;
+    let (vm, agent_task) = vm_with_agent(&app, &tok_admin, &tok_owner, owner.user_id.0, "phone-vm", mtls_port, hub_addr, &dir, Some(token_file.clone())).await;
     // A second VM of the same person whose agent was not given the hub's token file.
-    let (vm_off, agent_off_task) = vm_with_agent(&app, &tok_admin, owner.user_id.0, "old-agent-vm", mtls_port, hub_addr, &dir, None).await;
+    let (vm_off, agent_off_task) = vm_with_agent(&app, &tok_admin, &tok_owner, owner.user_id.0, "old-agent-vm", mtls_port, hub_addr, &dir, None).await;
 
     let http = reqwest::Client::new();
     let base = format!("http://{client_addr}/v1/relay/hub/{vm}");
@@ -453,9 +458,9 @@ async fn the_idle_reaper_spares_a_hub_that_is_working() {
         }),
     );
     let (hub_addr, hub_task) = serve(hub).await;
-    let (vm, agent_task) = vm_with_agent(&app, &tok_admin, owner.user_id.0, "busy-vm", mtls_port, hub_addr, &dir, Some(token_file.clone())).await;
+    let (vm, agent_task) = vm_with_agent(&app, &tok_admin, &tok_owner, owner.user_id.0, "busy-vm", mtls_port, hub_addr, &dir, Some(token_file.clone())).await;
     // A second VM whose agent does not serve this channel at all (no hub token file).
-    let (vm_mute, agent_mute_task) = vm_with_agent(&app, &tok_admin, owner.user_id.0, "mute-vm", mtls_port, hub_addr, &dir, None).await;
+    let (vm_mute, agent_mute_task) = vm_with_agent(&app, &tok_admin, &tok_owner, owner.user_id.0, "mute-vm", mtls_port, hub_addr, &dir, None).await;
 
     // Both agents are connected, and the first serves the hub.
     let http = reqwest::Client::new();

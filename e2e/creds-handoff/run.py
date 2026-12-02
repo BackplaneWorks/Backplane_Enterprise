@@ -162,11 +162,14 @@ def cleanup():
     shutil.rmtree(TMP, ignore_errors=True)
 
 
-def enroll(vm_id, admin_tok, name):
-    """A real certificate for the VM, through the VM agent script's CSR enrollment."""
+def enroll(vm_id, admin_tok, name, owner_tok):
+    """A real certificate for the VM, through the VM agent script's CSR enrollment. The enrollment token is asked
+    for by the person the VM is assigned to: the admin who made it is refused (a machine's identity is its person's)."""
     st, r = api("POST", f"/v1/vms/{vm_id}/wake", admin_tok)
     assert st == 200, f"wake {st}"
     st, r = api("POST", f"/v1/vms/{vm_id}/enroll", admin_tok, {})
+    assert st == 403 and "enrollmentToken" not in (r or {}), f"the admin is not handed another person's VM identity: {st}"
+    st, r = api("POST", f"/v1/vms/{vm_id}/enroll", owner_tok, {})
     assert st == 200, f"enroll token {st} {r}"
     certs = os.path.join(TMP, name, "certs")
     os.makedirs(certs, mode=0o700)
@@ -322,8 +325,8 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     check(r.returncode == 0 and "ann@acme.test" in r.stdout and "Remote hub ann-hub" in r.stdout and "bob-hub" not in r.stdout,
           "status shows the account and only ann's remote hub")
     desk_tok_early = doc["token"]
-    certs = enroll(vm["id"], tok["admin"], "vm-a")
-    certs_b = enroll(vm_b["id"], tok["admin"], "vm-b")
+    certs = enroll(vm["id"], tok["admin"], "vm-a", tok["ann"])
+    certs_b = enroll(vm_b["id"], tok["admin"], "vm-b", tok["bob"])
     ok("both VMs enrolled real mTLS certificates through the agent script")
     home = os.path.join(TMP, "vm-a", "home")
     home_b = os.path.join(TMP, "vm-b", "home")
@@ -482,7 +485,7 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
             # port from connect; forced onto the first one's port, this second pairing does not complete.
             st, vm2 = api("POST", "/v1/vms", tok["admin"], {"name": "ann-hub-2", "assignedUserId": ann_id})
             assert st in (200, 201), f"create second vm {st} {vm2}"
-            certs2 = enroll(vm2["id"], tok["admin"], "vm-c")
+            certs2 = enroll(vm2["id"], tok["admin"], "vm-c", tok["ann"])
             vm2_hub_home = os.path.join(TMP, "vm-c", "hubhome")
             os.makedirs(vm2_hub_home)
             p_vm2 = free_port()
