@@ -58,7 +58,7 @@ const OPEN_STATES = {
     { route: 'workspace/bots', name: 'workspace-bot-form', press: ['Publish bot'] },
     { route: 'workspace/vault', name: 'workspace-vault-open', press: ['Add org secret', 'Reveal'] },
     { route: 'workspace/settings', name: 'workspace-settings-open', press: ['View', 'Edit baseline'] },
-    { route: 'workspace/machines', name: 'workspace-machines-open', press: ['Connect', 'Enroll'] },
+    { route: 'workspace/machines', name: 'workspace-machines-open', press: ['Details', 'Phone'] },
     { route: 'workspace/account', name: 'workspace-token-form', press: ['New access token', 'Only selected scopes'] },
   ],
 };
