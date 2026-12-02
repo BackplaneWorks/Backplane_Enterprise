@@ -6,7 +6,7 @@ import { useSession } from '../../context/SessionContext';
 import { fmtTime } from '../../lib/format';
 import { hasPermission } from '../../lib/rbac';
 import type { BoatVm } from '../../types/domain';
-import { copyText, errText, LoadError, OneTimeValue, useLoad, useWorkspaceApi } from './shared';
+import { copyText, errText, LoadError, OneTimeValue, useLoad, useWorkspaceApi, type Loaded } from './shared';
 
 const TUNNEL: Record<BoatVm['tunnelState'], { tone: Tone; label: string }> = {
   connected_mtls: { tone: 'ok', label: 'connected' },
@@ -15,7 +15,7 @@ const TUNNEL: Record<BoatVm['tunnelState'], { tone: Tone; label: string }> = {
 };
 
 /**
- * What to run on a workstation to reach a remote hub: sign in once in the
+ * What to run on a workstation to reach a Cloud Hub: sign in once in the
  * browser (no token to copy, no file to edit), then connect.
  */
 export function connectCommands(origin: string, orgSlug: string): string {
@@ -26,28 +26,37 @@ export function connectCommands(origin: string, orgSlug: string): string {
 }
 
 const CREDENTIAL: Record<VmCredential['status'], { tone: Tone; label: string; hint: string }> = {
-  delivered: { tone: 'ok', label: 'delivered', hint: 'The remote hub holds the current value.' },
-  pending: { tone: 'warn', label: 'pending', hint: 'Arrives the next time the remote hub checks in (within a minute while it runs).' },
+  delivered: { tone: 'ok', label: 'delivered', hint: 'The Cloud Hub holds the current value.' },
+  pending: { tone: 'warn', label: 'pending', hint: 'Arrives the next time the Cloud Hub checks in (within a minute while it runs).' },
   blocked: {
     tone: 'bad',
     label: 'not delivered',
-    hint: 'Whoever gave it can no longer use this remote hub or read this secret, or a personal secret of the same name takes its place.',
+    hint: 'Whoever gave it can no longer use this Cloud Hub or read this secret, or a personal secret of the same name takes its place.',
   },
 };
 
-/** The credentials one remote hub was given from the vault: give, see whether they arrived, take back. */
-const VmCredentials: React.FC<{ vmId: string; vmName: string; running: boolean }> = ({ vmId, vmName, running }) => {
+/** The credentials one Cloud Hub was given from the vault: give, see whether they arrived, take back. */
+const VmCredentials: React.FC<{ vmId: string; vmName: string; running: boolean; given: Loaded<VmCredential[]> }> = ({
+  vmId,
+  vmName,
+  running,
+  given: givenLoad,
+}) => {
   const { notify, recordAudit } = useSession();
   const ws = useWorkspaceApi();
-  const load = useLoad(async () => {
-    const [given, vault] = await Promise.all([ws.listVmCredentials(vmId), ws.listSecrets()]);
-    return { given, vault };
-  }, 'Could not load the credentials');
+  const vault = useLoad(() => ws.listSecrets(), 'Could not load the vault');
+  const load = {
+    loading: givenLoad.loading || vault.loading,
+    error: givenLoad.error ?? vault.error,
+    reload: async () => {
+      await Promise.all([givenLoad.reload(), vault.reload()]);
+    },
+  };
   const [pick, setPick] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
 
-  const given = load.data?.given ?? [];
-  const available: VaultSecret[] = (load.data?.vault ?? []).filter((s) => !given.some((g) => g.secretId === s.id));
+  const given = givenLoad.data ?? [];
+  const available: VaultSecret[] = (vault.data ?? []).filter((s) => !given.some((g) => g.secretId === s.id));
 
   const give = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -85,10 +94,9 @@ const VmCredentials: React.FC<{ vmId: string; vmName: string; running: boolean }
 
   return (
     <div className="stack sm-gap">
-      <span className="field-cap">Credentials on {vmName}</span>
       <span className="field-hint">
-        Agents on this remote hub get each one as an environment variable. Values stay encrypted in the vault and are
-        fetched only by this machine. Changing a secret in the vault updates it here.
+        Agents on {vmName} get each one as an environment variable. Values stay encrypted in the vault; a change there
+        arrives here by itself.
       </span>
       {!running && given.some((c) => c.status === 'pending') && (
         <span className="field-hint" role="note">
@@ -162,21 +170,221 @@ const VmCredentials: React.FC<{ vmId: string; vmName: string; running: boolean }
   );
 };
 
-/** Workspace → Machines: remote hubs, how a desktop reaches them, what they were given, and phones that get alerts. */
+const ALWAYS_ON_HINT =
+  'Keeps running with nobody connected, so your Uberbot, schedules and phone alerts stay up. Off: it stops after 15 idle minutes and starts again when you wake it.';
+
+interface HubRowProps {
+  vm: BoatVm;
+  canManage: boolean;
+  mine: boolean;
+  busy: boolean;
+  enrollmentToken: string | null;
+  onPower: (vm: BoatVm, action: 'wake' | 'stop') => void;
+  onAlwaysOn: (vm: BoatVm, on: boolean) => void;
+  onEnroll: (vm: BoatVm) => void;
+  onEnrollDone: () => void;
+  onUnlink: (vm: BoatVm) => Promise<void>;
+}
+
+/** One hub: what it is, whether it is up, the one thing to do next, and the rest behind Credentials and Details. */
+const HubRow: React.FC<HubRowProps> = ({
+  vm,
+  canManage,
+  mine,
+  busy,
+  enrollmentToken,
+  onPower,
+  onAlwaysOn,
+  onEnroll,
+  onEnrollDone,
+  onUnlink,
+}) => {
+  const ws = useWorkspaceApi();
+  const desktop = vm.kind === 'desktop';
+  // Only its own person can hand a Cloud Hub credentials (an unassigned one: whoever manages them).
+  // The server refuses everyone else.
+  const canCreds = !desktop && (vm.assignedUserEmail ? mine : canManage);
+  const given = useLoad<VmCredential[]>(
+    async () => (canCreds ? ws.listVmCredentials(vm.id) : []),
+    'Could not load the credentials',
+  );
+  const [open, setOpen] = useState<'creds' | 'details' | null>(null);
+  const [unlinking, setUnlinking] = useState(false);
+
+  // A desktop hub is never woken or stopped from here: it is up, or its computer is away.
+  const tunnel = desktop
+    ? vm.tunnelState === 'connected_mtls'
+      ? TUNNEL.connected_mtls
+      : { tone: 'idle' as Tone, label: 'away' }
+    : (TUNNEL[vm.tunnelState] ?? TUNNEL.stopped);
+
+  const facts: string[] = [mine ? 'yours' : vm.assignedUserEmail || 'unassigned'];
+  if (desktop) {
+    facts.push('linked by signing in on that computer');
+    if (canManage) facts.push('Unmetered');
+  } else {
+    if (vm.region) facts.push(vm.region);
+    const creds = given.data ?? [];
+    if (canCreds && creds.length > 0) {
+      const pending = creds.filter((c) => c.status === 'pending').length;
+      const blocked = creds.filter((c) => c.status === 'blocked').length;
+      facts.push(
+        `${creds.length} credential${creds.length === 1 ? '' : 's'}` +
+          (pending ? `, ${pending} pending` : '') +
+          (blocked ? `, ${blocked} not delivered` : ''),
+      );
+    }
+    if (canManage) {
+      if (vm.tunnelState === 'connected_mtls' && vm.idleMinutes > 0) facts.push(`idle ${vm.idleMinutes} min`);
+      facts.push(`${vm.meteredHoursMonth.toFixed(1)} h this month`);
+    }
+  }
+
+  const toggle = (which: 'creds' | 'details') => setOpen(open === which ? null : which);
+
+  return (
+    <li className="ws-hub" aria-label={vm.name}>
+      <div className="ws-hub-row">
+        <div className="ws-hub-what">
+          <div className="ws-hub-name">
+            <span className="cell-main">{vm.name}</span>
+            <Status tone={tunnel.tone} pulse={!desktop && vm.tunnelState === 'waking'}>
+              {tunnel.label}
+            </Status>
+            {desktop && <Tag>Desktop hub</Tag>}
+            {vm.alwaysOn && (
+              <span title={ALWAYS_ON_HINT}>
+                <Tag>Always on</Tag>
+              </span>
+            )}
+          </div>
+          <div className="cell-sub">{facts.join(' · ')}</div>
+        </div>
+
+        <div className="ws-hub-actions">
+          {desktop ? (
+            (mine || canManage) &&
+            (unlinking ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={busy}
+                  onClick={() => void onUnlink(vm).finally(() => setUnlinking(false))}
+                >
+                  Unlink desktop hub
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => setUnlinking(false)}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                aria-label={`Unlink ${vm.name}`}
+                onClick={() => setUnlinking(true)}
+              >
+                Unlink
+              </button>
+            ))
+          ) : (
+            <>
+              {vm.tunnelState === 'stopped' ? (
+                <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => onPower(vm, 'wake')}>
+                  Wake
+                </button>
+              ) : (
+                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => onPower(vm, 'stop')}>
+                  Stop
+                </button>
+              )}
+              {canCreds && (
+                <button type="button" className="btn btn-sm" aria-expanded={open === 'creds'} onClick={() => toggle('creds')}>
+                  Credentials
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                aria-expanded={open === 'details'}
+                aria-label={`Details of ${vm.name}`}
+                onClick={() => toggle('details')}
+              >
+                Details
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {open === 'creds' && (
+        <div className="ws-hub-detail">
+          <VmCredentials vmId={vm.id} vmName={vm.name} running={vm.tunnelState !== 'stopped'} given={given} />
+        </div>
+      )}
+
+      {open === 'details' && (
+        <div className="ws-hub-detail stack sm-gap">
+          <dl className="kv">
+            <dt>Hub ID</dt>
+            <dd>{vm.id}</dd>
+            <dt>KiCad</dt>
+            <dd>{vm.kicadVersion || '—'}</dd>
+            <dt>Certificate</dt>
+            <dd>{vm.certExpiresAt ? `valid to ${fmtTime(vm.certExpiresAt)}` : '—'}</dd>
+          </dl>
+          {canManage && (
+            <div className="row">
+              <button
+                type="button"
+                role="switch"
+                className="switch sm"
+                aria-checked={Boolean(vm.alwaysOn)}
+                disabled={busy}
+                onClick={() => onAlwaysOn(vm, !vm.alwaysOn)}
+              >
+                Always on
+              </button>
+              {/* A machine the server launches enrolls itself; a token is only for one you bring. */}
+              {!vm.managed && (
+                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => onEnroll(vm)}>
+                  Enroll
+                </button>
+              )}
+            </div>
+          )}
+          {canManage && <span className="field-hint">{ALWAYS_ON_HINT}</span>}
+          {enrollmentToken && (
+            <OneTimeValue
+              label={`Enrollment token for ${vm.name}`}
+              value={enrollmentToken}
+              note="Single-use, expires in 15 minutes. Pass as ENROLLMENT_TOKEN with VM_ID."
+              onDone={onEnrollDone}
+            />
+          )}
+        </div>
+      )}
+    </li>
+  );
+};
+
+/** Workspace → Cloud Hubs: the hubs, what each was given, and the one place that says how a desktop or phone connects. */
 export const MachinesSection: React.FC = () => {
   const { principal, sandboxMode, boatVms, setBoatVms, notify, recordAudit } = useSession();
   const ws = useWorkspaceApi();
   const canManage = hasPermission(principal, 'VmManage');
   const origin = typeof window === 'undefined' ? '' : window.location.origin;
+  const myEmail = (principal?.email ?? '').toLowerCase();
+  const isMine = (vm: BoatVm) => !!vm.assignedUserEmail && vm.assignedUserEmail.toLowerCase() === myEmail;
 
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState('');
   const [alwaysOn, setAlwaysOn] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [enrollment, setEnrollment] = useState<{ vmId: string; token: string } | null>(null);
-  const [bridgeFor, setBridgeFor] = useState<string | null>(null);
+  const [device, setDevice] = useState<'desktop' | 'phone'>('desktop');
   const [copied, setCopied] = useState(false);
-  const [credsFor, setCredsFor] = useState<string | null>(null);
   const orgSlug = principal?.tenantSlug || '<your workspace>';
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -193,13 +401,13 @@ export const MachinesSection: React.FC = () => {
         'success',
         created.managed
           ? `${created.name} created. Wake it to start it.`
-          : `${created.name} created. Enroll it to bring it online.`,
+          : `${created.name} created. Enroll it (under Details) to bring it online.`,
       );
       setName('');
       setAlwaysOn(false);
       setAdding(false);
     } catch (err) {
-      notify('error', errText(err, 'Could not create the remote hub'));
+      notify('error', errText(err, 'Could not create the Cloud Hub'));
     } finally {
       setBusy(null);
     }
@@ -218,12 +426,9 @@ export const MachinesSection: React.FC = () => {
         setBoatVms((prev) => prev.map((v) => (v.id === vm.id ? { ...v, ...updated } : v)));
       }
       recordAudit(`vm.${action}`, vm.name);
-      notify(
-        'success',
-        action === 'wake' ? `Wake requested for ${vm.name}.` : `${vm.name} stopped.`,
-      );
+      notify('success', action === 'wake' ? `Wake requested for ${vm.name}.` : `${vm.name} stopped.`);
     } catch (err) {
-      notify('error', errText(err, `Could not ${action} the remote hub`));
+      notify('error', errText(err, `Could not ${action} the Cloud Hub`));
     } finally {
       setBusy(null);
     }
@@ -237,9 +442,7 @@ export const MachinesSection: React.FC = () => {
       recordAudit('boat_vm.always_on_changed', vm.name);
       notify(
         'success',
-        on
-          ? `${vm.name} now keeps running with nobody connected.`
-          : `${vm.name} stops again after 15 idle minutes.`,
+        on ? `${vm.name} now keeps running with nobody connected.` : `${vm.name} stops again after 15 idle minutes.`,
       );
     } catch (err) {
       notify('error', errText(err, 'Could not change always-on'));
@@ -248,17 +451,15 @@ export const MachinesSection: React.FC = () => {
     }
   };
 
-  const [unlinking, setUnlinking] = useState<string | null>(null);
   const handleUnlink = async (vm: BoatVm) => {
     setBusy(vm.id);
     try {
       if (!sandboxMode) await api.unlinkDesktopHub(vm.id);
       setBoatVms((prev) => prev.filter((v) => v.id !== vm.id));
       recordAudit('desktop_machine.unlinked', vm.name);
-      const own = !!vm.assignedUserEmail && vm.assignedUserEmail.toLowerCase() === (principal?.email ?? '').toLowerCase();
       notify(
         'success',
-        own
+        isMine(vm)
           ? `${vm.name} unlinked. It stays unlinked until you link it again in Backplane on that computer.`
           : `${vm.name} unlinked. ${vm.assignedUserEmail || 'Its owner'} cannot link a desktop hub until an admin allows it again.`,
       );
@@ -266,7 +467,6 @@ export const MachinesSection: React.FC = () => {
       notify('error', errText(err, 'Could not unlink the desktop hub'));
     } finally {
       setBusy(null);
-      setUnlinking(null);
     }
   };
 
@@ -291,12 +491,12 @@ export const MachinesSection: React.FC = () => {
   const devices = push.data?.devices ?? [];
   const [confirming, setConfirming] = useState<string | null>(null);
 
-  const handleRemoveDevice = async (device: PushDevice) => {
+  const handleRemoveDevice = async (d: PushDevice) => {
     try {
-      await ws.deletePushDevice(device.id);
-      push.setData((prev) => (prev ? { ...prev, devices: prev.devices.filter((d) => d.id !== device.id) } : prev));
-      recordAudit('push.device_deleted', device.handle);
-      notify('success', `${device.deviceName || device.handle} will no longer get alerts.`);
+      await ws.deletePushDevice(d.id);
+      push.setData((prev) => (prev ? { ...prev, devices: prev.devices.filter((x) => x.id !== d.id) } : prev));
+      recordAudit('push.device_deleted', d.handle);
+      notify('success', `${d.deviceName || d.handle} will no longer get alerts.`);
     } catch (err) {
       notify('error', errText(err, 'Could not remove the device'));
     } finally {
@@ -324,37 +524,42 @@ export const MachinesSection: React.FC = () => {
     }
   };
 
+  const cloud = boatVms.filter((vm) => vm.kind !== 'desktop');
+  const meteredMonth = cloud.reduce((acc, vm) => acc + (vm.meteredHoursMonth || 0), 0);
+  const hubMeta =
+    boatVms.length === 0
+      ? undefined
+      : canManage && cloud.length > 0
+        ? `${boatVms.length} · ${meteredMonth.toFixed(1)} h this month`
+        : boatVms.length;
+
   return (
     <div className="stack lg-gap">
       <Panel
-        title="Remote hubs"
-        meta={boatVms.length || undefined}
+        title="Cloud Hubs"
+        meta={hubMeta}
         actions={
           canManage &&
-          !adding && (
+          !adding &&
+          boatVms.length > 0 && (
             <button type="button" className="btn btn-sm" onClick={() => setAdding(true)}>
-              New remote hub
+              New Cloud Hub
             </button>
           )
         }
       >
-        <div className="panel-note">Managed machines with Backplane, KiCad and SolidCraft that keep working when your desktop is off.</div>
-
         {adding && (
           <form className="panel-foot inset-form" onSubmit={(e) => void handleCreate(e)}>
             <input
               className="input"
               required
               maxLength={80}
-              aria-label="Remote hub name"
+              aria-label="Cloud Hub name"
               placeholder="Name, e.g. layout-seat-2"
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
-            <label
-              className="check"
-              title="Keeps running with nobody connected, for an Uberbot, schedules and phone alerts. Otherwise it stops after 15 idle minutes and starts again when you wake it."
-            >
+            <label className="check" title={ALWAYS_ON_HINT}>
               <input type="checkbox" checked={alwaysOn} onChange={(e) => setAlwaysOn(e.target.checked)} />
               <span>Always on</span>
             </label>
@@ -370,324 +575,176 @@ export const MachinesSection: React.FC = () => {
         {boatVms.length === 0 ? (
           !adding && (
             <Empty
-              title={canManage ? 'No remote hubs yet' : 'No remote hub assigned'}
+              title={canManage ? 'No Cloud Hubs yet' : 'No Cloud Hub assigned'}
               icon="vm"
               variant="compact"
               actions={
                 canManage && (
                   <button type="button" className="btn btn-primary btn-sm" onClick={() => setAdding(true)}>
-                    New remote hub
+                    New Cloud Hub
                   </button>
                 )
               }
             >
               {canManage
-                ? 'Create a remote hub, then wake it. Make it always on to host your Uberbot.'
-                : 'Ask an admin to assign a remote hub to you.'}
+                ? 'A managed machine with Backplane, KiCad and SolidCraft that keeps working when your desktop is off. Make it always on to host your Uberbot.'
+                : 'Ask an admin to assign a Cloud Hub to you.'}
             </Empty>
           )
         ) : (
-          <div className="tbl-wrap">
-            <table className="tbl">
-              <thead>
-                <tr>
-                  <th>Remote hub</th>
-                  <th>Tunnel</th>
-                  <th>Runtime</th>
-                  <th>Assigned to</th>
-                  <th className="shrink" aria-label="Actions" />
-                </tr>
-              </thead>
-              <tbody>
-                {boatVms.map((vm) => {
-                  const desktop = vm.kind === 'desktop';
-                  const mine =
-                    !!vm.assignedUserEmail && vm.assignedUserEmail.toLowerCase() === (principal?.email ?? '').toLowerCase();
-                  // A desktop hub is never woken or stopped from here: it is up, or its computer is away.
-                  const tunnel = desktop
-                    ? vm.tunnelState === 'connected_mtls'
-                      ? TUNNEL.connected_mtls
-                      : { tone: 'idle' as Tone, label: 'away' }
-                    : (TUNNEL[vm.tunnelState] ?? TUNNEL.stopped);
-                  if (desktop) {
-                    return (
-                      <tr key={vm.id}>
-                        <td>
-                          <div className="cell-main">
-                            {vm.name} <Tag>Desktop hub</Tag>
-                          </div>
-                          <div className="cell-sub mono">{vm.id}</div>
-                        </td>
-                        <td>
-                          <Status tone={tunnel.tone}>{tunnel.label}</Status>
-                          {vm.certExpiresAt && <div className="cell-sub mono">cert to {fmtTime(vm.certExpiresAt)}</div>}
-                        </td>
-                        <td>
-                          <div className="cell-sub">Linked by signing in on that computer</div>
-                        </td>
-                        <td>{vm.assignedUserEmail || <span className="faint">unassigned</span>}</td>
-                        <td className="shrink">
-                          {(mine || canManage) &&
-                            (unlinking === vm.id ? (
-                              <div className="row tight nowrap">
-                                <button
-                                  type="button"
-                                  className="btn btn-danger btn-sm"
-                                  disabled={busy === vm.id}
-                                  onClick={() => void handleUnlink(vm)}
-                                >
-                                  Unlink desktop hub
-                                </button>
-                                <button type="button" className="btn btn-sm" onClick={() => setUnlinking(null)}>
-                                  Cancel
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                aria-label={`Unlink ${vm.name}`}
-                                onClick={() => setUnlinking(vm.id)}
-                              >
-                                Unlink
-                              </button>
-                            ))}
-                        </td>
-                      </tr>
-                    );
-                  }
-                  return (
-                    <React.Fragment key={vm.id}>
-                      <tr>
-                        <td>
-                          <div className="cell-main">
-                            {vm.name}
-                            {vm.alwaysOn && (
-                              <>
-                                {' '}
-                                <Tag>Always on</Tag>
-                              </>
-                            )}
-                          </div>
-                          <div className="cell-sub mono">{vm.id}</div>
-                        </td>
-                        <td>
-                          <Status tone={tunnel.tone} pulse={vm.tunnelState === 'waking'}>
-                            {tunnel.label}
-                          </Status>
-                          {vm.certExpiresAt && <div className="cell-sub mono">cert to {fmtTime(vm.certExpiresAt)}</div>}
-                        </td>
-                        <td className="mono">
-                          <div>{vm.kicadVersion ? `KiCad ${vm.kicadVersion}` : '—'}</div>
-                          <div className="cell-sub">{vm.region || '—'}</div>
-                        </td>
-                        <td>{vm.assignedUserEmail || <span className="faint">unassigned</span>}</td>
-                        <td className="shrink">
-                          <div className="row tight nowrap">
-                            {vm.tunnelState === 'stopped' ? (
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                disabled={busy === vm.id}
-                                onClick={() => void handlePower(vm, 'wake')}
-                              >
-                                Wake
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                disabled={busy === vm.id}
-                                onClick={() => void handlePower(vm, 'stop')}
-                              >
-                                Stop
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              aria-expanded={bridgeFor === vm.id}
-                              onClick={() => {
-                                setCopied(false);
-                                setBridgeFor(bridgeFor === vm.id ? null : vm.id);
-                              }}
-                            >
-                              Connect
-                            </button>
-                            {/* Only its own person can hand a remote hub credentials (an unassigned
-                                one: whoever manages them). The server refuses everyone else. */}
-                            {(vm.assignedUserEmail
-                              ? vm.assignedUserEmail.toLowerCase() === (principal?.email ?? '').toLowerCase()
-                              : canManage) && (
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                aria-expanded={credsFor === vm.id}
-                                onClick={() => setCredsFor(credsFor === vm.id ? null : vm.id)}
-                              >
-                                Credentials
-                              </button>
-                            )}
-                            {canManage && (
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                disabled={busy === vm.id}
-                                title={
-                                  vm.alwaysOn
-                                    ? 'Stop it again after 15 idle minutes'
-                                    : 'Keep it running with nobody connected (for an Uberbot, schedules and phone alerts)'
-                                }
-                                onClick={() => void handleAlwaysOn(vm, !vm.alwaysOn)}
-                              >
-                                {vm.alwaysOn ? 'Stop when idle' : 'Keep running'}
-                              </button>
-                            )}
-                            {/* A machine the server launches enrolls itself; a token is only for one you bring. */}
-                            {canManage && !vm.managed && (
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                disabled={busy === vm.id}
-                                onClick={() => void handleEnroll(vm)}
-                              >
-                                Enroll
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                      {enrollment?.vmId === vm.id && (
-                        <tr className="ws-detail">
-                          <td colSpan={5}>
-                            <OneTimeValue
-                              label={`Enrollment token for ${vm.name}`}
-                              value={enrollment.token}
-                              note="Single-use, expires in 15 minutes. Pass as ENROLLMENT_TOKEN with VM_ID."
-                              onDone={() => setEnrollment(null)}
-                            />
-                          </td>
-                        </tr>
-                      )}
-                      {bridgeFor === vm.id && (
-                        <tr className="ws-detail">
-                          <td colSpan={5}>
-                            <div className="stack sm-gap">
-                              <div className="between">
-                                <span className="field-cap">Connect your desktop to {vm.name}</span>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  onClick={() => void copyText(connectCommands(origin, orgSlug)).then((ok) => setCopied(ok))}
-                                >
-                                  {copied ? 'Copied' : 'Copy commands'}
-                                </button>
-                              </div>
-                              <pre className="code">{connectCommands(origin, orgSlug)}</pre>
-                              <span className="field-hint">
-                                Run on your workstation. The first opens your browser to sign in (nothing to copy or
-                                edit). The second reaches {vm.name} through this server, with no VPN or open ports, and
-                                pairs your desktop with it; nobody has to be at the remote hub. After the first time you
-                                can leave out --pair.
-                              </span>
-                            </div>
-                          </td>
-                        </tr>
-                      )}
-                      {credsFor === vm.id && (
-                        <tr className="ws-detail">
-                          <td colSpan={5}>
-                            <VmCredentials vmId={vm.id} vmName={vm.name} running={vm.tunnelState !== 'stopped'} />
-                          </td>
-                        </tr>
-                      )}
-                    </React.Fragment>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <ul className="ws-hubs" aria-label="Cloud Hubs">
+            {boatVms.map((vm) => (
+              <HubRow
+                key={vm.id}
+                vm={vm}
+                canManage={canManage}
+                mine={isMine(vm)}
+                busy={busy === vm.id}
+                enrollmentToken={enrollment?.vmId === vm.id ? enrollment.token : null}
+                onPower={(v, action) => void handlePower(v, action)}
+                onAlwaysOn={(v, on) => void handleAlwaysOn(v, on)}
+                onEnroll={(v) => void handleEnroll(v)}
+                onEnrollDone={() => setEnrollment(null)}
+                onUnlink={handleUnlink}
+              />
+            ))}
+          </ul>
         )}
       </Panel>
 
       <Panel
-        title="Phones & alerts"
-        meta={devices.length || undefined}
+        title="Connect a device"
         actions={
-          devices.length > 0 && (
-            <button type="button" className="btn btn-sm" disabled={busy === 'push'} onClick={() => void handleTestPush()}>
-              Send test alert
-            </button>
-          )
+          <>
+            {device === 'desktop' && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void copyText(connectCommands(origin, orgSlug)).then((ok) => setCopied(ok))}
+              >
+                {copied ? 'Copied' : 'Copy commands'}
+              </button>
+            )}
+            <div className="seg seg-sm" role="group" aria-label="Device to connect">
+            {(['desktop', 'phone'] as const).map((id) => (
+              <button
+                key={id}
+                type="button"
+                className={device === id ? 'on' : ''}
+                aria-pressed={device === id}
+                onClick={() => setDevice(id)}
+              >
+                {id === 'desktop' ? 'Desktop' : 'Phone'}
+              </button>
+            ))}
+            </div>
+          </>
         }
       >
-        <div className="panel-note">
-          Devices registered to your account for agent alerts. Private to you.
-        </div>
-        {push.error ? (
-          <LoadError text={push.error} onRetry={() => void push.reload()} />
-        ) : devices.length === 0 ? (
-          !push.loading && (
-            <Empty title="No phone registered" icon="mail" variant="compact">
-              In the Backplane iOS app, open Settings → Notifications → Enterprise Push.
-            </Empty>
-          )
-        ) : (
-          <div className="tbl-wrap">
-            <table className="tbl">
-              <thead>
-                <tr>
-                  <th>Device</th>
-                  <th>App</th>
-                  <th>Alerts</th>
-                  <th>Last seen</th>
-                  <th className="shrink" aria-label="Actions" />
-                </tr>
-              </thead>
-              <tbody>
-                {devices.map((d) => (
-                  <tr key={d.id}>
-                    <td>
-                      <div className="cell-main">{d.deviceName || 'Unnamed device'}</div>
-                      <div className="cell-sub mono">{d.handle}</div>
-                    </td>
-                    <td className="mono">
-                      <div>{d.bundle}</div>
-                      <div className="cell-sub">
-                        {d.platform} · {d.env}
-                      </div>
-                    </td>
-                    <td>{d.muted ? <Tag>muted</Tag> : <Status tone="ok">{d.kind}</Status>}</td>
-                    <td className="mono">{fmtTime(d.updatedAt)}</td>
-                    <td className="shrink">
-                      {confirming === d.id ? (
-                        <div className="row tight nowrap">
-                          <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleRemoveDevice(d)}>
-                            Remove device
-                          </button>
-                          <button type="button" className="btn btn-sm" onClick={() => setConfirming(null)}>
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
-                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirming(d.id)}>
-                          Remove
-                        </button>
-                      )}
-                    </td>
-                  </tr>
+        {device === 'desktop' ? (
+          <div className="ws-connect stack sm-gap">
+            <ol className="ws-steps">
+              {connectCommands(origin, orgSlug)
+                .split('\n')
+                .map((command, i) => (
+                  <li key={command}>
+                    <span className="field-cap">
+                      {i === 0 ? '1 · Sign in (opens your browser)' : '2 · Pair this computer with your Cloud Hub'}
+                    </span>
+                    <pre className="code">{command}</pre>
+                  </li>
                 ))}
-              </tbody>
-            </table>
+            </ol>
+            <span className="field-hint">
+              Runs through this server: no VPN, no open ports. After the first time, leave out --pair.
+            </span>
           </div>
-        )}
-        {push.data && (
-          <div className="panel-foot">
-            <span>push gateway</span>
-            <Status tone={push.data.status.configured ? 'ok' : 'warn'}>
-              {push.data.status.configured ? push.data.status.mode : 'not configured'}
-            </Status>
-          </div>
+        ) : (
+          <>
+            <div className="ws-connect stack sm-gap">
+              <span className="field-hint">
+                In the Backplane app choose Sign in with Backplane Enterprise and enter this server and organization.
+                Your Cloud Hubs are listed there (Wake, then Connect) and the phone registers for alerts by itself.
+              </span>
+              <dl className="kv">
+                <dt>Server</dt>
+                <dd>{origin}</dd>
+                <dt>Organization</dt>
+                <dd>{orgSlug}</dd>
+              </dl>
+            </div>
+            {push.error ? (
+              <LoadError text={push.error} onRetry={() => void push.reload()} />
+            ) : (
+              devices.length > 0 && (
+                <div className="tbl-wrap ws-connect-devices">
+                  <table className="tbl">
+                    <thead>
+                      <tr>
+                        <th>Registered phone</th>
+                        <th>App</th>
+                        <th>Alerts</th>
+                        <th>Last seen</th>
+                        <th className="shrink" aria-label="Actions" />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {devices.map((d) => (
+                        <tr key={d.id}>
+                          <td>
+                            <div className="cell-main">{d.deviceName || 'Unnamed device'}</div>
+                            <div className="cell-sub mono">{d.handle}</div>
+                          </td>
+                          <td className="mono">
+                            <div>{d.bundle}</div>
+                            <div className="cell-sub">
+                              {d.platform} · {d.env}
+                            </div>
+                          </td>
+                          <td>{d.muted ? <Tag>muted</Tag> : <Status tone="ok">{d.kind}</Status>}</td>
+                          <td className="mono">{fmtTime(d.updatedAt)}</td>
+                          <td className="shrink">
+                            {confirming === d.id ? (
+                              <div className="row tight nowrap">
+                                <button
+                                  type="button"
+                                  className="btn btn-danger btn-sm"
+                                  onClick={() => void handleRemoveDevice(d)}
+                                >
+                                  Remove device
+                                </button>
+                                <button type="button" className="btn btn-sm" onClick={() => setConfirming(null)}>
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirming(d.id)}>
+                                Remove
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            )}
+            {push.data && (devices.length > 0 || !push.data.status.configured) && (
+              <div className="panel-foot">
+                {push.data.status.configured ? (
+                  <span>Alerts reach {devices.length === 1 ? 'this phone' : 'these phones'} only. Private to you.</span>
+                ) : (
+                  <Status tone="warn">Alerts are off: this server has no push gateway configured.</Status>
+                )}
+                {devices.length > 0 && push.data.status.configured && (
+                  <button type="button" className="btn btn-sm" disabled={busy === 'push'} onClick={() => void handleTestPush()}>
+                    Send test alert
+                  </button>
+                )}
+              </div>
+            )}
+          </>
         )}
       </Panel>
     </div>

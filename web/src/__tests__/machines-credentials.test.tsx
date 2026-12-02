@@ -101,13 +101,13 @@ function serve(vmOver: Record<string, unknown> = {}, meOver: Record<string, unkn
   return { writes };
 }
 
-describe('credentials on a remote hub', () => {
+describe('credentials on a Cloud Hub', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     window.history.replaceState(null, '', '/');
   });
 
-  it('shows what a remote hub was given, gives another secret, and takes one back', async () => {
+  it('shows what a Cloud Hub was given, gives another secret, and takes one back', async () => {
     const { writes } = serve();
     window.history.replaceState(null, '', '/#/workspace/machines');
     render(<App />);
@@ -140,7 +140,7 @@ describe('credentials on a remote hub', () => {
     expect(writes[1]).toEqual({ method: 'DELETE', path: `/v1/vms/${VM}/secrets/s-claude` });
   });
 
-  it('says when a pending credential waits on a stopped remote hub, and not otherwise', async () => {
+  it('says when a pending credential waits on a stopped Cloud Hub, and not otherwise', async () => {
     serve({ tunnelState: 'stopped', state: 'stopped' });
     window.history.replaceState(null, '', '/#/workspace/machines');
     render(<App />);
@@ -155,12 +155,12 @@ describe('credentials on a remote hub', () => {
     expect(screen.getByRole('note')).toHaveTextContent('pat-hub is stopped: pending credentials arrive when it next runs.');
   });
 
-  it('offers Credentials only on a remote hub that is yours', async () => {
+  it('offers Credentials only on a Cloud Hub that is yours', async () => {
     serve({ assignedUserId: '22222222-0000-4000-8000-000000000002', assignedUserEmail: 'sam@aeroworks.example' });
     window.history.replaceState(null, '', '/#/workspace/machines');
     render(<App />);
     await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
-    expect(screen.getByRole('button', { name: 'Connect' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Details of pat-hub' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Credentials' })).not.toBeInTheDocument();
   });
 
@@ -169,12 +169,15 @@ describe('credentials on a remote hub', () => {
     window.history.replaceState(null, '', '/#/workspace/machines');
     render(<App />);
     await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
-    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
-    const code = document.querySelector('pre.code')?.textContent ?? '';
+    // One place says it, for every hub: no per-hub Connect button to find first.
+    expect(screen.queryByRole('button', { name: 'Connect' })).not.toBeInTheDocument();
+    const steps = [...document.querySelectorAll('pre.code')].map((el) => el.textContent ?? '');
+    expect(steps).toHaveLength(2);
+    const code = steps.join('\n');
     expect(code).toContain('bp-ent-relay login --url ');
     expect(code).toContain('--org aeroworks');
     expect(code).toContain('bp-ent-relay connect --home <your Backplane home> --pair');
-    expect(screen.getByText(/nobody has to be at the remote hub/)).toBeInTheDocument();
+    expect(screen.getByText(/no VPN, no open ports/)).toBeInTheDocument();
     expect(code).not.toMatch(/token|desktop-bridge|vm-id/);
     expect(connectCommands('https://ent.example', 'acme').split('\n')).toHaveLength(2);
   });
@@ -215,19 +218,20 @@ describe('credentials on a remote hub', () => {
     expect(screen.queryByRole('button', { name: /Unlink/ })).not.toBeInTheDocument();
   });
 
-  it('Admin → Remote VMs shows desktop hubs as Unmetered with Unlink and no Wake/Stop', async () => {
+  it('shows an admin a desktop hub as Unmetered with Unlink and no Wake/Stop', async () => {
     const { writes } = serve(
       { kind: 'desktop', name: 'pat-desk', kicadVersion: '', region: '', meteredHoursMonth: 9.5 },
       { role: 'org_admin', permissions: ['parts_read', 'boards_read', 'vm_use', 'vm_manage', 'admin_manage'] },
     );
-    window.history.replaceState(null, '', '/#/admin/vms');
+    window.history.replaceState(null, '', '/#/workspace/machines');
     render(<App />);
     await waitFor(() => expect(screen.getByText('pat-desk')).toBeInTheDocument());
     expect(screen.getByText('Desktop hub')).toBeInTheDocument();
-    expect(screen.getByText('Unmetered')).toBeInTheDocument();
+    expect(screen.getByText(/Unmetered/)).toBeInTheDocument();
+    expect(screen.queryByText(/h this month/)).not.toBeInTheDocument();
     expect(screen.getByText('connected')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Wake VM' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Stop VM' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Wake' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Unlink pat-desk' }));
     expect(writes).toHaveLength(0);
     fireEvent.click(screen.getByRole('button', { name: 'Unlink desktop hub' }));
@@ -236,15 +240,35 @@ describe('credentials on a remote hub', () => {
     expect(document.body.textContent ?? '').not.toMatch(/boat/i);
   });
 
-  it('Admin → Remote VMs keeps cloud VM Wake/Stop unchanged when server sends no kind', async () => {
+  it('shows an admin a cloud hub with its metered hours, one primary action, and the rest under Details', async () => {
     serve(
-      { tunnelState: 'stopped' },
+      { tunnelState: 'stopped', meteredHoursMonth: 12.25 },
       { role: 'org_admin', permissions: ['parts_read', 'boards_read', 'vm_use', 'vm_manage', 'admin_manage'] },
     );
-    window.history.replaceState(null, '', '/#/admin/vms');
+    window.history.replaceState(null, '', '/#/workspace/machines');
     render(<App />);
     await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
-    expect(screen.getByRole('button', { name: 'Wake VM' })).toBeInTheDocument();
+    const hub = screen.getByRole('listitem', { name: 'pat-hub' });
+    expect(within(hub).getByRole('button', { name: 'Wake' })).toHaveClass('btn-primary');
+    expect(within(hub).getByText(/12\.3 h this month/)).toBeInTheDocument();
     expect(screen.queryByText('Desktop hub')).not.toBeInTheDocument();
+    // Always on and Enroll are not row buttons any more.
+    expect(within(hub).queryByRole('switch')).not.toBeInTheDocument();
+    fireEvent.click(within(hub).getByRole('button', { name: 'Details of pat-hub' }));
+    expect(within(hub).getByRole('switch', { name: 'Always on' })).toHaveAttribute('aria-checked', 'false');
+    expect(within(hub).getByRole('button', { name: 'Enroll' })).toBeInTheDocument();
+    expect(within(hub).getByText(VM)).toBeInTheDocument();
+  });
+
+  it('keeps the phone steps and registered phones in the same Connect panel', async () => {
+    serve();
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Phone' }));
+    expect(screen.getByText(/Sign in with Backplane Enterprise/)).toBeInTheDocument();
+    expect(screen.getByText('aeroworks')).toBeInTheDocument();
+    expect(document.querySelector('pre.code')).toBeNull();
+    await waitFor(() => expect(screen.getByText(/no push gateway configured/)).toBeInTheDocument());
   });
 });

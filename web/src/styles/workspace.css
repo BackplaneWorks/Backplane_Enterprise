@@ -109,3 +109,89 @@
 .ws-cred + .ws-cred {
   border-top: 1px solid var(--line);
 }
+
+/* Cloud Hubs: one hub per row, name and state on the left, what to do next on the right. */
+.ws-hubs {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ws-hub + .ws-hub {
+  border-top: 1px solid var(--hair);
+}
+
+.ws-hub-row {
+  display: flex;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 12px;
+}
+
+.ws-hub-what {
+  flex: 1;
+  min-width: 0;
+}
+
+.ws-hub-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-bottom: 2px;
+}
+
+.ws-hub-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.ws-hub-detail {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--hair);
+  background: var(--bg);
+  box-shadow: inset 2px 0 0 var(--rule);
+}
+
+.ws-connect {
+  padding: 10px 12px 12px;
+}
+
+.ws-connect-devices {
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 560px) {
+  .ws-hub-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .ws-hub-actions {
+    flex-wrap: wrap;
+  }
+}
+
+/* The connect commands wrap on a phone instead of running off the panel. */
+@media (max-width: 860px) {
+  .ws-connect .code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* Numbered steps, each a caption over its command. */
+.ws-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ws-steps .code {
+  margin-top: 4px;
+}
