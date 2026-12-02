@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { ApiError, SESSION_ENDED_EVENT } from '../api/client';
 import { api } from '../api/endpoints';
 import { isSandboxEnabled } from '../lib/env';
@@ -434,6 +434,15 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setBootTick((n) => n + 1);
   }, []);
 
+  // The sandbox follows the server's rule for the approval queue: a role sees the requests
+  // of the gates it approves, and nobody decides a request of their own.
+  const shownApprovals = useMemo(() => {
+    if (!sandboxMode || !principal) return pendingApprovals;
+    return pendingApprovals
+      .filter((a) => approvalGates.some((g) => g.kind === a.gateKind && (g.approvers ?? []).includes(principal.role)))
+      .map((a) => ({ ...a, canDecide: a.requestedByEmail !== principal.email }));
+  }, [sandboxMode, principal, pendingApprovals, approvalGates]);
+
   const enterSandboxAsRole = useCallback((role: Role) => {
     if (!isSandboxEnabled()) return;
     void import('../data/sandboxData').then((demo) => {
@@ -506,7 +515,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setLlmPolicy,
         approvalGates,
         setApprovalGates,
-        pendingApprovals,
+        pendingApprovals: shownApprovals,
         setPendingApprovals,
         auditLogs,
         setAuditLogs,
