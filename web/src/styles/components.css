@@ -1371,3 +1371,88 @@ button.item-link:hover {
 .tbl td > .cell-main.wrap {
   white-space: normal;
 }
+
+/* On a phone a table row reads as a card: the first cell is its heading, the other values
+   wrap beneath it and the row's actions take the last line. Column captions are hidden
+   (still read by screen readers), so nothing sits behind a sideways scroll. */
+@media (max-width: 560px) {
+  .tbl,
+  .tbl tbody {
+    display: block;
+  }
+
+  .tbl thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .tbl tbody tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 16px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--hair);
+  }
+
+  .tbl tbody tr:last-child {
+    border-bottom: 0;
+  }
+
+  .tbl td,
+  .tbl td.shrink {
+    display: block;
+    width: auto;
+    min-width: 0;
+    padding: 0;
+    border-bottom: 0;
+    white-space: normal;
+  }
+
+  .tbl td:empty {
+    display: none;
+  }
+
+  .tbl td:first-child,
+  .tbl td[colspan] {
+    flex: 1 0 100%;
+  }
+
+  .tbl td:last-child:not(:first-child) {
+    flex: 1 0 100%;
+    text-align: left;
+  }
+
+  .tbl td:last-child:not(:first-child) > .row {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .tbl tbody tr:hover td {
+    background: none;
+  }
+
+  .tbl tbody tr:hover,
+  .tbl tr.sel {
+    background: var(--row-hover);
+  }
+
+  .tbl tr.sel td {
+    background: none;
+  }
+
+  .tbl tr.sel td:first-child {
+    box-shadow: none;
+  }
+
+  .tbl tr.sel {
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+
+  .tbl .clip {
+    max-width: 100%;
+  }
+}
