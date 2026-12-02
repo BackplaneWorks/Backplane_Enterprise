@@ -24,8 +24,9 @@ Checked:
 
   run.py --hub PATH/backplane-hub --backplane-repo PATH/Backplane [--api-bin ..] [--relay-bin ..] [--psql ..]
          [--base-port 18180] [--keep] [--hold DIR]
-  --hold DIR: after the checks, write DIR/rig.json ({api, org, persona, vm}) and keep everything up until DIR/stop
-              exists, so a phone or a simulator can be pointed at it (sign in as the persona; no secret is written).
+  --hold DIR: after checks 1-7, write DIR/rig.json ({api, org, persona, vm, idp, idpCa, tokenFile, ports}) and keep
+              everything up until DIR/stop exists, so a phone or a simulator can be pointed at it: sign in as the persona
+              in the browser, or paste DIR/token (a token of the throwaway account, mode 0600, revoked and removed after).
   The throwaway database's superuser URL comes from the environment only: BP_TEST_ADMIN_DATABASE_URL.
 
 Needs bun (the stand-in's runtime), openssl, jq and curl (the enrollment script), psql. Exit 1 when a check failed, 2 when it could not run at all.
@@ -350,12 +351,21 @@ def main():
         d = Phone(E, f"/v1/relay/hub/{vm}/ws?data=1&enc=json&token=" + urllib.parse.quote(token))
         check("7 and the conversation is there when the phone reconnects", d.status == 101 and any(e.get("text") == text for e in (d.ok("thread.entries", {"thread": thb}).get("entries") or [])))
 
-        if o.hold:  # a phone or a simulator to look at it with: sign in as the persona; nothing secret is written
+        if o.hold:  # a phone or a simulator to look at it with: sign in as the persona, or paste the persona's token
             os.makedirs(o.hold, exist_ok=True)
+            # (a second token of the throwaway account in the throwaway database, for the apps' token sign-in; mode 0600, gone with the run)
+            pasted = sh([o.api_bin, "token", "issue", "--slug", "acme", "--email", "eng@acme.test", "--name", "held-rig", "--ttl-days", "1"], env=cp_env).strip(); SECRETS.append(pasted)
+            fd = os.open(os.path.join(o.hold, "token"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.write(fd, pasted.encode()); os.close(fd)
+            shutil.copy(ca, os.path.join(o.hold, "idp-ca.crt"))
             with open(os.path.join(o.hold, "rig.json"), "w") as f:
-                json.dump({"api": api, "org": "acme", "persona": "eng@acme.test", "vm": vm, "idp": idp, "idpCa": ca}, f)
+                json.dump({"api": api, "org": "acme", "persona": "eng@acme.test", "vm": vm, "idp": idp, "idpCa": os.path.join(o.hold, "idp-ca.crt"),
+                           "tokenFile": os.path.join(o.hold, "token"), "ports": [P_API, P_OIDC]}, f)
             print(f"held: {o.hold}/rig.json (touch {o.hold}/stop to go on)", flush=True)
             while not os.path.exists(os.path.join(o.hold, "stop")): time.sleep(1)
+            for n in ("token", "idp-ca.crt", "rig.json"):
+                try: os.remove(os.path.join(o.hold, n))
+                except OSError: pass
+            req("POST", f"{api}/v1/auth/logout", pasted)
 
         # ================================================================ 8: sign out
         s, _, _ = req("POST", f"{api}/v1/auth/logout", token)

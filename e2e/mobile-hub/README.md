@@ -38,7 +38,12 @@ What it proves (each line of output is one check; exit 1 when any failed):
 python3 e2e/mobile-hub/run.py --hub ... --backplane-repo ... --hold /tmp/mobile-rig [--public-host <this machine's address>]
 ```
 
-After checks 1 to 7 it writes `/tmp/mobile-rig/rig.json` (`api`, `org`, `persona`, `vm`; no secret) and keeps everything up
-until `/tmp/mobile-rig/stop` exists. In the app: server = `api`, organization = `acme`; the identity provider signs the
-persona in when its address carries `&persona=eng@acme.test` (its certificate is the per-run CA in `idpCa`, which the
-device must trust, or use the token sign-in with a token from `bp-ent-api token issue`).
+After checks 1 to 7 it writes `/tmp/mobile-rig/rig.json` (`api`, `org`, `persona`, `vm`, `idp`, `idpCa`, `tokenFile`, `ports`)
+and keeps everything up until `/tmp/mobile-rig/stop` exists. In the app: server = `api`, organization = `acme`.
+
+- Browser sign-in: the identity provider signs the persona in from its page (`eng@acme.test`). Its certificate is the
+  per-run CA in `idpCa`, issued for `localhost`: forward the two `ports` to the device (`ssh -L` to a Mac running the
+  simulator, `adb reverse` for an Android emulator) so both addresses stay `127.0.0.1` / `localhost`, and trust the CA
+  there (`xcrun simctl keychain booted add-root-cert idp-ca.crt`).
+- Token sign-in: paste the contents of `tokenFile` (a token of the throwaway account in the throwaway database; mode
+  0600, revoked and removed when the run goes on).
