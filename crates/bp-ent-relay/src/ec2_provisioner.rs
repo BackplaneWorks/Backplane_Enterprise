@@ -1116,7 +1116,14 @@ impl Ec2VmProvisioner {
         let Some(code) = ec2_error_code(&e) else {
             return e;
         };
-        if matches!(code.as_str(), "InternalError" | "InternalFailure" | "ServiceUnavailable" | "Unavailable" | "RequestLimitExceeded") {
+        // Only a refusal says nothing was launched. A fault on EC2's side (whatever it is
+        // called: its named ones, anything it files under `Server.`, anything "internal")
+        // or a throttled request may have launched one, so the attempt stays (fail closed).
+        if matches!(code.as_str(), "InternalError" | "InternalFailure" | "ServiceUnavailable" | "Unavailable" | "RequestLimitExceeded")
+            || code.starts_with("Server.")
+            || code.contains("Internal")
+            || code.contains("Unavailable")
+        {
             return e;
         }
         self.clear_pending_launch(tenant_id, vm_id).await;
