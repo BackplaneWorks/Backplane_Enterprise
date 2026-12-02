@@ -169,7 +169,7 @@ export const AdminView: React.FC = () => {
               sub={billed && seatsOver ? 'over the included count' : 'active members'}
             />
             <Stat
-              label="VM hours"
+              label="Cloud Hub hours"
               value={
                 <>
                   {billing.vmHoursThisCycle}
@@ -195,8 +195,7 @@ export const AdminView: React.FC = () => {
           {!billed ? (
             <Panel title="Subscription">
               <div className="panel-note">
-                Nothing to manage and nothing is charged. VM hours are still counted, and the monthly VM-minute limit
-                still applies.
+                Nothing is charged. Cloud Hub hours are still counted, and the monthly limit still applies.
               </div>
             </Panel>
           ) : canCheckout ? (
@@ -221,7 +220,6 @@ export const AdminView: React.FC = () => {
           ) : (
             <Panel
               title="Subscription"
-              meta={humanize(billing.subscriptionStatus ?? '')}
               actions={
                 <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleOpenBillingPortal()}>
                   Open Stripe Billing Portal
