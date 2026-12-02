@@ -87,23 +87,22 @@ test.describe('Browser E2E & Responsive Sweep', () => {
   test.describe('Sandbox Role & Workflow Sweep', () => {
     test.skip(!isSandboxMode(), 'Sandbox sweep runs when BP_SANDBOX_MODE=1');
 
-    test('Org Admin full workflow, all 7 admin sub-tabs, hash routing, and responsive viewports', async ({ page }) => {
+    test('Org Admin full workflow, all 6 admin sub-tabs, hash routing, and responsive viewports', async ({ page }) => {
       const mon = attachMonitors(page, { allowInitialMe401: true });
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto('/');
 
       await page.getByRole('button', { name: /Enter as Org Admin/i }).click();
       await expect(page.getByRole('heading', { name: 'Admin' })).toBeVisible();
-      await expect(page.getByText(/DEMO DATA — Sandbox preview active/i)).toBeVisible();
+      await expect(page.getByText(/Sandbox preview — demo data/i)).toBeVisible();
 
       const adminTabs = [
-        'LLM Policy & ZDR',
-        'SSO & RBAC',
-        'Remote VMs',
-        'Approval Gates',
-        'External Bridges',
-        'Mail & Stripe Billing',
-        'KMS & Audit Log',
+        'Models',
+        'Members & SSO',
+        'Approvals',
+        'Bridges',
+        'Billing',
+        'Audit & keys',
       ];
       for (const tabLabel of adminTabs) {
         await page.getByRole('tab', { name: tabLabel }).click();
@@ -111,18 +110,21 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       }
 
       // Interactive admin actions
-      await page.getByRole('tab', { name: 'LLM Policy & ZDR' }).click();
+      await page.getByRole('tab', { name: 'Models' }).click();
       const zdrSwitch = page.getByRole('switch', { name: /ZDR-Only Enforced/i });
       await zdrSwitch.click();
       await expect(zdrSwitch).toHaveAttribute('aria-checked', 'true');
 
-      await page.getByRole('tab', { name: 'Remote VMs' }).click();
-      const wakeBtn = page.getByRole('button', { name: 'Wake VM' }).first();
+      // Cloud Hubs live in one list, under Workspace
+      await page.goto('/#/workspace/machines');
+      await expect(page.getByRole('list', { name: 'Cloud Hubs' })).toBeVisible();
+      const wakeBtn = page.getByRole('button', { name: 'Wake', exact: true }).first();
       if (await wakeBtn.isVisible()) {
         await wakeBtn.click();
       }
 
-      await page.getByRole('tab', { name: 'KMS & Audit Log' }).click();
+      await page.goto('/#/admin/audit');
+      await page.getByRole('tab', { name: 'Audit & keys' }).click();
       await page.getByRole('button', { name: 'Verify Chain' }).click();
       await expect(page.getByText(/chain verified/i)).toBeVisible();
       await page.getByRole('button', { name: 'Rotate Tenant DEK' }).click();
@@ -154,7 +156,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
         await saveShot(page, `sandbox-overview-${vpName}`);
       }
 
-      // Sign out cleanly returns to LoginView (uses topbar Sign out button at narrow viewport)
+      // Sign out cleanly returns to LoginView (the one visible Sign out button)
       await page.locator('button:visible', { hasText: /^Sign out$/i }).click();
       await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
       mon.assertClean('sandbox-admin');
@@ -237,7 +239,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
 
       // Should land inside authenticated AppShell without DEMO DATA banner
       await expect(page.locator('nav.nav')).toBeVisible();
-      await expect(page.getByText(/DEMO DATA — Sandbox preview active/i)).toHaveCount(0);
+      await expect(page.getByText(/Sandbox preview — demo data/i)).toHaveCount(0);
       await expect(page.getByText('live session')).toBeVisible();
 
       const navButtons = page.locator('nav.nav button.nav-item');
@@ -278,7 +280,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       await page.waitForURL((u) => u.origin === new URL(BASE_URL).origin);
       await expect(page.locator('nav.nav')).toBeVisible();
       await expect(page.getByText('live session')).toBeVisible();
-      await expect(page.getByText(/DEMO DATA — Sandbox preview active/i)).toHaveCount(0);
+      await expect(page.getByText(/Sandbox preview — demo data/i)).toHaveCount(0);
 
       // Sweep all visible top-level tabs
       const navButtons = page.locator('nav.nav button.nav-item');
@@ -288,16 +290,15 @@ test.describe('Browser E2E & Responsive Sweep', () => {
         await assertNoHorizontalOverflow(page, `live-oidc-admin-tab-${i} 1440px`);
       }
 
-      // Sweep all 7 Admin sub-tabs
+      // Sweep all 6 Admin sub-tabs
       await page.locator('nav.nav').getByRole('button', { name: /^Admin/i }).click();
       for (const tabLabel of [
-        'LLM Policy & ZDR',
-        'SSO & RBAC',
-        'Remote VMs',
-        'Approval Gates',
-        'External Bridges',
-        'Mail & Stripe Billing',
-        'KMS & Audit Log',
+        'Models',
+        'Members & SSO',
+        'Approvals',
+        'Bridges',
+        'Billing',
+        'Audit & keys',
       ]) {
         await page.getByRole('tab', { name: tabLabel }).click();
         await assertNoHorizontalOverflow(page, `live-oidc-admin:${tabLabel}`);
@@ -393,7 +394,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
 
       // 1. Admin -> SSO & RBAC: Invite, Suspend, Reactivate, Remove member
       await page.locator('nav.nav').getByRole('button', { name: /^Admin/i }).click();
-      await page.getByRole('tab', { name: 'SSO & RBAC' }).click();
+      await page.getByRole('tab', { name: 'Members & SSO' }).click();
 
       const testEmail = `qa-ui-${Date.now()}@acme.test`;
       await page.getByRole('button', { name: 'Invite member' }).click();
@@ -409,7 +410,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       await expect(page.locator('tr', { hasText: testEmail })).toHaveCount(0);
 
       // 2. Admin -> Mail & Stripe Billing (live mock-stripe summary)
-      await page.getByRole('tab', { name: 'Mail & Stripe Billing' }).click();
+      await page.getByRole('tab', { name: 'Billing' }).click();
       await saveShot(page, 'live-oidc-admin-billing');
 
       // 3. Boards & Review: create new board via New board form

@@ -121,11 +121,11 @@ test.describe('Workspace & CAD Viewer E2E', () => {
       await page.locator('nav.nav').getByRole('button', { name: /^Workspace/i }).click();
       await expect(page.getByRole('heading', { name: 'Workspace' })).toBeVisible();
 
-      for (const tabLabel of ['Machines', 'Shared bots', 'Vault', 'Settings sync', 'Access tokens']) {
+      for (const tabLabel of ['Cloud Hubs', 'Shared bots', 'Vault', 'Settings sync', 'Account']) {
         await page.getByRole('tab', { name: tabLabel, exact: true }).click();
         await assertNoHorizontalOverflow(page, `sandbox-workspace:${tabLabel}`);
       }
-      await page.getByRole('tab', { name: 'Machines', exact: true }).click();
+      await page.getByRole('tab', { name: 'Cloud Hubs', exact: true }).click();
       await saveShot(page, 'sandbox-workspace-1440');
 
       // Switch to Purchasing and verify New order form + no internal AAD string leaked
@@ -162,7 +162,7 @@ test.describe('Workspace & CAD Viewer E2E', () => {
       // 1. Machines
       await page.locator('nav.nav').getByRole('button', { name: /^Workspace/i }).click();
       await expect(page.getByRole('heading', { name: 'Workspace' })).toBeVisible();
-      await expect(page.getByRole('tab', { name: 'Machines', exact: true })).toHaveAttribute('aria-selected', 'true');
+      await expect(page.getByRole('tab', { name: 'Cloud Hubs', exact: true })).toHaveAttribute('aria-selected', 'true');
       await page.waitForLoadState('networkidle');
       await assertNoHorizontalOverflow(page, 'live-ws-machines 1440px');
       await saveShot(page, 'live-ws-machines');
@@ -203,7 +203,7 @@ test.describe('Workspace & CAD Viewer E2E', () => {
       await saveShot(page, 'live-ws-settings');
 
       // 4. Access tokens: mint (do not log token value), dismiss one-time view, revoke
-      await page.getByRole('tab', { name: 'Access tokens', exact: true }).click();
+      await page.getByRole('tab', { name: 'Account', exact: true }).click();
       await page.waitForLoadState('networkidle');
       await page.getByRole('button', { name: 'New access token', exact: true }).click();
       await page.getByLabel('Name *').fill(tokenName);
@@ -227,7 +227,7 @@ test.describe('Workspace & CAD Viewer E2E', () => {
       // 6. Dark theme + responsive 768px & 390px sweep on Workspace
       await page.getByRole('group', { name: 'Theme' }).getByRole('button', { name: 'Dark' }).click();
       await expect(page.locator('html')).not.toHaveClass(/light/);
-      await page.getByRole('tab', { name: 'Machines', exact: true }).click();
+      await page.getByRole('tab', { name: 'Cloud Hubs', exact: true }).click();
       await saveShot(page, 'live-ws-dark-1440');
 
       await page.setViewportSize({ width: 768, height: 1024 });

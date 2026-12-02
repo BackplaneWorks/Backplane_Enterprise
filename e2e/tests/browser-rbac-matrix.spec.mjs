@@ -342,7 +342,7 @@ test.describe('Live RBAC Matrix, ECO Four-Eyes & Dark-Theme Full-App Audit (Zero
     }
   });
 
-  test('Admin sub-tabs interactive & visual audit: Remote VMs, Approval Gates edit/restore, External Bridges, and Mail & Stripe Billing', async ({
+  test('Admin sub-tabs interactive & visual audit: Cloud Hubs, Approvals edit/restore, Bridges, and Billing', async ({
     browser,
   }) => {
     const adminSession = process.env.BP_SESSION_COOKIE;
@@ -358,14 +358,17 @@ test.describe('Live RBAC Matrix, ECO Four-Eyes & Dark-Theme Full-App Audit (Zero
       await expect(page.getByText('live session')).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Admin' })).toBeVisible();
 
-      // 1. Remote VMs sub-tab
-      await page.getByRole('tab', { name: 'Remote VMs', exact: true }).click();
-      await expect(page.getByRole('heading', { name: 'Managed VM fleet' })).toBeVisible();
+      // 1. Cloud Hubs: the old Admin fleet tab is the Workspace list now
+      await page.goto('/#/admin/vms');
+      await expect(page.getByRole('tab', { name: 'Cloud Hubs', exact: true })).toHaveAttribute('aria-selected', 'true');
+      await expect(page.getByRole('heading', { name: 'Cloud Hubs', exact: true })).toBeVisible();
       await assertNoHorizontalOverflow(page, 'admin-remote-vms');
       await saveShot(page, 'live-admin-remote-vms');
+      await page.goto('/#/admin');
+      await expect(page.getByRole('heading', { name: 'Admin' })).toBeVisible();
 
       // 2. Approval Gates sub-tab + live threshold edit & restore
-      await page.getByRole('tab', { name: 'Approval Gates', exact: true }).click();
+      await page.getByRole('tab', { name: 'Approvals', exact: true }).click();
       await expect(page.getByRole('heading', { name: 'Human approval gates' })).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Approval queue' })).toBeVisible();
 
@@ -385,13 +388,13 @@ test.describe('Live RBAC Matrix, ECO Four-Eyes & Dark-Theme Full-App Audit (Zero
       await expect(page.getByText('Spend over the LLM budget: gate updated.')).toBeVisible();
 
       // 3. External Bridges sub-tab
-      await page.getByRole('tab', { name: 'External Bridges', exact: true }).click();
+      await page.getByRole('tab', { name: 'Bridges', exact: true }).click();
       await expect(page.getByRole('heading', { name: 'New bridge' })).toBeVisible();
       await assertNoHorizontalOverflow(page, 'admin-bridges');
       await saveShot(page, 'live-admin-bridges');
 
       // 4. Mail & Stripe Billing sub-tab
-      await page.getByRole('tab', { name: 'Mail & Stripe Billing', exact: true }).click();
+      await page.getByRole('tab', { name: 'Billing', exact: true }).click();
       await expect(page.getByRole('button', { name: 'Open Stripe Billing Portal' })).toBeVisible();
       await assertNoHorizontalOverflow(page, 'admin-billing');
       await saveShot(page, 'live-admin-billing');
@@ -434,7 +437,7 @@ test.describe('Live RBAC Matrix, ECO Four-Eyes & Dark-Theme Full-App Audit (Zero
       await page.goto('/#/admin');
       await expect(page.getByText('live session')).toBeVisible();
 
-      await page.getByRole('tab', { name: 'SSO & RBAC', exact: true }).click();
+      await page.getByRole('tab', { name: 'Members & SSO', exact: true }).click();
       await expect(page.getByRole('heading', { name: 'Live credentials' })).toBeVisible();
 
       const filter = page.getByLabel('Filter credentials');

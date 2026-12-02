@@ -286,13 +286,13 @@ test.describe('Live Console Workflows E2E (Approvals, Sharing, Library, Admin, S
 
       // 2. Admin -> LLM Policy & ZDR screen
       await page.locator('nav.nav').getByRole('button', { name: /^Admin/i }).click();
-      await page.getByRole('tab', { name: 'LLM Policy & ZDR' }).click();
+      await page.getByRole('tab', { name: 'Models' }).click();
       await expect(page.getByRole('heading', { name: 'Routing policy' })).toBeVisible();
       await expect(page.getByRole('switch', { name: /ZDR-Only Enforced/i })).toBeVisible();
       await saveShot(page, 'live-admin-llm-policy');
 
       // 3. Admin -> KMS & Audit Log filter
-      await page.getByRole('tab', { name: 'KMS & Audit Log' }).click();
+      await page.getByRole('tab', { name: 'Audit & keys' }).click();
       await expect(page.getByLabel('Filter audit entries')).toBeVisible();
       await page.getByLabel('Filter audit entries').fill('part');
       await expect(page.locator('tr', { hasText: /part\./i }).first()).toBeVisible();

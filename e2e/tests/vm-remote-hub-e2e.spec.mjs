@@ -810,7 +810,7 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
     expect(consoleErrors).toEqual([]);
   });
 
-  test('Authenticated Web Portal (Remote VMs, Machines, Credentials UI) in headless Chromium', async ({ browser }) => {
+  test('Authenticated Web Portal (Cloud Hubs, Credentials UI) in headless Chromium', async ({ browser }) => {
     expect(SESSION_COOKIE, 'BP_SESSION_COOKIE must be set').toBeTruthy();
 
     const vmName = `ui-vm-${Date.now()}`;
@@ -862,14 +862,12 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
         }
       });
 
-      // 1. Admin -> Remote VMs tab (zero "Boat" copy, zero overflow, live Wake VM button)
-      await page.goto(`${BASE_URL}/#/admin`, { waitUntil: 'networkidle' });
-      await expect(page.getByRole('heading', { name: 'Admin' })).toBeVisible();
-      await page.getByRole('tab', { name: 'Remote VMs', exact: true }).click();
-      await expect(page.getByRole('heading', { name: 'Managed VM fleet' })).toBeVisible();
-      const adminVmRow = page.locator('tr', { hasText: vmName }).first();
+      // 1. The old Admin fleet link lands on the one Cloud Hubs list (zero "Boat" copy, zero overflow, live Wake)
+      await page.goto(`${BASE_URL}/#/admin/vms`, { waitUntil: 'networkidle' });
+      await expect(page.getByRole('tab', { name: 'Cloud Hubs', exact: true })).toHaveAttribute('aria-selected', 'true');
+      const adminVmRow = page.getByRole('listitem', { name: vmName, exact: true });
       await expect(adminVmRow).toBeVisible();
-      await adminVmRow.getByRole('button', { name: 'Wake VM' }).click();
+      await adminVmRow.getByRole('button', { name: 'Wake', exact: true }).click();
       await expect(page.getByText(`Wake requested for ${vmName}.`)).toBeVisible();
       const adminText = await page.locator('body').innerText();
       expect(adminText).not.toMatch(/\bBoats?\b/i);
@@ -879,9 +877,9 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
       }));
       expect(adminScroll.sw).toBeLessThanOrEqual(adminScroll.iw + 2);
 
-      // 2. Workspace -> Machines (Connect instructions + Credentials UI + real vm-secrets-sync CLI)
+      // 2. Workspace -> Cloud Hubs (Connect instructions + Credentials UI + real vm-secrets-sync CLI)
       await page.goto(`${BASE_URL}/#/workspace/machines`, { waitUntil: 'networkidle' });
-      const wsVmRow = page.locator('tr', { hasText: vmName }).first();
+      const wsVmRow = page.getByRole('listitem', { name: vmName, exact: true });
       await expect(wsVmRow).toBeVisible();
       const wsText = await page.locator('body').innerText();
       expect(wsText).not.toMatch(/\bBoats?\b/i);
@@ -892,8 +890,8 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
       expect(wsScroll.sw).toBeLessThanOrEqual(wsScroll.iw + 2);
 
       // Verify Connect instructions use login + connect --pair (never legacy token-file bridge flags).
-      await wsVmRow.getByRole('button', { name: 'Connect' }).click();
-      const connectCode = await page.locator('pre.code').first().innerText();
+      await expect(page.getByRole('heading', { name: 'Connect a device' })).toBeVisible();
+      const connectCode = (await page.locator('pre.code').allInnerTexts()).join('\n');
       expect(connectCode).toContain('bp-ent-relay login --url ');
       expect(connectCode).toContain('bp-ent-relay connect --home <your Backplane home> --pair');
       expect(connectCode).not.toMatch(/--token-file|desktop-bridge|\bBoats?\b/i);
@@ -978,7 +976,7 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
 
       // Reload UI: status must transition to "delivered", then take back via browser and verify disk removal.
       await page.reload({ waitUntil: 'networkidle' });
-      await page.locator('tr', { hasText: vmName }).first().getByRole('button', { name: 'Credentials' }).click();
+      await page.getByRole('listitem', { name: vmName, exact: true }).getByRole('button', { name: 'Credentials' }).click();
       const credList2 = page.getByRole('list', { name: `Credentials on ${vmName}` });
       await expect(credList2.getByText('delivered')).toBeVisible();
       await credList2.getByRole('button', { name: `Take back ${secName}` }).click();
@@ -997,7 +995,7 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
 
       // 3. Admin -> KMS & Audit Log: verify chain & confirm plaintext secret never leaked into Audit Log UI.
       await page.goto(`${BASE_URL}/#/admin`, { waitUntil: 'networkidle' });
-      await page.getByRole('tab', { name: 'KMS & Audit Log', exact: true }).click();
+      await page.getByRole('tab', { name: 'Audit & keys', exact: true }).click();
       await page.getByRole('button', { name: 'Verify Chain' }).click();
       await expect(page.getByText(/chain verified · \d+ entries/i)).toBeVisible();
       expect(await page.content()).not.toContain(secVal);

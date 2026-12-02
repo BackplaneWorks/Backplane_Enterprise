@@ -5,7 +5,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 E2E_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 REPO_DIR="$(cd -- "${E2E_DIR}/.." && pwd)"
-OUT_DIR="/tmp/bp-e2e-sandbox-dist"
+OUT_DIR="${BP_SANDBOX_DIST:-/tmp/bp-e2e-sandbox-dist}"
 PORT="${BP_SANDBOX_PORT:-4179}"
 
 VITE_ENABLE_SANDBOX=1 npx --prefix "${REPO_DIR}/web" vite --config "${REPO_DIR}/web/vite.config.ts" build "${REPO_DIR}/web" --outDir "${OUT_DIR}" --emptyOutDir >/dev/null
