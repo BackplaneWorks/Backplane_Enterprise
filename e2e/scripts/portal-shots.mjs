@@ -31,6 +31,7 @@ const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, c
 await ctx.route(`${base}/v1/**`, (route) => route.continue({ headers: { ...route.request().headers(), authorization: `Bearer ${token}` } }));
 const page = await ctx.newPage();
 const errors = [];
+page.on('response', (r) => { if (r.status() >= 400) errors.push(`${r.status()} ${r.request().method()} ${new URL(r.url()).pathname}`); });
 page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text().slice(0, 200)); });
 await page.goto(base, { waitUntil: 'networkidle' });
 await shot(page, '02-overview');
