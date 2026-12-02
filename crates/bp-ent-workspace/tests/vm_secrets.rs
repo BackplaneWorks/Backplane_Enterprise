@@ -344,6 +344,26 @@ async fn personal_wins_over_org_and_limits_hold() {
     let st: Vec<(&str, &str)> = r.as_array().unwrap().iter().map(|g| (g["scope"].as_str().unwrap(), g["status"].as_str().unwrap())).collect();
     assert_eq!(st, [("user", "delivered"), ("org", "blocked")]);
 
+    // Two secrets that would be the same variable on the hub (names that differ only in
+    // punctuation) are not given together: the hub would keep one and drop the other silently.
+    let dotted = secret(&app, &admin_s, "user", "openai.api.key", "dotted-value", &[]).await;
+    let (st, r) = call(&app, Method::PUT, &format!("/v1/vms/{vm_id}/secrets/{dotted}"), &admin_s, None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{r}");
+    let why = r["error"]["message"].as_str().unwrap();
+    assert!(why.contains("`openai-api-key`") && why.contains("OPENAI_API_KEY"), "the refusal names what is already there: {why}");
+    let (_, r) = call(&app, Method::GET, &format!("/v1/vms/{vm_id}/secrets"), &admin_s, None).await;
+    assert_eq!(r.as_array().unwrap().len(), 2, "nothing was added");
+    // Once the others are taken back it can be given.
+    for s in [&org, &mine] {
+        assert_eq!(call(&app, Method::DELETE, &format!("/v1/vms/{vm_id}/secrets/{s}"), &admin_s, None).await.0, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(call(&app, Method::PUT, &format!("/v1/vms/{vm_id}/secrets/{dotted}"), &admin_s, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, Method::PUT, &format!("/v1/vms/{vm_id}/secrets/{mine}"), &admin_s, None).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&app, Method::DELETE, &format!("/v1/vms/{vm_id}/secrets/{dotted}"), &admin_s, None).await.0, StatusCode::NO_CONTENT);
+    for s in [&org, &mine] {
+        assert_eq!(call(&app, Method::PUT, &format!("/v1/vms/{vm_id}/secrets/{s}"), &admin_s, None).await.0, StatusCode::NO_CONTENT, "a workspace and a personal secret of one name still go together");
+    }
+
     // Rate limit per VM.
     let (s, _) = sync(&mtls, Some(&vm_cert), json!({})).await;
     assert_eq!(s, StatusCode::OK);

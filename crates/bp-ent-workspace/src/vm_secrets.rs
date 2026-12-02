@@ -323,6 +323,27 @@ async fn grant(State(st): State<GrantState>, p: Principal, Path((vm, secret)): P
         // A secret one cannot reveal is indistinguishable from a missing one.
         return Err(Error::NotFound);
     }
+    // Two secrets whose names differ only in punctuation are one variable on
+    // the hub (`gh.token` and `gh-token` are both GH_TOKEN): it keeps one and
+    // drops the other without a word, while both would show as delivered here.
+    // A workspace secret and a personal one of the SAME name are meant to be
+    // given together (the personal one wins, see `effective`).
+    let name: String = row.get("name");
+    let others: Vec<String> = sqlx::query_scalar(
+        "SELECT v.name FROM vm_secret_grants g JOIN vault_secrets v ON v.tenant_id = g.tenant_id AND v.id = g.secret_id \
+         WHERE g.tenant_id = $1 AND g.vm_id = $2 AND g.secret_id <> $3",
+    )
+    .bind(p.tenant_id.0)
+    .bind(vm)
+    .bind(secret)
+    .fetch_all(&mut *tx)
+    .await?;
+    if let Some(clash) = others.iter().find(|o| **o != name && env_name(o) == env_name(&name)) {
+        return Err(Error::conflict(format!(
+            "this remote hub already has `{clash}`, which is the same variable there ({}); take that one back first, or rename one of them",
+            env_name(&name)
+        )));
+    }
     let held: i64 = sqlx::query_scalar("SELECT count(*) FROM vm_secret_grants WHERE tenant_id = $1 AND vm_id = $2 AND secret_id <> $3")
         .bind(p.tenant_id.0)
         .bind(vm)
