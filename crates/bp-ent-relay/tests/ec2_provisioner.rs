@@ -865,3 +865,86 @@ async fn public_address_is_given_only_when_configured() {
     assert_eq!(param_val(run, "BlockDeviceMapping.1.Ebs.Encrypted"), Some("true"));
     tdb.cleanup().await;
 }
+
+/// EC2 answering a launch with a refusal launched nothing: the attempt is dropped so the
+/// next Wake starts clean, and the refusals a person can act on are said in plain words.
+#[tokio::test]
+async fn a_launch_ec2_refuses_leaves_nothing_behind_and_says_why() {
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+    let tenant = tdb.tenant("refused-co").await;
+    let transport = Arc::new(MockTransport::default());
+    let prov = Ec2VmProvisioner::with_transport(
+        tdb.app_ctx().db.clone(),
+        tdb.app_ctx().cipher.clone(),
+        test_cfg(),
+        transport.clone(),
+    )
+    .unwrap();
+    let vm = Uuid::new_v4();
+    {
+        let mut tx = tdb.app_ctx().db.tenant_tx(tenant).await.unwrap();
+        sqlx::query("INSERT INTO boat_vms (id, tenant_id, name, state) VALUES ($1, $2, 'refused-hub', 'stopped')")
+            .bind(vm)
+            .bind(tenant.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let attempts = || {
+        let pool = tdb.admin_pool().clone();
+        async move {
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2")
+                .bind(tenant.0)
+                .bind(vm)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            n
+        }
+    };
+    let refuse = |detail: &str| Error::upstream(anyhow::anyhow!("EC2 API error: {detail}"));
+
+    for (detail, says) in [
+        ("InsufficientInstanceCapacity: We currently do not have sufficient m7i.2xlarge capacity in the Availability Zone you requested.", "no machine of this size free"),
+        ("VcpuLimitExceeded: You have requested more vCPU capacity than your current vCPU limit of 64 allows.", "limit of running machines"),
+    ] {
+        transport.push_ok(describe_xml(&[], None));
+        transport.push_err(refuse(detail));
+        let err = prov.start_vm(tenant, vm).await.unwrap_err();
+        assert!(matches!(&err, Error::Conflict(m) if m.contains(says)), "{detail} → {err:?}");
+        assert_eq!(attempts().await, 0, "nothing was launched: no attempt is kept ({detail})");
+        let _ = transport.take_calls();
+    }
+
+    // Any other refusal EC2 names keeps its own error, and still leaves no attempt behind.
+    transport.push_ok(describe_xml(&[], None));
+    transport.push_err(refuse("UnknownParameter: The parameter BlockDeviceMappings is not recognized"));
+    assert!(matches!(prov.start_vm(tenant, vm).await.unwrap_err(), Error::Upstream(_)));
+    assert_eq!(attempts().await, 0);
+    let _ = transport.take_calls();
+
+    // A fault on EC2's side, a bare HTTP failure and a reply that never came may have launched: the attempt stays.
+    for cause in ["EC2 API error: InternalError: An internal error has occurred", "EC2 API error: HTTP 503 Service Unavailable", "lost reply"] {
+        transport.push_ok(describe_xml(&[], None));
+        transport.push_err(Error::upstream(anyhow::anyhow!("{cause}")));
+        assert!(matches!(prov.start_vm(tenant, vm).await.unwrap_err(), Error::Upstream(_)), "{cause}");
+        assert_eq!(attempts().await, 1, "an unconfirmed launch keeps its attempt ({cause})");
+        let _ = transport.take_calls();
+    }
+
+    // And the Wake after a refusal launches.
+    sqlx::query("DELETE FROM boat_vm_launch_attempts WHERE tenant_id = $1 AND vm_id = $2").bind(tenant.0).bind(vm).execute(tdb.admin_pool()).await.unwrap();
+    transport.push_ok(describe_xml(&[], None));
+    transport.push_err(refuse("InsufficientInstanceCapacity: none"));
+    let _ = prov.start_vm(tenant, vm).await.unwrap_err();
+    let _ = transport.take_calls();
+    transport.push_ok(describe_xml(&[], None));
+    transport.push_ok("<RunInstancesResponse><instancesSet><item><instanceId>i-0second</instanceId></item></instancesSet></RunInstancesResponse>");
+    prov.start_vm(tenant, vm).await.expect("the next wake launches");
+    let calls = transport.take_calls();
+    assert_eq!(param_val(&calls[calls.len() - 1], "Action"), Some("RunInstances"));
+    tdb.cleanup().await;
+}

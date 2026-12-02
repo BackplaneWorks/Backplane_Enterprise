@@ -583,6 +583,18 @@ fn parse_ec2_error(xml: &str) -> Option<String> {
     })
 }
 
+/// The code of an error EC2 itself answered with (`EC2 API error: <Code>: <message>`),
+/// as opposed to a reply that never came.
+fn ec2_error_code(e: &Error) -> Option<String> {
+    let Error::Upstream(cause) = e else {
+        return None;
+    };
+    let text = cause.to_string();
+    let rest = text.strip_prefix("EC2 API error: ")?;
+    let code = rest.split(':').next().unwrap_or("").trim();
+    (!code.is_empty() && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') && !code.starts_with("HTTP")).then(|| code.to_string())
+}
+
 fn parse_describe_instances(xml: &str) -> Result<(Vec<Ec2InstanceInfo>, Option<String>)> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|e| Error::upstream(anyhow::anyhow!("invalid EC2 XML response: {e}")))?;
@@ -825,7 +837,7 @@ impl Ec2VmProvisioner {
         }
         if attempt.token_expires_at <= min_valid {
             return Err(Error::conflict(
-                "previous VM launch attempt expired before confirmation; reconcile or stop/terminate VM before relaunching",
+                "the last start of this VM was never confirmed; stop it, then wake it again",
             ));
         }
         Ok(())
@@ -1095,6 +1107,31 @@ impl Ec2VmProvisioner {
         Ok(name.unwrap_or_default())
     }
 
+    /// What a failed RunInstances means for the VM. When EC2 itself named the
+    /// refusal, nothing was launched: the attempt is dropped, so the next Wake
+    /// starts clean, and the two refusals a person can act on are said in
+    /// plain words instead of "upstream unavailable". A reply that never came,
+    /// or a fault on EC2's side, may still have launched: the attempt stays.
+    async fn launch_refused(&self, tenant_id: TenantId, vm_id: Uuid, e: Error) -> Error {
+        let Some(code) = ec2_error_code(&e) else {
+            return e;
+        };
+        if matches!(code.as_str(), "InternalError" | "InternalFailure" | "ServiceUnavailable" | "Unavailable" | "RequestLimitExceeded") {
+            return e;
+        }
+        self.clear_pending_launch(tenant_id, vm_id).await;
+        tracing::warn!(%tenant_id, %vm_id, %code, "EC2 refused to launch a remote hub VM");
+        match code.as_str() {
+            "InsufficientInstanceCapacity" | "InsufficientCapacity" | "InsufficientHostCapacity" => Error::conflict(
+                "the cloud has no machine of this size free right now; wake it again in a few minutes",
+            ),
+            "VcpuLimitExceeded" | "InstanceLimitExceeded" => Error::conflict(
+                "this server's cloud account has reached its limit of running machines; stop another Cloud Hub or ask an administrator to raise the limit",
+            ),
+            _ => e,
+        }
+    }
+
     async fn launch_instance(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
         let (client_token, token) = self.get_or_prepare_launch(tenant_id, vm_id).await?;
         let name = self.vm_name(tenant_id, vm_id).await?;
@@ -1147,7 +1184,10 @@ impl Ec2VmProvisioner {
             }
         }
 
-        let xml = self.transport.call(params).await?;
+        let xml = match self.transport.call(params).await {
+            Ok(xml) => xml,
+            Err(e) => return Err(self.launch_refused(tenant_id, vm_id, e).await),
+        };
         let instance_id = parse_run_instances_id(&xml)?;
         // Keep the attempt row (now carrying instance_id) until tag-filtered
         // DescribeInstances converges after wake_vm commits running.
@@ -1222,7 +1262,7 @@ impl VmProvisioner for Ec2VmProvisioner {
                 // EC2 stops no instance that has not reached `running` yet: a Stop pressed
                 // in the first seconds after a Wake. That is the person being early, not
                 // a fault here or at EC2, so it is said as such and not as a 502.
-                if matches!(&e, Error::Upstream(cause) if cause.to_string().contains("IncorrectInstanceState")) {
+                if ec2_error_code(&e).as_deref() == Some("IncorrectInstanceState") {
                     return Err(Error::conflict(
                         "managed VM is still starting; stop it again in a moment",
                     ));
