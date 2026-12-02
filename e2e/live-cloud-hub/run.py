@@ -108,18 +108,18 @@ def main():
         # ---- 4: the phone's socket, a bot on the Cloud Hub, a message and its answer
         d = until(lambda: (lambda p: p if p.status == 101 and p.hello_frame else None)(phone()), 60)
         if not check("4 the phone's data socket opens through /v1/relay/hub and the hub greets it", bool(d)): return
-        made_bot = d.ok("bots.create", {"name": "bub"}); bub = (made_bot.get("bot") if isinstance(made_bot.get("bot"), str) else (made_bot.get("bot") or {}).get("id")) or made_bot.get("id", "")
-        if not check("4 a persistent bot is made on the Cloud Hub", bool(bub), json.dumps(made_bot)[:300]): return
-        u = d.ok("bots.uber", {"bot": bub})
-        check("4 and made this person's Uberbot there", "_error" not in u, json.dumps(u)[:200])
-        listed = until(lambda: next((x for x in (d.ok("bots.list").get("bots") or []) if x.get("id") == bub), None), 60)
-        check("4 the phone lists it", bool(listed), json.dumps(d.ok("bots.list"))[:300])
+        # A phone cannot make a bot: the Cloud Hub's image makes its Uberbot at the first start (bp-vm-uberbot.service).
+        listed = until(lambda: next((x for x in (d.ok("bots.list").get("bots") or []) if x.get("uber")), None), 90)
+        if not check("4 the Cloud Hub has its Uberbot, and the phone lists it", bool(listed), json.dumps(d.ok("bots.list"))[:300]): return
+        bub = listed.get("id", "")
         thb = (listed or {}).get("thread", "")
         if not thb:
             tl = d.ok("threads.list", {}); note("threads: " + json.dumps(tl)[:300])
             thb = next((t.get("id") for t in tl.get("threads", []) if t.get("bot") == bub), "")
         if not check("4 the bot has its thread", bool(thb), json.dumps(listed)[:300]): return
         word = f"pelican{int(time.time()) % 100000}"; text = f"Reply with exactly this one word and nothing else: {word}"
+        sub = d.ok("subscribe", {"topic": "thread", "thread": thb})  # as the app does with a thread on screen: what moves in it is pushed
+        check("4 the phone follows the bot's thread", "_error" not in sub, json.dumps(sub)[:200])
         before = len(d.pushes)
         r = d.ok("message.send", {"thread": thb, "text": text, "clientId": f"live-{word}"})
         check("4 a message written on the phone is taken by the Cloud Hub", (r.get("entry") or {}).get("text") == text, json.dumps(r)[:300])
@@ -128,9 +128,9 @@ def main():
                 d.pump(4)
                 es = d.ok("thread.entries", {"thread": thb}).get("entries") or []
                 i = next((k for k, e in enumerate(es) if e.get("text") == text), None)
-                return None if i is None else next((e for e in es[i + 1:] if e.get("role") == "assistant" and word in (e.get("text") or "")), None)
+                return None if i is None else next((e for e in es[i + 1:] if (e.get("kind") or e.get("role")) == "assistant" and word in (e.get("text") or "")), None)
             ans = until(answered, 240, 2)
-            check("4 the agent runs on the VM and answers that message", bool(ans), json.dumps((d.ok("thread.entries", {"thread": thb}).get("entries") or [])[-3:])[:600])
+            check("4 the agent runs on the VM and answers that message", bool(ans), json.dumps([[e.get("kind") or e.get("role"), (e.get("text") or "")[:90]] for e in (d.ok("thread.entries", {"thread": thb}).get("entries") or [])])[:1800])
             check("4 and the answer streamed to the phone as it was written", len(d.pushes) > before, f"{len(d.pushes) - before} pushes")
             note(f"{len(d.pushes) - before} pushes while the answer was written")
         d2 = phone()

@@ -177,6 +177,16 @@ build {
   }
 
   provisioner "file" {
+    source      = "${path.root}/../agent/ensure-uberbot.py"
+    destination = "/tmp/ensure-uberbot.py"
+  }
+
+  provisioner "file" {
+    source      = "${path.root}/../systemd/bp-vm-uberbot.service"
+    destination = "/tmp/bp-vm-uberbot.service"
+  }
+
+  provisioner "file" {
     source      = "${path.root}/../systemd/bp-boat-hub.service"
     destination = "/tmp/bp-boat-hub.service"
   }
@@ -264,6 +274,9 @@ build {
       "sudo install -d -o boat -g boat -m 0750 /etc/backplane-boat /etc/backplane-boat/certs /var/lib/backplane/home /var/lib/backplane/workspace",
       "sudo install -d -o boat -g boat -m 0700 /var/lib/backplane/home/secrets",
       "sudo install -o root -g root -m 0755 /tmp/boat-relay-agent.sh /usr/local/bin/boat-relay-agent",
+      "sudo install -o root -g root -m 0755 /tmp/ensure-uberbot.py /usr/local/bin/bp-vm-ensure-uberbot",
+      "sudo install -o root -g root -m 0644 /tmp/bp-vm-uberbot.service /etc/systemd/system/bp-vm-uberbot.service",
+      "python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)'",
       "sudo install -o root -g root -m 0644 /tmp/bp-boat-hub.service /etc/systemd/system/bp-boat-hub.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-boat-relay-agent.service /etc/systemd/system/bp-boat-relay-agent.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-boat-cert-renew.service /etc/systemd/system/bp-boat-cert-renew.service",
@@ -271,7 +284,7 @@ build {
       "sudo install -o root -g root -m 0644 /tmp/bp-vm-secrets-sync.service /etc/systemd/system/bp-vm-secrets-sync.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-vm-pairing.service /etc/systemd/system/bp-vm-pairing.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-vm-cert-ensure.service /etc/systemd/system/bp-vm-cert-ensure.service",
-      "sudo rm -rf /tmp/boat-relay-agent.sh /tmp/bp-boat-*.service /tmp/bp-boat-*.timer /tmp/bp-vm-secrets-sync.service /tmp/bp-vm-pairing.service /tmp/bp-vm-cert-ensure.service /tmp/bp-local-artifacts",
+      "sudo rm -rf /tmp/boat-relay-agent.sh /tmp/ensure-uberbot.py /tmp/bp-vm-uberbot.service /tmp/bp-boat-*.service /tmp/bp-boat-*.timer /tmp/bp-vm-secrets-sync.service /tmp/bp-vm-pairing.service /tmp/bp-vm-cert-ensure.service /tmp/bp-local-artifacts",
       # Claude Code for the hub's bots: its own installer (it checks the download against its release manifest), into a root-owned folder the VM user can run but not change.
       "[ -z \"$${CLAUDE_CODE_VERSION}\" ] || sudo install -d -m 0755 /opt/claude-code",
       "[ -z \"$${CLAUDE_CODE_VERSION}\" ] || curl --fail --silent --show-error --location https://claude.ai/install.sh -o /tmp/claude-install.sh",
@@ -290,7 +303,7 @@ build {
       "sudo ufw --force enable",
       "sudo systemctl disable --now ssh.service ssh.socket || true",
       "sudo systemctl daemon-reload",
-      "sudo systemctl enable bp-boat-hub.service bp-boat-relay-agent.service bp-boat-cert-renew.timer bp-vm-secrets-sync.service bp-vm-pairing.service bp-vm-cert-ensure.service",
+      "sudo systemctl enable bp-boat-hub.service bp-boat-relay-agent.service bp-boat-cert-renew.timer bp-vm-secrets-sync.service bp-vm-pairing.service bp-vm-cert-ensure.service bp-vm-uberbot.service",
       "sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*"
     ]
   }
