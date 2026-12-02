@@ -271,10 +271,16 @@ export const VaultSection: React.FC = () => {
                   </td>
                   <td className="mono">
                     <div>v{secret.version}</div>
-                    <div className="cell-sub">{fmtTime(secret.updatedAt)}</div>
+                    <div className="cell-sub">
+                      <span className="phone-only">set </span>
+                      {fmtTime(secret.updatedAt)}
+                    </div>
                   </td>
                   <td className="mono">
-                    <div>{fmtTime(secret.lastRevealedAt, 'never')}</div>
+                    <div>
+                      <span className="phone-only">revealed </span>
+                      {fmtTime(secret.lastRevealedAt, 'never')}
+                    </div>
                     <div className="cell-sub">
                       {secret.revealCount} reveal{secret.revealCount === 1 ? '' : 's'}
                     </div>

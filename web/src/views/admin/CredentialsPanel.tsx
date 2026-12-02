@@ -169,8 +169,14 @@ export const CredentialsPanel: React.FC = () => {
                         </div>
                       )}
                     </td>
-                    <td className="dim nowrap">{fmtTime(cred.lastUsedAt, 'never')}</td>
-                    <td className="dim nowrap">{fmtTime(cred.expiresAt)}</td>
+                    <td className="dim nowrap">
+                      <span className="phone-only">used </span>
+                      {fmtTime(cred.lastUsedAt, 'never')}
+                    </td>
+                    <td className="dim nowrap">
+                      <span className="phone-only">expires </span>
+                      {fmtTime(cred.expiresAt)}
+                    </td>
                     <td className="r shrink">
                       {cred.current ? (
                         <Status tone="ok">in use</Status>
