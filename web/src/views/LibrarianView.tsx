@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { api } from '../api/endpoints';
 import { FootprintPreview } from '../components/FootprintPreview';
 import { HttpLibModal } from '../components/HttpLibModal';
-import { Empty, PageHead, Panel, Stat, Status, Tag, type Tone } from '../components/ui';
+import { Empty, PageHead, Panel, Status, Tag, type Tone } from '../components/ui';
 import { useSession } from '../context/SessionContext';
 import { fmtTime, usd } from '../lib/format';
 import { hasPermission } from '../lib/rbac';
@@ -179,19 +179,6 @@ export const LibrarianView: React.FC = () => {
         {newPartButton}
       </PageHead>
 
-      <div className="stats">
-        <Stat label="Parts" value={parts.length} sub="total" />
-        <Stat label="Released" value={countBy('Released')} tone={countBy('Released') ? 'ok' : 'plain'} sub="orderable" />
-        <Stat label="In review" value={countBy('In Review')} sub="pending" />
-        <Stat label="Draft" value={countBy('Draft')} sub="in progress" />
-        <Stat
-          label="Obsolete"
-          value={countBy('Obsolete')}
-          tone={countBy('Obsolete') ? 'bad' : 'plain'}
-          sub="blocked"
-        />
-      </div>
-
       {showNewForm && canWrite && (
         <Panel title="New part" meta="IPC-7351 generator">
           <div className="split">
@@ -366,7 +353,7 @@ export const LibrarianView: React.FC = () => {
         <div className="split wide-right">
           <Panel
             title="Parts"
-            meta={filtering ? `${filteredParts.length} of ${parts.length}` : undefined}
+            meta={filtering ? `${filteredParts.length} of ${parts.length}` : parts.length || undefined}
           >
             <div className="panel-body row nowrap">
               <input
@@ -382,10 +369,10 @@ export const LibrarianView: React.FC = () => {
                 value={lifecycleFilter}
                 onChange={(e) => setLifecycleFilter(e.target.value as 'ALL' | PartLifecycle)}
               >
-                <option value="ALL">All Lifecycles</option>
+                <option value="ALL">All lifecycles</option>
                 {LIFECYCLES.map((lc) => (
                   <option key={lc} value={lc}>
-                    {lc}
+                    {lc} ({countBy(lc)})
                   </option>
                 ))}
               </select>
@@ -448,6 +435,7 @@ export const LibrarianView: React.FC = () => {
                         </td>
                         <td className="num r nowrap">
                           {part.fabStockQty.toLocaleString()}
+                          <span className="phone-only"> in fab stock</span>
                           {part.preferredByFab && <div className="cell-sub">preferred</div>}
                         </td>
                       </tr>
