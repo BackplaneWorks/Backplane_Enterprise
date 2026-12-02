@@ -17,6 +17,7 @@ pub mod ec2_provisioner;
 pub mod guard;
 pub mod lifecycle;
 pub mod login;
+pub mod hub_client;
 pub mod mtls_server;
 pub mod protocol;
 pub mod registry;

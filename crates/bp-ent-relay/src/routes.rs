@@ -131,12 +131,13 @@ pub fn client_router_with_state(state: RelayState) -> Router {
         &state.ctx,
     );
 
+    let hub_state = state.clone();
     let public_enroll = Router::new()
         .route("/v1/relay/boat/enroll", post(boat_csr_enroll))
         .route("/v1/relay/health", get(health))
         .with_state(state);
 
-    Router::new().merge(user_authed).merge(public_enroll)
+    Router::new().merge(user_authed).merge(public_enroll).merge(crate::hub_client::router(hub_state))
 }
 
 /// Boat mTLS listener surface ONLY (TLS 1.3 + mandatory Boat CA client cert).
@@ -382,7 +383,7 @@ fn should_touch_vm_activity(channel: RelayChannel) -> bool {
     !matches!(channel, RelayChannel::HealthPing)
 }
 
-async fn touch_vm_activity(ctx: &AppCtx, tenant_id: TenantId, vm_id: Uuid) {
+pub(crate) async fn touch_vm_activity(ctx: &AppCtx, tenant_id: TenantId, vm_id: Uuid) {
     if let Ok(mut tx) = ctx.db.tenant_tx(tenant_id).await {
         let _ = sqlx::query(
             "UPDATE boat_vms SET last_active_at = now() WHERE tenant_id = $1 AND id = $2",
@@ -1109,7 +1110,7 @@ async fn desktop_ws_connect(
         }))
 }
 
-async fn desktop_session_still_valid(state: &RelayState, principal: &Principal, vm_id: Uuid) -> bool {
+pub(crate) async fn desktop_session_still_valid(state: &RelayState, principal: &Principal, vm_id: Uuid) -> bool {
     let Ok(mut tx) = state.ctx.db.tenant_tx(principal.tenant_id).await else {
         return false;
     };
@@ -1339,6 +1340,10 @@ async fn handle_desktop_socket(
                                 last_activity_touch = Some(Instant::now());
                                 touch_vm_activity(&state.ctx, tenant_id, vm_id).await;
                             }
+                            if matches!(ch, RelayChannel::HubClient) {
+                                // Only the control plane originates this channel (after authorizing a view client).
+                                continue;
+                            }
                             if !matches!(
                                 tokio::time::timeout(
                                     Duration::from_secs(5),
@@ -1366,6 +1371,9 @@ async fn handle_desktop_socket(
                             {
                                 last_activity_touch = Some(Instant::now());
                                 touch_vm_activity(&state.ctx, tenant_id, vm_id).await;
+                            }
+                            if matches!(frame.channel, RelayChannel::HubClient) {
+                                continue;
                             }
                             if !matches!(
                                 tokio::time::timeout(
@@ -1576,6 +1584,13 @@ async fn handle_boat_socket(
                                 last_activity_touch = Some(Instant::now());
                                 touch_vm_activity(&state.ctx, identity.tenant_id, identity.vm_id).await;
                             }
+                            if matches!(ch, RelayChannel::HubClient) {
+                                // The control plane's own client (phones), never the desktop session.
+                                if let Ok(frame) = RelayFrame::decode_bin(&bytes) {
+                                    state.registry.hub_client_from_vm(identity.tenant_id, identity.vm_id, &frame.payload).await;
+                                }
+                                continue;
+                            }
                             let _ = state
                                 .registry
                                 .forward_from_vm(identity.tenant_id, identity.vm_id, TunnelPacket::Bin(bytes.to_vec()))
@@ -1597,6 +1612,10 @@ async fn handle_boat_socket(
                             {
                                 last_activity_touch = Some(Instant::now());
                                 touch_vm_activity(&state.ctx, identity.tenant_id, identity.vm_id).await;
+                            }
+                            if matches!(frame.channel, RelayChannel::HubClient) {
+                                state.registry.hub_client_from_vm(identity.tenant_id, identity.vm_id, &frame.payload).await;
+                                continue;
                             }
                             let _ = state
                                 .registry

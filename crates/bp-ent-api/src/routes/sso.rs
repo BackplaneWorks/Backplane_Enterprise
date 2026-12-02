@@ -303,8 +303,18 @@ pub fn safe_return_path(p: Option<&str>) -> String {
     }
 }
 
-/// Desktop redirect targets must be a loopback listener on the user's own machine.
+/// The one redirect the phone apps use: their registered URL scheme. A code
+/// delivered there is worthless on its own (it is traded together with the
+/// PKCE verifier only the app that started the flow holds, RFC 8252 §7.1 and
+/// §8.1), so another app claiming the scheme gains nothing.
+pub const MOBILE_REDIRECT: &str = "backplane://enterprise/callback";
+
+/// Desktop redirect targets must be a loopback listener on the user's own
+/// machine; a phone app has no listener and gets exactly [`MOBILE_REDIRECT`].
 pub fn check_desktop_redirect(raw: &str) -> Result<String> {
+    if raw == MOBILE_REDIRECT {
+        return Ok(raw.to_string());
+    }
     let u = url::Url::parse(raw).map_err(|_| Error::invalid("invalid desktop redirect"))?;
     let loopback = match u.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -312,7 +322,7 @@ pub fn check_desktop_redirect(raw: &str) -> Result<String> {
         _ => false,
     };
     if u.scheme() != "http" || !loopback || u.port().is_none() || !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() {
-        return Err(Error::invalid("desktop redirect must be http://127.0.0.1:<port>/..."));
+        return Err(Error::invalid("desktop redirect must be http://127.0.0.1:<port>/... or the phone app's backplane://enterprise/callback"));
     }
     Ok(u.into())
 }
@@ -784,6 +794,28 @@ mod tests {
             "http://user@127.0.0.1:8080/",
             "backplane://cb",
             "http://10.0.0.1:8080/",
+        ] {
+            assert!(check_desktop_redirect(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_phone_redirect_is_one_exact_string() {
+        assert_eq!(check_desktop_redirect("backplane://enterprise/callback").unwrap(), "backplane://enterprise/callback");
+        // The code is appended as a query and the app's scheme still parses.
+        let mut u = url::Url::parse(MOBILE_REDIRECT).unwrap();
+        u.query_pairs_mut().append_pair("code", "t.c");
+        assert_eq!(u.as_str(), "backplane://enterprise/callback?code=t.c");
+        for bad in [
+            "backplane://enterprise/callback/",
+            "backplane://enterprise/callback?x=1",
+            "backplane://enterprise/callback#f",
+            "backplane://enterprise/other",
+            "backplane://evil/callback",
+            "Backplane://enterprise/callback",
+            "backplane:enterprise/callback",
+            "backplanex://enterprise/callback",
+            "evil://enterprise/callback",
         ] {
             assert!(check_desktop_redirect(bad).is_err(), "{bad}");
         }

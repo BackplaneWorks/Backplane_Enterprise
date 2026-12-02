@@ -556,6 +556,8 @@ pub struct TunnelHandle {
     ws_open_waiters: Arc<Mutex<HashMap<Uuid, oneshot::Sender<WsOpenedInfo>>>>,
     ws_streams: Arc<Mutex<HashMap<Uuid, mpsc::Sender<WsStreamMsg>>>>,
     ws_sem: Arc<Semaphore>,
+    /// Set on a VM's agent that may serve view clients (phones) from its hub; never on a desktop.
+    hub_client: Option<Arc<crate::hub_client::HubAgentConfig>>,
 }
 
 impl Default for TunnelHandle {
@@ -572,7 +574,14 @@ impl TunnelHandle {
             ws_open_waiters: Arc::new(Mutex::new(HashMap::new())),
             ws_streams: Arc::new(Mutex::new(HashMap::new())),
             ws_sem: Arc::new(Semaphore::new(MAX_WS_STREAMS)),
+            hub_client: None,
         }
+    }
+
+    /// This VM's agent serves view clients with the hub's own credential (see `hub_client`).
+    pub fn with_hub_client(mut self, cfg: crate::hub_client::HubAgentConfig) -> Self {
+        self.hub_client = Some(Arc::new(cfg));
+        self
     }
 
     pub async fn is_connected(&self) -> bool {
@@ -1006,6 +1015,9 @@ pub async fn run_ws_session_until<S>(
     });
 
     let mut limiter = SessionRateLimiter::from_env();
+    // View clients (phones), on a channel of their own: only the control plane sends on it, and
+    // only an agent given the hub's token file answers (a desktop bridge refuses every request).
+    let hub_agent = crate::hub_client::HubAgent::new(tunnel.hub_client.clone(), &local_hub, frame_tx.clone());
 
     loop {
         let next_msg = tokio::select! {
@@ -1045,6 +1057,10 @@ pub async fn run_ws_session_until<S>(
             _ => continue,
         };
 
+        if frame.channel == RelayChannel::HubClient {
+            hub_agent.on_frame(&frame.payload).await;
+            continue;
+        }
         if frame.channel != RelayChannel::BackplaneChat {
             continue;
         }
@@ -1213,6 +1229,7 @@ pub async fn run_ws_session_until<S>(
         }
     }
 
+    hub_agent.shutdown();
     writer.abort();
     tunnel.set_sender(None).await;
 }
@@ -1681,8 +1698,13 @@ pub async fn run_boat_agent(
     client_key: PathBuf,
     local_hub: String,
     peer_listen: SocketAddr,
+    hub_token_file: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    let tunnel = TunnelHandle::new();
+    let mut tunnel = TunnelHandle::new();
+    if let Some(token_file) = hub_token_file {
+        tracing::info!(token_file = %token_file.display(), "boat-agent serves view clients (phones) from the hub");
+        tunnel = tunnel.with_hub_client(crate::hub_client::HubAgentConfig { token_file });
+    }
     let bound = spawn_peer_listener(peer_listen, tunnel.clone()).await?;
     tracing::info!(%bound, %local_hub, %relay_url, "boat-agent peer listener ready");
 

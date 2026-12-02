@@ -187,6 +187,33 @@ async fn signup_login_desktop_and_invitations() {
         .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "non-loopback desktop redirects are refused");
 
+    // 4b. A phone app: the code comes back on its own URL scheme, and is worth nothing without the verifier.
+    let phone_verifier = "p".repeat(64);
+    let phone_challenge = bp_ent_api::oidc::pkce_challenge(&phone_verifier);
+    let phone = json!({ "provider": "github", "intent": "login", "desktopRedirect": "backplane://enterprise/callback", "desktopChallenge": phone_challenge });
+    let (to, sess) = h.signup(phone.clone(), "201|alice@acme.io|Alice").await;
+    assert!(sess.is_none(), "a phone flow gets no browser session");
+    let code = to.strip_prefix("backplane://enterprise/callback?code=").unwrap_or_else(|| panic!("the phone's redirect, exactly: {to}")).to_string();
+    assert!(!code.contains('&') && !code.is_empty());
+    let (s, _, _) = h.call(Method::POST, "/v1/auth/desktop/token", &[], Some(json!({ "code": code, "codeVerifier": "x".repeat(64) }))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "a code another app intercepted on the scheme is useless without the verifier");
+    let (s, _, _) = h.call(Method::POST, "/v1/auth/desktop/token", &[], Some(json!({ "code": code, "codeVerifier": phone_verifier }))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "and that attempt burned it");
+    let (to, _) = h.signup(phone, "201|alice@acme.io|Alice").await;
+    let code = to.strip_prefix("backplane://enterprise/callback?code=").unwrap().to_string();
+    let (s, tok, _) = h.call(Method::POST, "/v1/auth/desktop/token", &[], Some(json!({ "code": code, "codeVerifier": phone_verifier, "deviceName": "Alice's phone" }))).await;
+    assert_eq!(s, StatusCode::OK, "{tok}");
+    let phone_token = tok["token"].as_str().unwrap().to_string();
+    assert!(phone_token.starts_with("bpe_u_"), "an account token, the kind the phone already stores");
+    let me = h.app.clone().oneshot(Request::builder().uri("/v1/me").header(header::AUTHORIZATION, format!("Bearer {phone_token}")).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(me.status(), StatusCode::OK, "the phone's token is the person's API token");
+    for near in ["backplane://enterprise/callback/", "backplane://enterprise/callback?next=x", "backplane://other/callback", "bpgpui://enterprise/callback"] {
+        let (s, _, _) = h
+            .call(Method::POST, "/v1/signup/start", &[], Some(json!({ "provider": "github", "desktopRedirect": near, "desktopChallenge": phone_challenge })))
+            .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{near}");
+    }
+
     // 5. Invitations: admin invites, mail carries the link, preview hides the address.
     let (s, inv, _) = h.call(Method::POST, "/v1/admin/invitations", &[(SESSION, &acme_session)], Some(json!({ "email": "Bob@Acme.io", "role": "engineer" }))).await;
     assert_eq!(s, StatusCode::CREATED, "{inv}");

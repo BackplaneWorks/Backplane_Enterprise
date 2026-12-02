@@ -83,6 +83,8 @@ struct ActiveTunnel {
     to_vm_tx: mpsc::Sender<TunnelPacket>,
     active_client: Arc<Mutex<Option<ActiveClient>>>,
     shutdown_tx: watch::Sender<bool>,
+    /// The control plane's own requests and sockets on this VM's hub (phones).
+    hub: crate::hub_client::HubMux,
 }
 
 #[derive(Clone, Default)]
@@ -117,9 +119,11 @@ impl TunnelRegistry {
             to_vm_tx,
             active_client: Arc::new(Mutex::new(None)),
             shutdown_tx,
+            hub: Default::default(),
         };
         if let Some(prev) = self.tunnels.write().await.insert(key, tunnel) {
             let _ = prev.shutdown_tx.send(true);
+            prev.hub.close_all();
         }
 
         if let Some(notify) = self.wake_waiters.read().await.get(&key).cloned() {
@@ -134,6 +138,7 @@ impl TunnelRegistry {
         let key = VmKey::new(tenant_id, vm_id);
         if let Some(tunnel) = self.tunnels.write().await.remove(&key) {
             let _ = tunnel.shutdown_tx.send(true);
+            tunnel.hub.close_all();
             *tunnel.active_client.lock().await = None;
             true
         } else {
@@ -148,6 +153,7 @@ impl TunnelRegistry {
         if let Some(existing) = map.get(&key) {
             if existing.session_id == session_id {
                 let _ = existing.shutdown_tx.send(true);
+                existing.hub.close_all();
                 map.remove(&key);
             }
         }
@@ -366,6 +372,22 @@ impl TunnelRegistry {
             {
                 *guard = None;
             }
+        }
+    }
+
+    /// The control plane's view-client side of a connected VM tunnel: where to
+    /// send frames for the VM, and the mux its replies come back through.
+    pub async fn hub_client(&self, tenant_id: TenantId, vm_id: Uuid) -> Option<(mpsc::Sender<TunnelPacket>, crate::hub_client::HubMux)> {
+        let t = self.tunnels.read().await.get(&VmKey::new(tenant_id, vm_id)).cloned()?;
+        Some((t.to_vm_tx, t.hub))
+    }
+
+    /// A hub-client frame payload from the VM: to the control plane's own mux, never to the desktop session.
+    pub async fn hub_client_from_vm(&self, tenant_id: TenantId, vm_id: Uuid, payload: &[u8]) {
+        let tunnel = self.tunnels.read().await.get(&VmKey::new(tenant_id, vm_id)).cloned();
+        if let Some(t) = tunnel {
+            *t.last_heartbeat.lock().await = OffsetDateTime::now_utc();
+            t.hub.deliver(payload).await;
         }
     }
 

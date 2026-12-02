@@ -20,6 +20,9 @@ DEVICE_CERT="${CERT_DIR}/device.crt"
 DEVICE_KEY="${CERT_DIR}/device.key"
 LOCAL_HUB_URL="${LOCAL_HUB_URL:-http://127.0.0.1:3798}"
 PEER_LISTEN_ADDR="${PEER_LISTEN_ADDR:-127.0.0.1:3799}"
+# The hub's own credential. With it the assigned person's phone reaches this hub
+# through the control plane (/v1/relay/hub/<vm>/...); empty turns that off.
+HUB_TOKEN_FILE="${HUB_TOKEN_FILE-${BOAT_HOME:-/var/lib/backplane/home}/token}"
 MODE="${1:-run}"
 
 derive_mtls_api_url() {
@@ -177,7 +180,8 @@ run_tunnel() {
       --client-cert "${DEVICE_CERT}" \
       --client-key "${DEVICE_KEY}" \
       --local-hub "${LOCAL_HUB_URL}" \
-      --peer-listen "${PEER_LISTEN_ADDR}"
+      --peer-listen "${PEER_LISTEN_ADDR}" \
+      --hub-token-file "${HUB_TOKEN_FILE}"
   fi
 
   echo "vm-relay-agent: bp-ent-relay binary is required for mTLS tunnel" >&2

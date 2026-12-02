@@ -32,6 +32,8 @@ pub enum RelayChannel {
     BuildLogs = 3,
     HealthPing = 4,
     SolidcraftIpc = 5,
+    /// A view client (a phone) reaching the VM's hub: originated by the control plane only (`hub_client`).
+    HubClient = 6,
 }
 
 impl RelayChannel {
@@ -43,6 +45,7 @@ impl RelayChannel {
             3 => Ok(Self::BuildLogs),
             4 => Ok(Self::HealthPing),
             5 => Ok(Self::SolidcraftIpc),
+            6 => Ok(Self::HubClient),
             _ => Err(Error::invalid("disallowed relay channel")),
         }
     }

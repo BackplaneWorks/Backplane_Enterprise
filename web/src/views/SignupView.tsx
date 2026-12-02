@@ -19,13 +19,16 @@ const SIGNUP_ERRORS: Record<string, string> = {
   no_account: 'No workspace is linked to that account yet. Create one below.',
 };
 
-/** Desktop app hand-off: it opens this page with its loopback listener and PKCE challenge. */
+/** The phone apps' redirect (the server's MOBILE_REDIRECT): this one exact string. */
+export const MOBILE_REDIRECT = 'backplane://enterprise/callback';
+
+/** App hand-off: the desktop opens this page with its loopback listener, a phone with MOBILE_REDIRECT, and a PKCE challenge. */
 export function desktopParams(search: string): { desktopRedirect: string; desktopChallenge: string } | null {
   const p = new URLSearchParams(search);
   const redirect = p.get('desktopRedirect');
   const challenge = p.get('desktopChallenge');
   if (!redirect || !challenge) return null;
-  try {
+  if (redirect !== MOBILE_REDIRECT) try {
     const u = new URL(redirect);
     const loopback = u.hostname === '127.0.0.1' || u.hostname === '[::1]';
     if (u.protocol !== 'http:' || !loopback || !u.port) return null;
