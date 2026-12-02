@@ -15,7 +15,12 @@ const message = (err: unknown, fallback: string) => (err instanceof Error ? err.
  * Edit, clone or delete the selected part. Changing or deleting a Released part goes through
  * the `modify_released_part` gate: the server answers 202 and the change waits for an approver.
  */
-export const PartActions: React.FC<{ part: LibraryPart; onSelect: (id: string) => void }> = ({ part, onSelect }) => {
+export const PartActions: React.FC<{
+  part: LibraryPart;
+  onSelect: (id: string) => void;
+  /** What sits at the left of the row: the part's lifecycle step. */
+  lead?: React.ReactNode;
+}> = ({ part, onSelect, lead }) => {
   const { sandboxMode, setParts, notify, recordAudit } = useSession();
   const [mode, setMode] = useState<'idle' | 'edit' | 'clone' | 'delete'>('idle');
   const [busy, setBusy] = useState(false);
@@ -184,7 +189,7 @@ export const PartActions: React.FC<{ part: LibraryPart; onSelect: (id: string) =
 
   return (
     <div className="panel-foot">
-      <span>Part</span>
+      {lead || <span />}
       {mode === 'delete' ? (
         <div className="row tight">
           <span className="dim">
