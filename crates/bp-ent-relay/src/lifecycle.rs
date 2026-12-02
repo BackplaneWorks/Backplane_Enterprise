@@ -226,7 +226,7 @@ async fn reap_single_idle_vm(
     let mut tx = db.tenant_tx(tenant).await?;
     let row = sqlx::query(
         "SELECT started_at FROM boat_vms \
-         WHERE tenant_id = $1 AND id = $2 AND state = 'running' AND last_active_at < $3 \
+         WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' AND state = 'running' AND last_active_at < $3 \
          FOR UPDATE SKIP LOCKED",
     )
     .bind(tenant.0)
@@ -299,7 +299,7 @@ pub async fn reap_idle_vms_with_registry(
             };
             match sqlx::query_scalar(
                 "SELECT id FROM boat_vms \
-                 WHERE tenant_id = $1 AND state = 'running' AND last_active_at < $2",
+                 WHERE tenant_id = $1 AND kind = 'cloud' AND state = 'running' AND last_active_at < $2",
             )
             .bind(tenant.0)
             .bind(cutoff)

@@ -203,7 +203,7 @@ async fn stop_for(
 ) -> Result<bool> {
     let mut tx = db.tenant_tx(tenant).await?;
     let row = sqlx::query(
-        "SELECT started_at FROM boat_vms WHERE tenant_id = $1 AND id = $2 \
+        "SELECT started_at FROM boat_vms WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' \
          AND state IN ('provisioning', 'running', 'stopping') FOR UPDATE SKIP LOCKED",
     )
     .bind(tenant.0)
@@ -241,7 +241,7 @@ async fn stop_for(
 
 async fn active_vms(db: &Db, tenant: TenantId) -> Result<Vec<Uuid>> {
     let mut tx = db.tenant_tx(tenant).await?;
-    let ids = sqlx::query_scalar("SELECT id FROM boat_vms WHERE tenant_id = $1 AND state IN ('provisioning', 'running', 'stopping')")
+    let ids = sqlx::query_scalar("SELECT id FROM boat_vms WHERE tenant_id = $1 AND kind = 'cloud' AND state IN ('provisioning', 'running', 'stopping')")
         .bind(tenant.0)
         .fetch_all(&mut *tx)
         .await?;
@@ -348,7 +348,7 @@ async fn settle_row(
 ) -> Result<bool> {
     let mut tx = db.tenant_tx(tenant).await?;
     let row = sqlx::query(
-        "SELECT started_at, last_active_at FROM boat_vms WHERE tenant_id = $1 AND id = $2 \
+        "SELECT started_at, last_active_at FROM boat_vms WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' \
          AND state IN ('provisioning', 'running', 'stopping') FOR UPDATE SKIP LOCKED",
     )
     .bind(tenant.0)
@@ -400,7 +400,7 @@ async fn reconcile_tenant(
         OffsetDateTime::now_utc() - time::Duration::seconds(job.cfg.stuck_after.as_secs() as i64);
     let (stuck, running, known): (Vec<Uuid>, Vec<Uuid>, HashSet<Uuid>) = {
         let mut tx = job.db.tenant_tx(tenant).await?;
-        let rows = sqlx::query("SELECT id, state, last_active_at, started_at FROM boat_vms WHERE tenant_id = $1 AND state <> 'terminated'")
+        let rows = sqlx::query("SELECT id, state, last_active_at, started_at FROM boat_vms WHERE tenant_id = $1 AND kind = 'cloud' AND state <> 'terminated'")
             .bind(tenant.0)
             .fetch_all(&mut *tx)
             .await?;

@@ -221,6 +221,28 @@ export const MachinesSection: React.FC = () => {
     }
   };
 
+  const [unlinking, setUnlinking] = useState<string | null>(null);
+  const handleUnlink = async (vm: BoatVm) => {
+    setBusy(vm.id);
+    try {
+      if (!sandboxMode) await api.unlinkDesktopHub(vm.id);
+      setBoatVms((prev) => prev.filter((v) => v.id !== vm.id));
+      recordAudit('desktop_machine.unlinked', vm.name);
+      const own = !!vm.assignedUserEmail && vm.assignedUserEmail.toLowerCase() === (principal?.email ?? '').toLowerCase();
+      notify(
+        'success',
+        own
+          ? `${vm.name} unlinked. It stays unlinked until you link it again in Backplane on that computer.`
+          : `${vm.name} unlinked. ${vm.assignedUserEmail || 'Its owner'} cannot link a desktop hub until an admin allows it again.`,
+      );
+    } catch (err) {
+      notify('error', errText(err, 'Could not unlink the desktop hub'));
+    } finally {
+      setBusy(null);
+      setUnlinking(null);
+    }
+  };
+
   const handleEnroll = async (vm: BoatVm) => {
     setBusy(vm.id);
     try {
@@ -344,7 +366,62 @@ export const MachinesSection: React.FC = () => {
               </thead>
               <tbody>
                 {boatVms.map((vm) => {
-                  const tunnel = TUNNEL[vm.tunnelState] ?? TUNNEL.stopped;
+                  const desktop = vm.kind === 'desktop';
+                  const mine =
+                    !!vm.assignedUserEmail && vm.assignedUserEmail.toLowerCase() === (principal?.email ?? '').toLowerCase();
+                  // A desktop hub is never woken or stopped from here: it is up, or its computer is away.
+                  const tunnel = desktop
+                    ? vm.tunnelState === 'connected_mtls'
+                      ? TUNNEL.connected_mtls
+                      : { tone: 'idle' as Tone, label: 'away' }
+                    : (TUNNEL[vm.tunnelState] ?? TUNNEL.stopped);
+                  if (desktop) {
+                    return (
+                      <tr key={vm.id}>
+                        <td>
+                          <div className="cell-main">
+                            {vm.name} <Tag>Desktop hub</Tag>
+                          </div>
+                          <div className="cell-sub mono">{vm.id}</div>
+                        </td>
+                        <td>
+                          <Status tone={tunnel.tone}>{tunnel.label}</Status>
+                          {vm.certExpiresAt && <div className="cell-sub mono">cert to {fmtTime(vm.certExpiresAt)}</div>}
+                        </td>
+                        <td>
+                          <div className="cell-sub">Linked by signing in on that computer</div>
+                        </td>
+                        <td>{vm.assignedUserEmail || <span className="faint">unassigned</span>}</td>
+                        <td className="shrink">
+                          {(mine || canManage) &&
+                            (unlinking === vm.id ? (
+                              <div className="row tight nowrap">
+                                <button
+                                  type="button"
+                                  className="btn btn-danger btn-sm"
+                                  disabled={busy === vm.id}
+                                  onClick={() => void handleUnlink(vm)}
+                                >
+                                  Unlink desktop hub
+                                </button>
+                                <button type="button" className="btn btn-sm" onClick={() => setUnlinking(null)}>
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                aria-label={`Unlink ${vm.name}`}
+                                onClick={() => setUnlinking(vm.id)}
+                              >
+                                Unlink
+                              </button>
+                            ))}
+                        </td>
+                      </tr>
+                    );
+                  }
                   return (
                     <React.Fragment key={vm.id}>
                       <tr>

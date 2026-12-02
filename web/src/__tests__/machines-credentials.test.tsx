@@ -50,7 +50,7 @@ const secret = (id: string, name: string, scope: string) => ({
 });
 
 /** A live session whose grants change as the page gives and takes back. */
-function serve(vmOver: Record<string, unknown> = {}) {
+function serve(vmOver: Record<string, unknown> = {}, meOver: Record<string, unknown> = {}) {
   const writes: Write[] = [];
   let given = [
     {
@@ -67,7 +67,7 @@ function serve(vmOver: Record<string, unknown> = {}) {
     },
   ];
   const routes: Record<string, () => unknown> = {
-    '/v1/me': () => me,
+    '/v1/me': () => ({ ...me, ...meOver }),
     '/v1/vms': () => [{ ...vm, ...vmOver }],
     '/v1/vault/secrets': () => [secret('s-claude', 'claude-code-oauth-token', 'user'), secret('s-gh', 'gh-token', 'user'), secret('s-dk', 'digikey-api-key', 'org')],
     [`/v1/vms/${VM}/secrets`]: () => given,
@@ -177,5 +177,74 @@ describe('credentials on a remote hub', () => {
     expect(screen.getByText(/nobody has to be at the remote hub/)).toBeInTheDocument();
     expect(code).not.toMatch(/token|desktop-bridge|vm-id/);
     expect(connectCommands('https://ent.example', 'acme').split('\n')).toHaveLength(2);
+  });
+
+  it('shows a linked desktop hub with nothing to wake, enroll or copy, and unlinks it', async () => {
+    const { writes } = serve({ kind: 'desktop', name: 'pat-desk', kicadVersion: '', region: '' });
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-desk')).toBeInTheDocument());
+    expect(screen.getByText('Desktop hub')).toBeInTheDocument();
+    expect(screen.getByText('connected')).toBeInTheDocument();
+    for (const name of ['Wake', 'Stop', 'Connect', 'Enroll', 'Credentials']) {
+      expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink pat-desk' }));
+    expect(writes).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink desktop hub' }));
+    await waitFor(() => expect(writes).toEqual([{ method: 'POST', path: `/v1/machines/desktop/${VM}/unlink` }]));
+    await waitFor(() => expect(screen.queryByText('pat-desk')).not.toBeInTheDocument());
+    expect(document.body.textContent ?? '').not.toMatch(/boat/i);
+  });
+
+  it('says a desktop hub whose computer is off is away, not stopped', async () => {
+    serve({ kind: 'desktop', name: 'pat-desk', tunnelState: 'stopped' });
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-desk')).toBeInTheDocument());
+    expect(screen.getByText('away')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Wake' })).not.toBeInTheDocument();
+  });
+
+  it('shows no desktop hub wording for a server that sends no kind', async () => {
+    serve();
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
+    expect(screen.queryByText('Desktop hub')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Unlink/ })).not.toBeInTheDocument();
+  });
+
+  it('Admin → Remote VMs shows desktop hubs as Unmetered with Unlink and no Wake/Stop', async () => {
+    const { writes } = serve(
+      { kind: 'desktop', name: 'pat-desk', kicadVersion: '', region: '', meteredHoursMonth: 9.5 },
+      { role: 'org_admin', permissions: ['parts_read', 'boards_read', 'vm_use', 'vm_manage', 'admin_manage'] },
+    );
+    window.history.replaceState(null, '', '/#/admin/vms');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-desk')).toBeInTheDocument());
+    expect(screen.getByText('Desktop hub')).toBeInTheDocument();
+    expect(screen.getByText('Unmetered')).toBeInTheDocument();
+    expect(screen.getByText('connected')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Wake VM' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Stop VM' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink pat-desk' }));
+    expect(writes).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink desktop hub' }));
+    await waitFor(() => expect(writes).toEqual([{ method: 'POST', path: `/v1/machines/desktop/${VM}/unlink` }]));
+    await waitFor(() => expect(screen.queryByText('pat-desk')).not.toBeInTheDocument());
+    expect(document.body.textContent ?? '').not.toMatch(/boat/i);
+  });
+
+  it('Admin → Remote VMs keeps cloud VM Wake/Stop unchanged when server sends no kind', async () => {
+    serve(
+      { tunnelState: 'stopped' },
+      { role: 'org_admin', permissions: ['parts_read', 'boards_read', 'vm_use', 'vm_manage', 'admin_manage'] },
+    );
+    window.history.replaceState(null, '', '/#/admin/vms');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Wake VM' })).toBeInTheDocument();
+    expect(screen.queryByText('Desktop hub')).not.toBeInTheDocument();
   });
 });

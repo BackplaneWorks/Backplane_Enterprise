@@ -236,6 +236,8 @@ export interface BoatVm {
   region: string;
   kicadVersion: string;
   tunnelState: 'connected_mtls' | 'stopped' | 'waking';
+  /** Sent only by a server with desktop auto-link on. Absent means a cloud VM. */
+  kind?: 'cloud' | 'desktop';
   certExpiresAt: string;
   idleMinutes: number;
   meteredHoursMonth: number;

@@ -229,6 +229,8 @@ export const api = {
     apiRequest<BoatVm>(`/v1/vms/${encodeURIComponent(vmId)}/wake`, { method: 'POST' }),
   stopBoatVm: (vmId: string) =>
     apiRequest<BoatVm>(`/v1/vms/${encodeURIComponent(vmId)}/stop`, { method: 'POST' }),
+  unlinkDesktopHub: (vmId: string) =>
+    apiRequest<{ unlinked: boolean }>(`/v1/machines/desktop/${encodeURIComponent(vmId)}/unlink`, { method: 'POST' }),
 
   // Admin Governance, Audit, KMS & Stripe Billing
   listUsers: () => apiRequest<OrgUser[]>('/v1/admin/users'),

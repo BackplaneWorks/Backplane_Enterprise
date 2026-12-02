@@ -59,6 +59,18 @@
 - **A phone reaches its remote hub through the control plane:** `https://<host>/v1/relay/hub/{vm}/<hub path>` and `wss://<host>/v1/relay/hub/{vm}/ws` carry the hub's own client surface. The credential is the person's API token (`Authorization: Bearer`, or `?token=`; never a browser session), under the same rule as a desktop connecting to that VM, re-checked every 30 s on an open socket. The token is removed before anything is sent on; the VM's agent adds the hub's own credential (`--hub-token-file`, `<vm-home>/token`), forwards to the loopback hub only, and refuses the hub-to-hub surface (`/far/*`, `/bots/link`, `/bots/pair/*`). It travels on a relay channel of its own, originated by the control plane only, next to the desktop session (a phone never takes the desktop's slot). A stopped VM answers `409 vm_not_running`, a hub not connected yet `503 tunnel_down`; `X-Backplane-Relay: hub|relay` says who answered. No pairing step and nobody at the VM. Bodies and socket messages are split across relay frames (request bodies to 32 MiB, socket messages to 16 MiB); the agent paces what it sends for phones so a large download cannot trip the tunnel's rate limit.
 - **Push from a remote hub** uses a push-only credential issued by that same sync (`bpe_v_…`), never the person's API token.
 
+#### Desktop hub auto-link (off by default)
+
+With `BP_ENT_DESKTOP_AUTOLINK=1` on the server, a signed-in person's own desktop hub registers itself as a machine: no admin, no enrollment token, nothing to copy.
+
+- `POST /v1/machines/desktop/link` `{deviceId, name, csrPem}` with the person's own sign-in (never a device token). The machine is always assigned to the caller; the request cannot name an owner or a workspace. The same `deviceId` lands on the same machine, and a device id owned by one person is never rebound to another (`409`). At most five per person. The answer carries the signed certificate (24 h), the CA and `relayUrl` (`BP_RELAY_MTLS_PUBLIC_URL`); the private key never leaves the desktop.
+- `POST /v1/machines/desktop/{id}/unlink` by its owner or an admin revokes its certificates, drops its tunnel and retires the machine.
+- Unlink sticks. The owner unlinking in the portal keeps that desktop unlinked until they link it again on the desktop (`link` with `"relink": true`). An admin unlinking someone else's desktop hub retires all of that person's desktop hubs and refuses them new ones until an admin calls `POST /v1/machines/desktop/allow` `{userId}` (API only for now). A refused link is `409` with `error.reason` `unlinked` or `unlinked_by_admin`. The desktop's own sign-out sends `{"signOut": true}` and leaves no block.
+- Only the owner may open the relay to a desktop hub; an admin can see and unlink it, not reach it. It is never started, stopped, metered or idle-reaped, and gets no enrollment token or server-made key.
+- Its tunnel lives only while the sign-in that linked it does: a revoked or expired sign-in, or a suspended person, ends the tunnel and refuses renewal.
+- The desktop side is `bp-ent-relay desktop-link` / `desktop-unlink` (state in an owner-only folder, sign-in read from the hub's `enterprise.json`, progress as JSON lines on stdout).
+- With the flag off (the default) both routes answer `404`, desktop machines are not listed, their tunnels are refused, and `/v1/vms` carries no `kind` field.
+
 ### 3.3 Altium 365 Parity — Private HTTP Library, Web Librarian & Co-Development
 - **Private KiCad HTTP Library (`GET /v1/httplib/{tenant}/...`):**
   - Implements KiCad's `kicad_httplib` JSON protocol (`/categories.json`, `/parts/category/{id}.json`, `/parts/{id}.json`) plus signed, tenant-scoped symbol/footprint/3D-model fetches.
