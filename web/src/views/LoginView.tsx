@@ -10,7 +10,7 @@ import type { AuthProviderOption, IdpProviderKind, Role } from '../types/domain'
 const OAUTH_ERROR_LABELS: Record<string, string> = {
   not_allowed: 'Your account or domain is not authorized for this organization.',
   failed: 'SSO authentication failed. Please try again or contact your org admin.',
-  idp_unavailable: 'The configured Identity Provider is temporarily unreachable.',
+  idp_unavailable: 'Your organization’s sign-in provider is not answering. Try again in a moment.',
   rate_limited: 'Too many sign-in attempts. Please wait a moment and try again.',
   sso_required: 'Your organization signs in with its own SSO. Enter its slug above and continue with its provider.',
   no_account: 'No workspace is linked to that account. Create one from the sign-up page.',
@@ -96,7 +96,7 @@ export const LoginView: React.FC = () => {
     { role: 'engineer', label: 'Engineer', desc: 'Boards, comments, diffs, ECOs' },
     { role: 'librarian', label: 'Librarian', desc: 'Parts, footprints, KiCad library' },
     { role: 'purchasing', label: 'Purchasing', desc: 'BOM, alternates, RFQ, orders' },
-    { role: 'org_admin', label: 'Org Admin', desc: 'Members, SSO, VMs, policy, billing' },
+    { role: 'org_admin', label: 'Org Admin', desc: 'Members, SSO, models, billing' },
     { role: 'external_reviewer', label: 'CM / Reviewer', desc: 'Read-only board review & comments' },
   ];
 
@@ -142,12 +142,12 @@ export const LoginView: React.FC = () => {
                 spellCheck={false}
               />
               <button type="submit" className="btn">
-                Check Org IdPs
+                Find sign-in
               </button>
             </div>
             {lookedUpSlug && !hasDiscovered && (
               <span className="field-hint">
-                No identity providers configured for <span className="mono">{lookedUpSlug}</span>.
+                No sign-in is set up for <span className="mono">{lookedUpSlug}</span>.
               </span>
             )}
           </form>
@@ -204,7 +204,7 @@ export const LoginView: React.FC = () => {
                 <span>
                   {busyProvider === 'microsoft'
                     ? 'Redirecting...'
-                    : 'Continue with Microsoft 365 / Entra ID'}
+                    : 'Continue with Microsoft'}
                 </span>
                 <span className="arrow">→</span>
               </button>
@@ -215,7 +215,7 @@ export const LoginView: React.FC = () => {
                   disabled={busyProvider !== null}
                   onClick={() => void handleOAuth('oidc')}
                 >
-                  <span>Enterprise OIDC</span>
+                  <span>OIDC SSO</span>
                   <span className="arrow">→</span>
                 </button>
                 <button
@@ -224,7 +224,7 @@ export const LoginView: React.FC = () => {
                   disabled={busyProvider !== null}
                   onClick={() => void handleOAuth('saml')}
                 >
-                  <span>SAML 2.0 SSO</span>
+                  <span>SAML SSO</span>
                   <span className="arrow">→</span>
                 </button>
               </div>

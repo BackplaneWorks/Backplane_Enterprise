@@ -267,7 +267,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       await page.goto('/');
 
       await page.getByLabel('Organization Slug').fill('acme');
-      await page.getByRole('button', { name: 'Check Org IdPs' }).click();
+      await page.getByRole('button', { name: 'Find sign-in' }).click();
       const idpBtn = page.getByRole('button', { name: /Continue with /i }).first();
       await expect(idpBtn).toBeVisible();
       await idpBtn.click();
@@ -340,7 +340,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       await page.goto('/');
 
       await page.getByLabel('Organization Slug').fill('acme');
-      await page.getByRole('button', { name: 'Check Org IdPs' }).click();
+      await page.getByRole('button', { name: 'Find sign-in' }).click();
       await page.getByRole('button', { name: /Continue with /i }).first().click();
 
       await page.waitForURL(/\/authorize/);
@@ -384,7 +384,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
       } else {
         await page.goto('/');
         await page.getByLabel('Organization Slug').fill('acme');
-        await page.getByRole('button', { name: 'Check Org IdPs' }).click();
+        await page.getByRole('button', { name: 'Find sign-in' }).click();
         await page.getByRole('button', { name: /Continue with /i }).first().click();
         await page.waitForURL(/\/authorize/);
         await page.locator('a.persona[data-email="admin@acme.test"]').click();
