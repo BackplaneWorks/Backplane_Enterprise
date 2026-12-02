@@ -340,7 +340,7 @@ async fn grant(State(st): State<GrantState>, p: Principal, Path((vm, secret)): P
     .await?;
     if let Some(clash) = others.iter().find(|o| **o != name && env_name(o) == env_name(&name)) {
         return Err(Error::conflict(format!(
-            "this remote hub already has `{clash}`, which is the same variable there ({}); take that one back first, or rename one of them",
+            "this Cloud Hub already has `{clash}`, which is the same variable there ({}); take that one back first, or rename one of them",
             env_name(&name)
         )));
     }

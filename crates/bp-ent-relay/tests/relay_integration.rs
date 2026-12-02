@@ -157,6 +157,68 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
             .unwrap();
         assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}");
     }
+    // The KiCad a machine someone brings is said to carry must read as a version.
+    let make = |body: serde_json::Value| {
+        let app = app.clone();
+        let tok = tok_admin_a.clone();
+        async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let r = app.oneshot(req).await.unwrap();
+            let status = r.status();
+            let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 65536).await.unwrap()).unwrap_or_default();
+            (status, v)
+        }
+    };
+    for bad in ["0.0.1-nope!", "latest", "10..1", "1.2.3.4.5", "10.0.1-", "10.0.1-a-b", "1234567.0", "10.0.1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ""] {
+        let (st, v) = make(serde_json::json!({ "name": format!("kicad-{}", bad.len()), "kicadVersion": bad })).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}: {v}");
+    }
+    for (i, good) in ["10.0.1", "9", "10.99.0-bp.13.5", "9.0.0-rc2"].iter().enumerate() {
+        let (st, v) = make(serde_json::json!({ "name": format!("kicad-ok-{i}"), "kicadVersion": good })).await;
+        assert_eq!((st, v["kicadVersion"].as_str()), (StatusCode::OK, Some(*good)), "{good}: {v}");
+    }
+
+    // One name, one live VM, per person (and among those assigned to nobody), whatever the case
+    // and the spaces around it. Another person may use the same name; a deleted VM frees its own.
+    let (st, first) = make(serde_json::json!({ "name": "Bench", "assignedUserId": eng_a1.user_id.0 })).await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    let (st, v) = make(serde_json::json!({ "name": "  bench ", "assignedUserId": eng_a1.user_id.0 })).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("already has a Cloud Hub called bench"), "{v}");
+    assert_eq!(make(serde_json::json!({ "name": "bench", "assignedUserId": eng_a2.user_id.0 })).await.0, StatusCode::OK, "another person's");
+    assert_eq!(make(serde_json::json!({ "name": "bench" })).await.0, StatusCode::OK, "assigned to nobody");
+    let (st, v) = make(serde_json::json!({ "name": "BENCH" })).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(v["error"]["message"].as_str().unwrap().contains("assigned to nobody"), "{v}");
+    let (st, v) = make(serde_json::json!({ "name": "mine", "assignedUserId": admin_a.user_id.0 })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = make(serde_json::json!({ "name": "Mine", "assignedUserId": admin_a.user_id.0 })).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(v["error"]["message"].as_str().unwrap().contains("you already have a Cloud Hub called Mine"), "{v}");
+    // Two at once: one is made.
+    let (a, b) = tokio::join!(
+        make(serde_json::json!({ "name": "twin", "assignedUserId": eng_a1.user_id.0 })),
+        make(serde_json::json!({ "name": "Twin", "assignedUserId": eng_a1.user_id.0 }))
+    );
+    let mut both = [a.0, b.0];
+    both.sort();
+    assert_eq!(both, [StatusCode::OK, StatusCode::CONFLICT], "two requests at once for one name");
+    // Deleted, its name is free again.
+    let del = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/v1/vms/{}", first["id"].as_str().unwrap()))
+        .header(header::AUTHORIZATION, format!("Bearer {tok_admin_a}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.clone().oneshot(del).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(make(serde_json::json!({ "name": "bench", "assignedUserId": eng_a1.user_id.0 })).await.0, StatusCode::OK, "a deleted VM's name is free");
+
     // A VM assigned to nobody is enrolled by whoever may manage machines, and by nobody else.
     let unassigned = {
         let req = Request::builder()

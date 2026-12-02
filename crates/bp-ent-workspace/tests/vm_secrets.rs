@@ -350,7 +350,7 @@ async fn personal_wins_over_org_and_limits_hold() {
     let (st, r) = call(&app, Method::PUT, &format!("/v1/vms/{vm_id}/secrets/{dotted}"), &admin_s, None).await;
     assert_eq!(st, StatusCode::CONFLICT, "{r}");
     let why = r["error"]["message"].as_str().unwrap();
-    assert!(why.contains("`openai-api-key`") && why.contains("OPENAI_API_KEY"), "the refusal names what is already there: {why}");
+    assert!(why.contains("this Cloud Hub already has `openai-api-key`") && why.contains("OPENAI_API_KEY"), "the refusal names what is already there: {why}");
     let (_, r) = call(&app, Method::GET, &format!("/v1/vms/{vm_id}/secrets"), &admin_s, None).await;
     assert_eq!(r.as_array().unwrap().len(), 2, "nothing was added");
     // Once the others are taken back it can be given.

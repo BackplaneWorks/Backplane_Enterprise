@@ -34,6 +34,7 @@ fn test_cfg() -> Ec2Config {
         volume_gb: 60,
         instance_profile: Some("bp-managed-vm-profile".into()),
         assign_public_ip: false,
+        kicad_version: "11.0.2".into(),
     }
 }
 
@@ -380,7 +381,7 @@ async fn http_wake_with_ec2_provisioner_does_not_deadlock_and_retries_idempotent
         .uri("/v1/vms")
         .header(header::AUTHORIZATION, format!("Bearer {tok}"))
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"name":"remote-hub-1"}"#))
+        .body(Body::from(r#"{"name":"remote-hub-1","kicadVersion":"0.0.1-nope","region":"eu-west-9"}"#))
         .unwrap();
     let create_resp = app.clone().oneshot(create_req).await.unwrap();
     assert_eq!(create_resp.status(), StatusCode::OK);
@@ -389,6 +390,8 @@ async fn http_wake_with_ec2_provisioner_does_not_deadlock_and_retries_idempotent
         .unwrap();
     let vm_json: serde_json::Value = serde_json::from_slice(&create_bytes).unwrap();
     let vm_id = Uuid::parse_str(vm_json["id"].as_str().unwrap()).unwrap();
+    // What the machine will be is the server's to say: the image's KiCad and the launch region, whatever was asked.
+    assert_eq!((vm_json["kicadVersion"].as_str(), vm_json["region"].as_str()), (Some("11.0.2"), Some("us-east-1")), "{vm_json}");
 
     // A server that launches its machines hands nobody a machine's identity: with a device
     // certificate or an enrollment token an admin could dial in as someone's Cloud Hub and be

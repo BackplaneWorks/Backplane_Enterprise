@@ -144,6 +144,10 @@ pub trait VmProvisioner: Send + Sync {
     fn region(&self) -> Option<String> {
         None
     }
+    /// The KiCad its machines carry, when it launches them from an image of its own.
+    fn kicad_version(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Default)]

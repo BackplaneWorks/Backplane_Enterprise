@@ -530,12 +530,46 @@ async fn create_vm(
         .region()
         .or(req.region)
         .unwrap_or_else(|| "us-east-1".into());
-    let kicad_version = req.kicad_version.unwrap_or_else(|| "10.99.0-bp.13.5".into());
+    // Likewise its KiCad is the image's. For a machine someone brings, it is what they say it carries.
+    let kicad_version = match state.provisioner.kicad_version() {
+        Some(of_image) => of_image,
+        None => {
+            let v = req.kicad_version.unwrap_or_else(|| crate::ec2_provisioner::DEFAULT_VM_KICAD_VERSION.into());
+            if !kicad_version_shaped(&v) {
+                return Err(Error::invalid("kicadVersion must look like 10.0.1 or 10.99.0-bp.13.5 (at most 32 characters)"));
+            }
+            v
+        }
+    };
     let always_on = req.always_on.unwrap_or(false);
 
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     // No VMs at all without entitlement and minutes left (anti-abuse gate).
     ensure_may_start(&mut tx, state.gate.as_ref(), &state.guard, principal.tenant_id).await?;
+    // One name, one Cloud Hub, per person (and among those assigned to nobody):
+    // two of a person's machines under one name cannot be told apart in any list.
+    // The lock makes two requests at once take turns; it ends with the transaction.
+    let whose = req.assigned_user_id.map(|u| u.to_string()).unwrap_or_default();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("boat_vm_name|{}|{whose}|{}", principal.tenant_id.0, name.to_lowercase()))
+        .execute(&mut *tx)
+        .await?;
+    let taken: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM boat_vms WHERE tenant_id = $1 AND kind = 'cloud' AND state <> 'terminated' \
+         AND assigned_user_id IS NOT DISTINCT FROM $2 AND lower(btrim(name)) = lower($3) LIMIT 1",
+    )
+    .bind(principal.tenant_id.0)
+    .bind(req.assigned_user_id)
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if taken.is_some() {
+        return Err(Error::conflict(match req.assigned_user_id {
+            Some(u) if u == principal.user_id.0 => format!("you already have a Cloud Hub called {name}"),
+            Some(_) => format!("that person already has a Cloud Hub called {name}"),
+            None => format!("there is already a Cloud Hub called {name} that is assigned to nobody"),
+        }));
+    }
     sqlx::query(
         "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, region, kicad_version, state, always_on) \
          VALUES ($1, $2, $3, $4, $5, $6, 'stopped', $7)",
@@ -1214,6 +1248,20 @@ fn check_vm_identity_access(principal: &Principal, assigned_user_id: Option<Uuid
             .into_response())),
         Some(_) => Err(Err(Error::NotFound)),
     }
+}
+
+/// Whether `v` reads as a KiCad version: numbers joined by dots, then at most
+/// one short suffix (`10.0.1`, `10.99.0-bp.13.5`, `9.0.0-rc2`); 32 characters at most.
+pub fn kicad_version_shaped(v: &str) -> bool {
+    let (numbers, suffix) = match v.split_once('-') {
+        Some((n, s)) => (n, Some(s)),
+        None => (v, None),
+    };
+    let parts: Vec<&str> = numbers.split('.').collect();
+    v.len() <= 32
+        && (1..=4).contains(&parts.len())
+        && parts.iter().all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()))
+        && suffix.is_none_or(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))
 }
 
 /// A device certificate or an enrollment token handed to a person is how a

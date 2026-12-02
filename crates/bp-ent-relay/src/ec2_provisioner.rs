@@ -55,7 +55,13 @@ pub struct Ec2Config {
     /// route out through a NAT. On: for a subnet whose route out is an
     /// internet gateway; the security group still admits nothing inbound.
     pub assign_public_ip: bool,
+    /// The KiCad the machine image carries (`BP_VM_KICAD_VERSION`): what a
+    /// Cloud Hub's row says, whatever the request that made it named.
+    pub kicad_version: String,
 }
+
+/// The KiCad of the image when the server is not told another.
+pub const DEFAULT_VM_KICAD_VERSION: &str = "10.99.0-bp.13.5";
 
 impl Ec2Config {
     /// Load EC2 VM provisioning config from environment variables.
@@ -99,6 +105,11 @@ impl Ec2Config {
             Some(_) => anyhow::bail!("BP_VM_ASSIGN_PUBLIC_IP must be 0 or 1"),
         };
 
+        let kicad_version = env_any(&["BP_VM_KICAD_VERSION"]).unwrap_or_else(|| DEFAULT_VM_KICAD_VERSION.to_string());
+        if !crate::routes::kicad_version_shaped(&kicad_version) {
+            anyhow::bail!("BP_VM_KICAD_VERSION must look like 10.0.1 or 10.99.0-bp.13.5 (at most 32 characters)");
+        }
+
         let cfg = Self {
             aws_region,
             ami_id,
@@ -111,6 +122,7 @@ impl Ec2Config {
             volume_gb,
             instance_profile,
             assign_public_ip,
+            kicad_version,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1302,6 +1314,10 @@ impl VmProvisioner for Ec2VmProvisioner {
 
     fn region(&self) -> Option<String> {
         Some(self.cfg.aws_region.clone())
+    }
+
+    fn kicad_version(&self) -> Option<String> {
+        Some(self.cfg.kicad_version.clone())
     }
 
     async fn list_running_all(&self) -> Result<Option<Vec<(TenantId, Uuid)>>> {
