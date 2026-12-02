@@ -308,8 +308,8 @@ export const BridgesPanel: React.FC = () => {
                 {bridges.map((b) => (
                   <tr key={b.id} className={b.enabled ? '' : 'off'}>
                     <td>
-                      <strong className="cell-main">{b.name}</strong>
-                      <div className="cell-sub">{b.subscribedEvents.join(', ') || 'no events'}</div>
+                      <strong className="cell-main wrap">{b.name}</strong>
+                      <div className="cell-sub break">{b.subscribedEvents.join(', ') || 'no events'}</div>
                       <div className="cell-sub mono break" title="Inbound endpoint and the end of its signing secret">
                         {b.inboundPath} · secret {b.secretHint}
                       </div>
@@ -337,7 +337,7 @@ export const BridgesPanel: React.FC = () => {
                       </Status>
                     </td>
                     <td className="r shrink">
-                      <div className="row tight nowrap">
+                      <div className="row tight row-actions">
                         <button
                           type="button"
                           className="btn btn-sm"

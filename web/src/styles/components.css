@@ -1512,5 +1512,5 @@ ul.notes {
 /* A table row's several actions: kept to the right, two to a line when the table is tight. */
 .row-actions {
   justify-content: flex-end;
-  min-width: 190px;
+  min-width: 176px;
 }
