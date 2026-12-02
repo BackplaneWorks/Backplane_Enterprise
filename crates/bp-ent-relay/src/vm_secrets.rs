@@ -562,11 +562,24 @@ pub async fn sync_once(cfg: &SyncConfig) -> anyhow::Result<SyncReport> {
     Ok(r)
 }
 
+/// Delay before the next sync attempt: full `every` after a success or a 429
+/// rate-limit, else capped exponential backoff (3s, 6s, 12s, 24s, 48s, capped
+/// at `every`) so a brief control-plane restart recovers in seconds instead of
+/// waiting a full watch interval.
+fn retry_delay(every: Duration, failures: u32, rate_limited: bool) -> Duration {
+    if failures == 0 || rate_limited {
+        return every;
+    }
+    let exp = failures.saturating_sub(1).min(4);
+    Duration::from_secs(3u64.saturating_mul(1u64 << exp)).min(every)
+}
+
 /// Sync every `every`, forever (or until a provider change, when asked to
 /// exit on one so a supervisor restarts the hub with its new environment).
 pub async fn run(cfg: SyncConfig, every: Option<Duration>, exit_on_provider_change: bool) -> anyhow::Result<i32> {
     let mut failures = 0u32;
     loop {
+        let mut rate_limited = false;
         match sync_once(&cfg).await {
             Ok(r) => {
                 failures = 0;
@@ -583,12 +596,14 @@ pub async fn run(cfg: SyncConfig, every: Option<Duration>, exit_on_provider_chan
                 if every.is_none() {
                     bail!(msg);
                 }
-                failures += 1;
-                tracing::warn!(error = %msg, failures, "vm-secrets-sync failed; will retry");
+                failures = failures.saturating_add(1);
+                rate_limited = msg.contains("too many syncs");
+                let wait = retry_delay(every.unwrap_or_default(), failures, rate_limited);
+                tracing::warn!(error = %msg, failures, retry_secs = wait.as_secs(), "vm-secrets-sync failed; will retry");
             }
         }
         let Some(every) = every else { return Ok(0) };
-        tokio::time::sleep(every).await;
+        tokio::time::sleep(retry_delay(every, failures, rate_limited)).await;
     }
 }
 
@@ -873,5 +888,21 @@ mod tests {
         assert_eq!(names.iter().filter(|n| n.ends_with(".tmp")).count(), 1, "only the planted one: {names:?}");
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "A='1'\n");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn transient_sync_failures_back_off_from_three_seconds_up_to_watch_interval() {
+        let every = Duration::from_secs(60);
+        assert_eq!(retry_delay(every, 0, false), every);
+        assert_eq!(retry_delay(every, 1, false), Duration::from_secs(3));
+        assert_eq!(retry_delay(every, 2, false), Duration::from_secs(6));
+        assert_eq!(retry_delay(every, 3, false), Duration::from_secs(12));
+        assert_eq!(retry_delay(every, 4, false), Duration::from_secs(24));
+        assert_eq!(retry_delay(every, 5, false), Duration::from_secs(48));
+        assert_eq!(retry_delay(every, 6, false), Duration::from_secs(48));
+        // Short watch interval caps the backoff.
+        assert_eq!(retry_delay(Duration::from_secs(10), 4, false), Duration::from_secs(10));
+        // Rate-limit (429) always waits the full watch interval.
+        assert_eq!(retry_delay(every, 1, true), every);
     }
 }
