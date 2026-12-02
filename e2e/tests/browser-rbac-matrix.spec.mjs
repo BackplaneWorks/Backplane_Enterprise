@@ -395,7 +395,10 @@ test.describe('Live RBAC Matrix, ECO Four-Eyes & Dark-Theme Full-App Audit (Zero
 
       // 4. Mail & Stripe Billing sub-tab
       await page.getByRole('tab', { name: 'Billing', exact: true }).click();
-      await expect(page.getByRole('button', { name: 'Open Stripe Billing Portal' })).toBeVisible();
+      // A server with Stripe offers the portal; one that does not bill says so instead.
+      await expect(
+        page.getByRole('button', { name: 'Open Stripe Billing Portal' }).or(page.getByText('nothing is charged')),
+      ).toBeVisible();
       await assertNoHorizontalOverflow(page, 'admin-billing');
       await saveShot(page, 'live-admin-billing');
 

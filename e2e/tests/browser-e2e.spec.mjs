@@ -77,7 +77,7 @@ test.describe('Browser E2E & Responsive Sweep', () => {
     await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
     await expect(page.getByRole('alert')).toContainText('not authorized');
     await expect(page.getByRole('button', { name: /Google Workspace/i })).toBeVisible();
-    await expect(page.getByRole('button', { name: /Microsoft 365/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Continue with Microsoft/i })).toBeVisible();
 
     await saveShot(page, 'login-desktop');
     await assertNoHorizontalOverflow(page, 'login 1440px');
