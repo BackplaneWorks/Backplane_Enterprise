@@ -708,7 +708,7 @@ export const INITIAL_BILLING: BillingSummary = {
   planName: 'Enterprise Hardware Cloud',
   seatsActive: 14,
   seatsIncluded: 20,
-  vmHoursThisCycle: 90.5,
+  vmHoursThisCycle: 401.5,
   estimatedInvoiceUsd: 1642.5,
   stripeCustomerLinked: true,
   subscriptionStatus: 'active',

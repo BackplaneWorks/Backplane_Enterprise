@@ -332,11 +332,6 @@ export const PurchasingView: React.FC = () => {
           tone={eolCount > 0 ? 'bad' : 'plain'}
           sub={eolCount > 0 ? 'needs an alternate' : 'all lines sourceable'}
         />
-        <Stat
-          label="Orders"
-          value={orders.length}
-          sub={`${orders.filter((o) => o.state === 'pending_approval').length} pending approval`}
-        />
       </div>
 
       <Panel

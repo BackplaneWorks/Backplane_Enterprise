@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import type { SettingsDocument, SettingsSnapshot, SettingsSnapshotFull } from '../../api/workspace';
-import { Empty, Panel, Stat, Status, Tag } from '../../components/ui';
+import { Empty, Panel, Status, Tag } from '../../components/ui';
 import { useSession } from '../../context/SessionContext';
 import { fmtTime, shortHash } from '../../lib/format';
 import { hasPermission } from '../../lib/rbac';
@@ -67,7 +67,6 @@ export const SettingsSection: React.FC = () => {
   const fileRef = useRef<HTMLInputElement>(null);
 
   const list = snapshots.data ?? [];
-  const head = list[0] ?? null;
 
   const handleFile = async (file: File | undefined) => {
     if (!file) return;
@@ -220,21 +219,6 @@ export const SettingsSection: React.FC = () => {
 
   return (
     <div className="stack lg-gap">
-      <div className="stats">
-        <Stat
-          label="Latest backup"
-          value={<span className="stat-text">{head ? fmtTime(head.createdAt) : 'None yet'}</span>}
-          sub={head ? head.deviceLabel || 'unnamed device' : 'Sign in from the desktop app to start'}
-        />
-        <Stat label="Snapshots kept" value={list.length} sub="30 newest, plus pinned" />
-        <Stat
-          label="Org baseline"
-          value={<span className="stat-text">{base ? `${base.lockedKeys.length} locked` : 'Not set'}</span>}
-          sub={base ? `published ${fmtTime(base.createdAt)}` : 'Members use their own settings'}
-          tone={base ? 'accent' : undefined}
-        />
-      </div>
-
       <div>
         <Panel
           title="Snapshot history"
@@ -249,7 +233,8 @@ export const SettingsSection: React.FC = () => {
           }
         >
           <div className="panel-note">
-            Automatic backups from the desktop app and Cloud Hubs. Encrypted and private to you.
+            Automatic backups from the desktop app and Cloud Hubs, encrypted and private to you. The 30 newest are kept,
+            plus any you pin.
           </div>
 
           {adding && (

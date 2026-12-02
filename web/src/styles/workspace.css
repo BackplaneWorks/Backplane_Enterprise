@@ -213,3 +213,31 @@
 .ws-steps .code {
   margin-top: 4px;
 }
+
+/* On a phone a table row is already a card (components.css), so its detail row needs no
+   box of its own and no pinned width: the content simply fills the card. */
+@media (max-width: 560px) {
+  .tbl tr.ws-detail td,
+  .tbl tbody tr.ws-detail:hover td {
+    padding: 0;
+    background: none;
+    box-shadow: none;
+  }
+
+  .tbl tr.ws-detail td > * {
+    position: static;
+    width: auto;
+    max-width: 100%;
+  }
+
+  .tbl tr.ws-detail .between {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  /* The detail belongs to the card above it: no rule between them. */
+  .tbl tbody tr:has(+ tr.ws-detail) {
+    border-bottom: 0;
+    padding-bottom: 2px;
+  }
+}
