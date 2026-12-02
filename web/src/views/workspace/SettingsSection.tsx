@@ -47,6 +47,10 @@ export const SettingsSection: React.FC = () => {
   const snapshots = useLoad(() => ws.listSnapshots(), 'Could not load the snapshot history');
   const baseline = useLoad<SettingsSnapshotFull | null>(async () => {
     try {
+      // The server answers 404 for "no baseline", which a browser logs as a failed request:
+      // ask the status first and fetch the baseline only when there is one.
+      const status = await ws.settingsStatus();
+      if (!status.baseline) return null;
       return await ws.getBaseline();
     } catch (err) {
       if (isStatus(err, 404)) return null;

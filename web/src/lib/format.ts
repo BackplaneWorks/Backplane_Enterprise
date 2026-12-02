@@ -61,6 +61,9 @@ const ACTIVITY_PHRASES: Record<string, string> = {
   'auth.login': 'Signed in',
   'auth.logout': 'Signed out',
   'auth.login_refused': 'Sign-in refused',
+  'vault.secret_granted_to_vm': 'Vault secret given to a Cloud Hub',
+  'vault.secret_revoked_from_vm': 'Vault secret taken back from a Cloud Hub',
+  'push.vm_credential_issued': 'Phone alert credential issued to a Cloud Hub',
 };
 
 /**
@@ -76,11 +79,29 @@ export function activityLabel(action: string): string {
   const noun = ACTIVITY_NOUNS[subject] ?? sentence(humanize(subject));
   const rest = humanize(action.slice(dot + 1))
     .replace(/\./g, ' ')
+    .replace(/\b(boat vm|boat|vm)\b/g, 'Cloud Hub')
     .replace(ACRONYM_RE, (word) => word.toUpperCase());
   return `${noun} ${rest}`;
 }
 
-const ACRONYM_RE = /\b(eco|dek|kms|po|sso|idp|llm|scim|mcp|zdr|bom|oidc|saml|api|vm)\b/g;
+const ACRONYM_RE = /\b(eco|dek|kms|po|sso|idp|llm|scim|mcp|zdr|bom|oidc|saml|api)\b/g;
+
+// Stored names of the server's own parts that write audit entries.
+const SYSTEM_ACTORS: Record<string, string> = {
+  'boat-relay': 'Cloud Hub relay',
+  'ec2-provisioner': 'Cloud Hub launcher',
+  vm: 'Cloud Hub',
+  boat: 'Cloud Hub',
+};
+
+/**
+ * Who an audit entry names, as shown: a person's email as stored, one of the server's own parts by
+ * what it does. The stored name stays in the record and in its CSV export.
+ */
+export function actorLabel(actor: string | null | undefined): string {
+  if (!actor) return 'system';
+  return SYSTEM_ACTORS[actor] ?? actor;
+}
 
 function sentence(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1);

@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { apiRequest } from '../../api/client';
 import { Empty, Panel } from '../../components/ui';
 import { useSession } from '../../context/SessionContext';
-import { auditAction, fmtTime, shortHash } from '../../lib/format';
+import { actorLabel, auditAction, fmtTime, shortHash } from '../../lib/format';
 import { escapeCsvCell } from '../../lib/safeUrl';
 import type { AuditEntry } from '../../types/domain';
 
@@ -33,6 +33,7 @@ export const AuditLogPanel: React.FC<{ actions?: React.ReactNode }> = ({ actions
         e.action.toLowerCase().includes(q) ||
         e.target.toLowerCase().includes(q) ||
         actorOf(e).toLowerCase().includes(q) ||
+        actorLabel(actorOf(e)).toLowerCase().includes(q) ||
         String(e.seq) === q.replace(/^#/, ''),
     );
   }, [auditLogs, query]);
@@ -137,8 +138,8 @@ export const AuditLogPanel: React.FC<{ actions?: React.ReactNode }> = ({ actions
                           <td className="num dim shrink">#{entry.seq}</td>
                           <td className="dim nowrap">{fmtTime(entry.timestamp)}</td>
                           <td className="dim">
-                            <div className="clip" title={actorOf(entry)}>
-                              {actorOf(entry)}
+                            <div className="clip" title={actorLabel(actorOf(entry))}>
+                              {actorLabel(actorOf(entry))}
                             </div>
                           </td>
                           <td className="cell-main">{auditAction(entry.action)}</td>

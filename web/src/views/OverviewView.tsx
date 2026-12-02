@@ -1,7 +1,7 @@
 import React from 'react';
 import { Empty, PageHead, Panel, Stat, Status, type Tone } from '../components/ui';
 import { useSession } from '../context/SessionContext';
-import { activityLabel, fmtTime, shortTarget, usd } from '../lib/format';
+import { activityLabel, actorLabel, fmtTime, shortTarget, usd } from '../lib/format';
 import { canAccessTab, hasPermission } from '../lib/rbac';
 import type { AdminSection, NavTab } from '../types/domain';
 
@@ -278,7 +278,7 @@ export const OverviewView: React.FC = () => {
                 <table className="tbl">
                   <tbody>
                     {auditLogs.slice(0, 10).map((entry) => {
-                      const actor = entry.actorEmail ?? entry.actor ?? 'system';
+                      const actor = actorLabel(entry.actorEmail ?? entry.actor);
                       const target = shortTarget(entry.target);
                       return (
                         <tr key={entry.seq}>
