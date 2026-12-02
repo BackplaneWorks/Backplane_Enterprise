@@ -87,7 +87,7 @@ export const AccountSection: React.FC = () => {
           </div>
         ) : (
           <form className="panel-body stack inset-form" onSubmit={(e) => void handleDelete(e)}>
-            <ul className="field-hint" style={{ margin: 0, paddingLeft: 18 }}>
+            <ul className="field-hint notes">
               <li>Orders, parts and reviews stay with the organisation, without your name or address.</li>
               <li>Only member: the workspace is deleted too. Cancel the subscription and stop your Cloud Hubs first.</li>
               <li>Only admin of a team: make someone else an admin first.</li>

@@ -1456,3 +1456,9 @@ button.item-link:hover {
     max-width: 100%;
   }
 }
+
+/* A short list of caveats inside a form. */
+ul.notes {
+  margin: 0;
+  padding-left: 18px;
+}
