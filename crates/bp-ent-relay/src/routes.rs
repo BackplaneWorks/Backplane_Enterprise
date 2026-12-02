@@ -714,13 +714,15 @@ async fn stop_vm(
     )
     .await?;
 
-    let dto = load_vm_dto(&mut tx, &state, principal.tenant_id, vm_id).await?;
+    let mut dto = load_vm_dto(&mut tx, &state, principal.tenant_id, vm_id).await?;
     tx.commit().await?;
 
     state
         .registry
         .force_disconnect_vm(principal.tenant_id, vm_id)
         .await;
+    // The answer was read while the tunnel was still up; it has just been cut.
+    dto.tunnel_state = "stopped";
     Ok(Json(dto))
 }
 

@@ -354,7 +354,9 @@ async fn a_phone_reaches_its_vm_hub_through_the_control_plane() {
     assert_eq!(ws_open(client_addr, &format!("/v1/relay/hub/{vm_off}/ws"), Some(&tok_owner)).await.err(), Some(503));
 
     // 8. Revoking the token ends its open socket at the next re-check... a stop ends it at once.
-    assert_eq!(api(&app, Method::POST, &format!("/v1/vms/{vm}/stop"), &tok_admin, "").await.0, StatusCode::OK);
+    let (stop_status, stopped) = api(&app, Method::POST, &format!("/v1/vms/{vm}/stop"), &tok_admin, "").await;
+    assert_eq!(stop_status, StatusCode::OK);
+    assert_eq!((stopped["state"].as_str(), stopped["tunnelState"].as_str()), (Some("stopped"), Some("stopped")), "a Stop's answer does not show the tunnel it just cut as connected");
     assert!(next_data(&mut ws).await.is_none(), "the socket ends when the VM stops");
     let r = http.get(format!("{base}/hello")).bearer_auth(&tok_owner).send().await.unwrap();
     assert_eq!(r.status(), 409);
