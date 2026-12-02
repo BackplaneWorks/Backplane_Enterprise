@@ -1,9 +1,16 @@
-import React from 'react';
-import { Empty, PageHead, Panel, Stat, Status, type Tone } from '../components/ui';
-import { useSession } from '../context/SessionContext';
-import { activityLabel, fmtTime, shortTarget, usd } from '../lib/format';
-import { canAccessTab, hasPermission } from '../lib/rbac';
-import type { AdminSection, NavTab } from '../types/domain';
+import React from "react";
+import {
+  Empty,
+  PageHead,
+  Panel,
+  Stat,
+  Status,
+  type Tone,
+} from "../components/ui";
+import { useSession } from "../context/SessionContext";
+import { activityLabel, fmtTime, shortTarget, usd } from "../lib/format";
+import { canAccessTab, hasPermission } from "../lib/rbac";
+import type { AdminSection, NavTab } from "../types/domain";
 
 interface AttentionItem {
   key: string;
@@ -23,7 +30,7 @@ interface SetupStep {
   section?: AdminSection;
 }
 
-import { ApprovalQueue, gateTitle } from './admin/Approvals';
+import { ApprovalQueue, gateTitle } from "./admin/Approvals";
 
 export const OverviewView: React.FC = () => {
   const {
@@ -43,24 +50,31 @@ export const OverviewView: React.FC = () => {
 
   if (!principal) return null;
 
-  const isAdmin = canAccessTab(principal, 'admin');
-  const seesParts = canAccessTab(principal, 'librarian');
-  const seesOrders = canAccessTab(principal, 'purchasing');
-  const seesAudit = hasPermission(principal, 'AuditRead');
-  const seesHubs = canAccessTab(principal, 'workspace');
+  const isAdmin = canAccessTab(principal, "admin");
+  const seesParts = canAccessTab(principal, "librarian");
+  const seesOrders = canAccessTab(principal, "purchasing");
+  const seesAudit = hasPermission(principal, "AuditRead");
+  const seesHubs = canAccessTab(principal, "workspace");
 
-  const released = parts.filter((p) => p.lifecycle === 'Released').length;
-  const inReview = parts.filter((p) => p.lifecycle === 'In Review');
-  const openOrders = orders.filter((o) => o.state !== 'delivered' && o.state !== 'cancelled');
-  const awaitingPo = orders.filter((o) => o.state === 'pending_approval');
-  const pending = pendingApprovals.filter((a) => a.status === 'pending');
-  const vmsUp = boatVms.filter((vm) => vm.tunnelState === 'connected_mtls').length;
+  const released = parts.filter((p) => p.lifecycle === "Released").length;
+  const inReview = parts.filter((p) => p.lifecycle === "In Review");
+  const openOrders = orders.filter(
+    (o) => o.state !== "delivered" && o.state !== "cancelled",
+  );
+  const awaitingPo = orders.filter((o) => o.state === "pending_approval");
+  const pending = pendingApprovals.filter((a) => a.status === "pending");
+  const vmsUp = boatVms.filter(
+    (vm) => vm.tunnelState === "connected_mtls",
+  ).length;
   const openComments = boards.reduce(
     (acc, b) => acc + b.comments.filter((c) => !c.resolved).length,
     0,
   );
   const openEcos = boards.reduce(
-    (acc, b) => acc + b.ecos.filter((e) => e.status === 'in_review' || e.status === 'draft').length,
+    (acc, b) =>
+      acc +
+      b.ecos.filter((e) => e.status === "in_review" || e.status === "draft")
+        .length,
     0,
   );
 
@@ -69,80 +83,85 @@ export const OverviewView: React.FC = () => {
   const decidable = pending.filter((a) => a.canDecide !== false);
   if (isAdmin && pending.length > 0) {
     attention.push({
-      key: 'approvals',
-      tone: 'warn',
-      label: `${pending.length} approval request${pending.length === 1 ? '' : 's'} waiting`,
-      detail: Array.from(new Set(pending.map((a) => gateTitle(a.gateKind)))).join(', '),
-      tab: 'admin',
-      section: 'gates',
+      key: "approvals",
+      tone: "warn",
+      label: `${pending.length} approval request${pending.length === 1 ? "" : "s"} waiting`,
+      detail: Array.from(
+        new Set(pending.map((a) => gateTitle(a.gateKind))),
+      ).join(", "),
+      tab: "admin",
+      section: "gates",
     });
   }
-  if (seesOrders && awaitingPo.length > 0) {
+  // An admin's approval queue already holds every order that waits: say it once.
+  const ordersInQueue =
+    isAdmin && pending.some((a) => a.gateKind === "place_order");
+  if (seesOrders && awaitingPo.length > 0 && !ordersInQueue) {
     attention.push({
-      key: 'orders',
-      tone: 'warn',
-      label: `${awaitingPo.length} order${awaitingPo.length === 1 ? '' : 's'} pending approval`,
-      detail: awaitingPo.map((o) => o.orderNumber).join(', '),
-      tab: 'purchasing',
+      key: "orders",
+      tone: "warn",
+      label: `${awaitingPo.length} order${awaitingPo.length === 1 ? "" : "s"} pending approval`,
+      detail: awaitingPo.map((o) => o.orderNumber).join(", "),
+      tab: "purchasing",
     });
   }
   if (seesParts && inReview.length > 0) {
     attention.push({
-      key: 'parts',
-      tone: 'accent',
-      label: `${inReview.length} part${inReview.length === 1 ? '' : 's'} in review`,
-      detail: inReview.map((p) => p.mpn).join(', '),
-      tab: 'librarian',
+      key: "parts",
+      tone: "accent",
+      label: `${inReview.length} part${inReview.length === 1 ? "" : "s"} in review`,
+      detail: inReview.map((p) => p.mpn).join(", "),
+      tab: "librarian",
     });
   }
   if (openComments > 0) {
     attention.push({
-      key: 'comments',
-      tone: 'accent',
-      label: `${openComments} open review comment${openComments === 1 ? '' : 's'}`,
-      detail: `${openEcos} ECO${openEcos === 1 ? '' : 's'} in progress`,
-      tab: 'codev',
+      key: "comments",
+      tone: "accent",
+      label: `${openComments} open review comment${openComments === 1 ? "" : "s"}`,
+      detail: `${openEcos} ECO${openEcos === 1 ? "" : "s"} in progress`,
+      tab: "codev",
     });
   }
 
   const setup: SetupStep[] = isAdmin
     ? [
         {
-          key: 'idp',
+          key: "idp",
           done: idps.length > 0,
-          label: 'Connect an identity provider',
-          detail: 'Google Workspace, Entra ID, OIDC, or SAML',
-          tab: 'admin',
-          section: 'sso',
+          label: "Connect an identity provider",
+          detail: "Google Workspace, Entra ID, OIDC, or SAML",
+          tab: "admin",
+          section: "sso",
         },
         {
-          key: 'parts',
+          key: "parts",
           done: parts.length > 0,
-          label: 'Add the first library part',
-          detail: 'Create a part with a footprint',
-          tab: 'librarian',
+          label: "Add the first library part",
+          detail: "Create a part with a footprint",
+          tab: "librarian",
         },
         {
-          key: 'vm',
+          key: "vm",
           done: boatVms.length > 0,
-          label: 'Start a Cloud Hub',
-          detail: 'A managed machine that keeps working when desktops are off',
-          tab: 'workspace',
+          label: "Start a Cloud Hub",
+          detail: "A managed machine that keeps working when desktops are off",
+          tab: "workspace",
         },
         {
-          key: 'mail',
+          key: "mail",
           done: mailConnectors.length > 0,
-          label: 'Connect an orders mailbox',
-          detail: 'Gmail or Microsoft 365',
-          tab: 'purchasing',
+          label: "Connect an orders mailbox",
+          detail: "Gmail or Microsoft 365",
+          tab: "purchasing",
         },
         {
-          key: 'bridge',
+          key: "bridge",
           done: bridges.length > 0,
-          label: 'Bridge a team channel',
-          detail: 'Slack, Teams, Discord, or webhook',
-          tab: 'admin',
-          section: 'bridges',
+          label: "Bridge a team channel",
+          detail: "Slack, Teams, Discord, or webhook",
+          tab: "admin",
+          section: "bridges",
         },
       ]
     : [];
@@ -157,8 +176,8 @@ export const OverviewView: React.FC = () => {
         <Stat
           label="Boards"
           value={boards.length}
-          sub={`${openComments} open comments · ${openEcos} ECOs`}
-          onClick={() => navigate('codev')}
+          sub={`${openComments} open comment${openComments === 1 ? "" : "s"} · ${openEcos} ECO${openEcos === 1 ? "" : "s"}`}
+          onClick={() => navigate("codev")}
         />
         {seesParts && (
           <Stat
@@ -170,7 +189,7 @@ export const OverviewView: React.FC = () => {
               </>
             }
             sub={`${inReview.length} in review`}
-            onClick={() => navigate('librarian')}
+            onClick={() => navigate("librarian")}
           />
         )}
         {seesOrders && (
@@ -179,10 +198,12 @@ export const OverviewView: React.FC = () => {
             value={openOrders.length}
             sub={
               openOrders.length > 0
-                ? usd(openOrders.reduce((acc, o) => acc + o.totalCents, 0) / 100)
+                ? usd(
+                    openOrders.reduce((acc, o) => acc + o.totalCents, 0) / 100,
+                  )
                 : `${orders.length} total`
             }
-            onClick={() => navigate('purchasing')}
+            onClick={() => navigate("purchasing")}
           />
         )}
         {seesHubs && (
@@ -194,8 +215,8 @@ export const OverviewView: React.FC = () => {
                 <small> / {boatVms.length} online</small>
               </>
             }
-            sub={boatVms.length === 0 ? 'none yet' : undefined}
-            onClick={() => navigate('workspace')}
+            sub={boatVms.length === 0 ? "none yet" : undefined}
+            onClick={() => navigate("workspace")}
           />
         )}
       </div>
@@ -203,10 +224,19 @@ export const OverviewView: React.FC = () => {
       <div className="cols-2">
         <div className="stack lg-gap">
           {!isAdmin && pending.length > 0 && (
-            <ApprovalQueue title={decidable.length > 0 ? 'Waiting for your sign-off' : 'Approval requests'} />
+            <ApprovalQueue
+              title={
+                decidable.length > 0
+                  ? "Waiting for your sign-off"
+                  : "Approval requests"
+              }
+            />
           )}
 
-          <Panel title="Needs attention" meta={attention.length > 0 ? attention.length : undefined}>
+          <Panel
+            title="Needs attention"
+            meta={attention.length > 0 ? attention.length : undefined}
+          >
             {attention.length === 0 ? (
               <Empty title="All clear" variant="compact">
                 Approvals, orders, and review comments appear here.
@@ -232,22 +262,27 @@ export const OverviewView: React.FC = () => {
           </Panel>
 
           {showSetup && (
-            <Panel title="Finish setup" meta={`${setupDone} of ${setup.length} done`}>
+            <Panel
+              title="Finish setup"
+              meta={`${setupDone} of ${setup.length} done`}
+            >
               <div>
-                {setup.filter((step) => !step.done).map((step) => (
-                  <button
-                    key={step.key}
-                    type="button"
-                    className="item-link"
-                    onClick={() => navigate(step.tab, step.section)}
-                  >
-                    <span className="grow">
-                      <div className="cell-main">{step.label}</div>
-                      <div className="cell-sub trunc">{step.detail}</div>
-                    </span>
-                    <span className="arrow">→</span>
-                  </button>
-                ))}
+                {setup
+                  .filter((step) => !step.done)
+                  .map((step) => (
+                    <button
+                      key={step.key}
+                      type="button"
+                      className="item-link"
+                      onClick={() => navigate(step.tab, step.section)}
+                    >
+                      <span className="grow">
+                        <div className="cell-main">{step.label}</div>
+                        <div className="cell-sub trunc">{step.detail}</div>
+                      </span>
+                      <span className="arrow">→</span>
+                    </button>
+                  ))}
               </div>
             </Panel>
           )}
@@ -260,7 +295,7 @@ export const OverviewView: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
-                onClick={() => navigate('admin', 'audit')}
+                onClick={() => navigate("admin", "audit")}
               >
                 Audit log →
               </button>
@@ -275,15 +310,19 @@ export const OverviewView: React.FC = () => {
                 <table className="tbl">
                   <tbody>
                     {auditLogs.slice(0, 10).map((entry) => {
-                      const actor = entry.actorEmail ?? entry.actor ?? 'system';
+                      const actor = entry.actorEmail ?? entry.actor ?? "system";
                       const target = shortTarget(entry.target);
                       return (
                         <tr key={entry.seq}>
                           <td>
                             <div>{activityLabel(entry.action)}</div>
-                            <div className="cell-sub break" title={entry.target}>
-                              {actor.split('@')[0]}
-                              {target ? ` · ${target}` : ''} · {fmtTime(entry.timestamp)}
+                            <div
+                              className="cell-sub break"
+                              title={entry.target}
+                            >
+                              {actor.split("@")[0]}
+                              {target ? ` · ${target}` : ""} ·{" "}
+                              {fmtTime(entry.timestamp)}
                             </div>
                           </td>
                         </tr>
@@ -312,17 +351,25 @@ export const OverviewView: React.FC = () => {
                     <span className="grow">
                       <div className="cell-main">{b.name}</div>
                       <div className="cell-sub">
-                        {b.widthMm > 0 && b.heightMm > 0 ? `${b.widthMm} × ${b.heightMm} mm · ` : ''}
-                        {b.layerCount}L ·{' '}
-                        {b.revisions[0]?.tag ?? 'no revisions'}
+                        {b.widthMm > 0 && b.heightMm > 0
+                          ? `${b.widthMm} × ${b.heightMm} mm · `
+                          : ""}
+                        {b.layerCount}L ·{" "}
+                        {b.revisions[0]?.tag ?? "no revisions"}
                       </div>
                     </span>
                     <span className="arrow">→</span>
                   </button>
                 ))}
                 {boards.length > 8 && (
-                  <button type="button" className="item-link" onClick={() => navigate('codev')}>
-                    <span className="grow dim">and {boards.length - 8} more</span>
+                  <button
+                    type="button"
+                    className="item-link"
+                    onClick={() => navigate("codev")}
+                  >
+                    <span className="grow dim">
+                      and {boards.length - 8} more
+                    </span>
                     <span className="arrow">All boards →</span>
                   </button>
                 )}
