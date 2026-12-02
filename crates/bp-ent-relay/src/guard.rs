@@ -498,18 +498,27 @@ async fn reconcile_tenant(
             tx.commit().await?;
             continue;
         }
-        let stopped = job.provisioner.stop_vm(tenant, *vm).await;
+        // The machine of a Cloud Hub its person deleted is terminated, as the
+        // delete meant it to be: only stopped, it and its disk would stay in the
+        // cloud account for good, billed and shown nowhere here. Any other
+        // unexpected machine may hold someone's work and is only stopped.
+        let deleted = state.as_deref() == Some("terminated");
+        let stopped = if deleted {
+            job.provisioner.terminate_vm(tenant, *vm).await
+        } else {
+            job.provisioner.stop_vm(tenant, *vm).await
+        };
         tx.commit().await?;
         match stopped {
             Ok(()) => {
                 report.orphans_stopped += 1;
-                tracing::warn!(%tenant, vm_id = %vm, "reconciler stopped a VM the database did not expect to be running");
+                tracing::warn!(%tenant, vm_id = %vm, deleted, "reconciler stopped a VM the database did not expect to be running");
                 if let Ok(mut tx) = job.db.tenant_tx(tenant).await {
                     let _ = audit::append_system(
                         &mut tx,
                         tenant,
                         "relay-reconciler",
-                        "boat_vm.orphan_stopped",
+                        if deleted { "boat_vm.orphan_terminated" } else { "boat_vm.orphan_stopped" },
                         &format!("vm:{vm}"),
                         serde_json::json!({}),
                     )

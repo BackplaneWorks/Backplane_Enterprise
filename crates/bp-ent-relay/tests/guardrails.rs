@@ -230,10 +230,12 @@ async fn billing_gate_minute_cap_enforcement_and_reconciler() {
     let stuck = Uuid::new_v4();
     let vanished = Uuid::new_v4();
     let orphan = Uuid::new_v4();
+    let deleted = Uuid::new_v4();
     for (id, st) in [
         (stuck, "stopping"),
         (vanished, "running"),
         (orphan, "stopped"),
+        (deleted, "terminated"),
     ] {
         sqlx::query(
             "INSERT INTO boat_vms (id, tenant_id, name, state, started_at, last_active_at) \
@@ -253,13 +255,22 @@ async fn billing_gate_minute_cap_enforcement_and_reconciler() {
         let live = live.as_mut().unwrap();
         live.insert((paid, orphan));
         live.insert((paid, stuck));
+        // The machine of a hub that was deleted, still there (a terminate that never reached the provider).
+        live.insert((paid, deleted));
         live.insert((ghost_tenant, ghost_vm));
     }
     let before = sink.records.lock().await.len();
     let report = reconcile_once(&job).await.unwrap();
     assert_eq!(report.stuck_settled, 1, "{report:?}");
     assert_eq!(report.vanished_settled, 1, "{report:?}");
-    assert_eq!(report.orphans_stopped, 2, "{report:?}");
+    assert_eq!(report.orphans_stopped, 3, "{report:?}");
+    {
+        let actions = prov.actions.lock().await;
+        assert!(actions.contains(&(paid, deleted, "terminate")), "a deleted hub's leftover machine is terminated, not kept stopped");
+        assert!(!actions.contains(&(paid, deleted, "stop")));
+        assert!(actions.contains(&(paid, orphan, "stop")) && !actions.contains(&(paid, orphan, "terminate")), "a stopped hub's machine keeps its disk");
+    }
+    assert_eq!(vm_state(&tdb, deleted).await, "terminated");
     assert_eq!(vm_state(&tdb, stuck).await, "stopped");
     assert_eq!(vm_state(&tdb, vanished).await, "stopped");
     assert!(prov.list_running_all().await.unwrap().unwrap().is_empty());
