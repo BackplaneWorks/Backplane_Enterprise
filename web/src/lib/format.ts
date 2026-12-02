@@ -43,3 +43,53 @@ export function humanize(value: string): string {
 export function auditAction(action: string): string {
   return action.replace(/^boat_vm\./, 'vm.').replace(/^boat\./, 'vm.');
 }
+
+const ACTIVITY_NOUNS: Record<string, string> = {
+  boat_vm: 'Cloud Hub',
+  boat: 'Cloud Hub',
+  vm: 'Cloud Hub',
+  auth: 'Sign-in',
+  idp: 'Identity provider',
+  llm: 'LLM',
+  llm_policy: 'LLM policy',
+  kms: 'Encryption',
+  scim: 'SCIM',
+  po: 'Order',
+};
+
+const ACTIVITY_PHRASES: Record<string, string> = {
+  'auth.login': 'Signed in',
+  'auth.logout': 'Signed out',
+  'auth.login_refused': 'Sign-in refused',
+};
+
+/**
+ * An audit action as a sentence for the overview feed: `boat_vm.created` reads
+ * "Cloud Hub created". The audit log itself shows the stored id (`auditAction`).
+ */
+export function activityLabel(action: string): string {
+  const phrase = ACTIVITY_PHRASES[action];
+  if (phrase) return phrase;
+  const dot = action.indexOf('.');
+  if (dot < 0) return sentence(humanize(action));
+  const subject = action.slice(0, dot);
+  const noun = ACTIVITY_NOUNS[subject] ?? sentence(humanize(subject));
+  const rest = humanize(action.slice(dot + 1))
+    .replace(/\./g, ' ')
+    .replace(ACRONYM_RE, (word) => word.toUpperCase());
+  return `${noun} ${rest}`;
+}
+
+const ACRONYM_RE = /\b(eco|dek|kms|po|sso|idp|llm|scim|mcp|zdr|bom|oidc|saml|api|vm)\b/g;
+
+function sentence(value: string): string {
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+/** `vm:c3200538-4bbe-…` -> `c3200538`: long ids are cut to their first group and the kind prefix dropped. */
+export function shortTarget(target: string | null | undefined): string {
+  if (!target) return '';
+  return target.replace(UUID_RE, (id) => id.slice(0, 8)).replace(/^[a-z_]+:/, '');
+}

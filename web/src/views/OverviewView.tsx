@@ -1,8 +1,8 @@
 import React from 'react';
 import { Empty, PageHead, Panel, Stat, Status, type Tone } from '../components/ui';
 import { useSession } from '../context/SessionContext';
-import { auditAction, fmtTime, personName, usd } from '../lib/format';
-import { canAccessTab, hasPermission, roleLabel } from '../lib/rbac';
+import { activityLabel, fmtTime, shortTarget, usd } from '../lib/format';
+import { canAccessTab, hasPermission } from '../lib/rbac';
 import type { AdminSection, NavTab } from '../types/domain';
 
 interface AttentionItem {
@@ -39,9 +39,6 @@ export const OverviewView: React.FC = () => {
     idps,
     mailConnectors,
     bridges,
-    users,
-    keyInfo,
-    llmPolicy,
   } = useSession();
 
   if (!principal) return null;
@@ -50,6 +47,7 @@ export const OverviewView: React.FC = () => {
   const seesParts = canAccessTab(principal, 'librarian');
   const seesOrders = canAccessTab(principal, 'purchasing');
   const seesAudit = hasPermission(principal, 'AuditRead');
+  const seesHubs = canAccessTab(principal, 'workspace');
 
   const released = parts.filter((p) => p.lifecycle === 'Released').length;
   const inReview = parts.filter((p) => p.lifecycle === 'In Review');
@@ -127,10 +125,9 @@ export const OverviewView: React.FC = () => {
         {
           key: 'vm',
           done: boatVms.length > 0,
-          label: 'Enroll a remote VM',
-          detail: 'Managed KiCad workstation',
-          tab: 'admin',
-          section: 'vms',
+          label: 'Start a Cloud Hub',
+          detail: 'A managed machine that keeps working when desktops are off',
+          tab: 'workspace',
         },
         {
           key: 'mail',
@@ -154,14 +151,7 @@ export const OverviewView: React.FC = () => {
 
   return (
     <>
-      <PageHead
-        title={principal.tenantName}
-        sub={
-          <>
-            {personName(principal.displayName, principal.email)} · {roleLabel(principal.role)}
-          </>
-        }
-      />
+      <PageHead title={principal.tenantName} />
 
       <div className="stats">
         <Stat
@@ -195,26 +185,17 @@ export const OverviewView: React.FC = () => {
             onClick={() => navigate('purchasing')}
           />
         )}
-        {isAdmin && (
+        {seesHubs && (
           <Stat
-            label="Pending approvals"
-            value={pending.length}
-            tone={pending.length > 0 ? 'warn' : 'plain'}
-            sub="awaiting sign-off"
-            onClick={() => navigate('admin', 'gates')}
-          />
-        )}
-        {isAdmin && (
-          <Stat
-            label="Remote VMs"
+            label="Cloud Hubs"
             value={
               <>
                 {vmsUp}
                 <small> / {boatVms.length} online</small>
               </>
             }
-            sub={boatVms.length === 0 ? 'none enrolled' : 'connected'}
-            onClick={() => navigate('admin', 'vms')}
+            sub={boatVms.length === 0 ? 'none yet' : undefined}
+            onClick={() => navigate('workspace')}
           />
         )}
       </div>
@@ -251,44 +232,23 @@ export const OverviewView: React.FC = () => {
           </Panel>
 
           {showSetup && (
-            <Panel title="Set up this organization" meta={`${setupDone}/${setup.length}`}>
+            <Panel title="Finish setup" meta={`${setupDone} of ${setup.length} done`}>
               <div>
-                {setup.map((step) => (
+                {setup.filter((step) => !step.done).map((step) => (
                   <button
                     key={step.key}
                     type="button"
                     className="item-link"
                     onClick={() => navigate(step.tab, step.section)}
                   >
-                    <span className={`step-box${step.done ? ' done' : ''}`} aria-hidden="true">
-                      {step.done ? '✓' : ''}
-                    </span>
                     <span className="grow">
-                      <div className={step.done ? 'dim' : 'cell-main'}>{step.label}</div>
+                      <div className="cell-main">{step.label}</div>
                       <div className="cell-sub trunc">{step.detail}</div>
                     </span>
-                    <span className="arrow">{step.done ? 'done' : '→'}</span>
+                    <span className="arrow">→</span>
                   </button>
                 ))}
               </div>
-            </Panel>
-          )}
-
-          {isAdmin && (
-            <Panel title="Organization">
-              <dl className="kv flush">
-                <dt>Members</dt>
-                <dd>{users.length}</dd>
-                <dt>Identity providers</dt>
-                <dd>{idps.length === 0 ? 'none configured' : idps.length}</dd>
-                <dt>LLM policy</dt>
-                <dd className={llmPolicy.zdrRequired ? 'c-ok' : undefined}>
-                  {llmPolicy.zdrRequired ? 'ZDR only' : 'Allowlist'} ·{' '}
-                  {llmPolicy.providers.length} providers
-                </dd>
-                <dt>Encryption key</dt>
-                <dd>{keyInfo.activeVersion > 0 ? `v${keyInfo.activeVersion}` : '—'}</dd>
-              </dl>
             </Panel>
           )}
         </div>
@@ -302,7 +262,7 @@ export const OverviewView: React.FC = () => {
                 className="btn btn-ghost btn-sm"
                 onClick={() => navigate('admin', 'audit')}
               >
-                Open log →
+                Audit log →
               </button>
             }
           >
@@ -313,30 +273,22 @@ export const OverviewView: React.FC = () => {
             ) : (
               <div className="tbl-wrap">
                 <table className="tbl">
-                  <thead>
-                    <tr>
-                      <th className="shrink">Seq</th>
-                      <th>Action</th>
-                      <th>Actor</th>
-                      <th className="r">When</th>
-                    </tr>
-                  </thead>
                   <tbody>
-                    {auditLogs.slice(0, 10).map((entry) => (
-                      <tr key={entry.seq}>
-                        <td className="num faint shrink">#{entry.seq}</td>
-                        <td>
-                          <div className="break">{auditAction(entry.action)}</div>
-                          <div className="cell-sub break">{entry.target}</div>
-                        </td>
-                        <td className="dim">
-                          <div className="clip" title={entry.actorEmail ?? entry.actor ?? 'system'}>
-                            {entry.actorEmail ?? entry.actor ?? 'system'}
-                          </div>
-                        </td>
-                        <td className="r faint nowrap">{fmtTime(entry.timestamp)}</td>
-                      </tr>
-                    ))}
+                    {auditLogs.slice(0, 10).map((entry) => {
+                      const actor = entry.actorEmail ?? entry.actor ?? 'system';
+                      const target = shortTarget(entry.target);
+                      return (
+                        <tr key={entry.seq}>
+                          <td>
+                            <div>{activityLabel(entry.action)}</div>
+                            <div className="cell-sub break" title={entry.target}>
+                              {actor.split('@')[0]}
+                              {target ? ` · ${target}` : ''} · {fmtTime(entry.timestamp)}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
