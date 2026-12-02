@@ -89,7 +89,7 @@ export const AccessSection: React.FC = () => {
       }
     >
       <div className="panel-note">
-        Tokens for the desktop app, remote hubs, mobile app, and scripts.
+        Tokens for the desktop app, Cloud Hubs, mobile app, and scripts.
       </div>
 
       {created && (
@@ -175,7 +175,7 @@ export const AccessSection: React.FC = () => {
         <LoadError text={tokens.error} onRetry={() => void tokens.reload()} />
       ) : list.length === 0 ? (
         !tokens.loading && (
-          <Empty title="No credentials" icon="key" variant="compact">
+          <Empty title="No access tokens" icon="key" variant="compact">
             Create an access token to sign in the desktop app or a script.
           </Empty>
         )

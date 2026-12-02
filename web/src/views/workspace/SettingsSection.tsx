@@ -240,7 +240,8 @@ export const SettingsSection: React.FC = () => {
           title="Snapshot history"
           meta={list.length || undefined}
           actions={
-            !adding && (
+            !adding &&
+            list.length > 0 && (
               <button type="button" className="btn btn-sm" onClick={() => setAdding(true)}>
                 Back up settings
               </button>
@@ -248,7 +249,7 @@ export const SettingsSection: React.FC = () => {
           }
         >
           <div className="panel-note">
-            Automatic backups from the desktop app and remote hubs. Encrypted and private to you.
+            Automatic backups from the desktop app and Cloud Hubs. Encrypted and private to you.
           </div>
 
           {adding && (

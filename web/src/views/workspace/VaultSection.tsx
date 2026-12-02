@@ -439,6 +439,7 @@ export const VaultSection: React.FC = () => {
         meta={org.length || undefined}
         actions={
           canManageOrg &&
+          org.length > 0 &&
           !(adding && scope === 'org') && (
             <button type="button" className="btn btn-sm" onClick={() => openAdd('org')}>
               Add org secret
@@ -464,7 +465,7 @@ export const VaultSection: React.FC = () => {
                 }
               >
                 {canManageOrg
-                  ? 'Store shared API keys and tokens here.'
+                  ? 'API keys and tokens your team shares.'
                   : 'Ask an admin to share secrets with your role.'}
               </Empty>
             )
@@ -475,6 +476,7 @@ export const VaultSection: React.FC = () => {
         title="My secrets"
         meta={mine.length || undefined}
         actions={
+          mine.length > 0 &&
           !(adding && scope === 'user') && (
             <button type="button" className="btn btn-sm" onClick={() => openAdd('user')}>
               Add secret
@@ -499,7 +501,7 @@ export const VaultSection: React.FC = () => {
                   </button>
                 }
               >
-                Store personal API keys and tokens here.
+                API keys and tokens only you can use.
               </Empty>
             )
           : rows(mine)}

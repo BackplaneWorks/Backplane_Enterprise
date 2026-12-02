@@ -199,6 +199,7 @@ export const BotsSection: React.FC = () => {
       meta={list.length || undefined}
       actions={
         canManage &&
+        list.length > 0 &&
         editing === null && (
           <button type="button" className="btn btn-sm" onClick={openNew}>
             Publish bot
@@ -207,7 +208,7 @@ export const BotsSection: React.FC = () => {
       }
     >
       <div className="panel-note">
-        Team agents available in the desktop app and on remote hubs.
+        Team agents available in the desktop app and on Cloud Hubs.
       </div>
 
       {editing !== null && (

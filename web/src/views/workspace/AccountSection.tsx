@@ -66,8 +66,7 @@ export const AccountSection: React.FC = () => {
     <>
       <Panel title="Your data">
         <div className="panel-note">
-          Download a copy of your profile, organisation membership, sign-in credentials (names and dates, never the
-          secrets), settings backup, devices and your own activity.
+          A copy of your profile, membership, settings backup, devices and activity. Secrets are never included.
         </div>
         <div className="panel-body row">
           <button type="button" className="btn btn-sm" disabled={exporting} onClick={() => void handleExport()}>
@@ -78,10 +77,7 @@ export const AccountSection: React.FC = () => {
 
       <Panel title="Delete account">
         <div className="panel-note">
-          Deletes your account, sessions, tokens, devices and settings backup. This cannot be undone. Records your
-          organisation keeps (orders, parts, reviews) stay with the organisation without your name or address. If
-          you are the only member, your workspace is deleted too; cancel any subscription and stop your remote hubs
-          first. If you are the only admin of a team, make someone else an admin first.
+          Removes your account, sessions, tokens, devices and settings backup. This cannot be undone.
         </div>
         {!deleting ? (
           <div className="panel-body row">
@@ -91,6 +87,11 @@ export const AccountSection: React.FC = () => {
           </div>
         ) : (
           <form className="panel-body stack inset-form" onSubmit={(e) => void handleDelete(e)}>
+            <ul className="field-hint" style={{ margin: 0, paddingLeft: 18 }}>
+              <li>Orders, parts and reviews stay with the organisation, without your name or address.</li>
+              <li>Only member: the workspace is deleted too. Cancel the subscription and stop your Cloud Hubs first.</li>
+              <li>Only admin of a team: make someone else an admin first.</li>
+            </ul>
             <label className="field">
               <span className="field-cap">Type {principal.email} to confirm</span>
               <input
