@@ -73,6 +73,31 @@ fn param_val<'a>(call: &'a [(String, String)], key: &str) -> Option<&'a str> {
     call.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
+/// The EC2 Query API names its list parameters in the singular (`BlockDeviceMapping.N`, `TagSpecification.N`), unlike
+/// the SDK shapes. A name it does not know fails the whole launch with `UnknownParameter`, which a fake transport
+/// never shows: the live server answered every Wake with 502 over `BlockDeviceMappings`. The names here were each
+/// accepted by a real `RunInstances` with `DryRun=true`.
+fn assert_run_instances_params_are_ec2_query_names(run: &[(String, String)]) {
+    const KNOWN: &[&str] = &[
+        "Action",
+        "ImageId",
+        "InstanceType",
+        "MinCount",
+        "MaxCount",
+        "ClientToken",
+        "NetworkInterface",
+        "MetadataOptions",
+        "BlockDeviceMapping",
+        "UserData",
+        "TagSpecification",
+        "IamInstanceProfile",
+    ];
+    for (key, _) in run {
+        let head = key.split('.').next().unwrap_or_default();
+        assert!(KNOWN.contains(&head), "RunInstances parameter {key} is not an EC2 Query API name");
+    }
+}
+
 fn describe_xml(items: &[(&str, &str, TenantId, Uuid)], next_token: Option<&str>) -> String {
     let mut instances = String::new();
     for (id, state, tenant, vm) in items {
@@ -187,7 +212,8 @@ async fn ec2_provisioner_launches_hardened_vm_resumes_stopped_and_enforces_tenan
     assert_eq!(param_val(run, "NetworkInterface.1.AssociatePublicIpAddress"), Some("false"));
     assert_eq!(param_val(run, "MetadataOptions.HttpTokens"), Some("required"));
     assert_eq!(param_val(run, "MetadataOptions.HttpPutResponseHopLimit"), Some("1"));
-    assert_eq!(param_val(run, "BlockDeviceMappings.1.Ebs.Encrypted"), Some("true"));
+    assert_eq!(param_val(run, "BlockDeviceMapping.1.Ebs.Encrypted"), Some("true"));
+    assert_run_instances_params_are_ec2_query_names(run);
     assert_eq!(param_val(run, "IamInstanceProfile.Name"), Some("bp-managed-vm-profile"));
 
     let ud_b64 = param_val(run, "UserData").unwrap();
@@ -800,6 +826,6 @@ async fn public_address_is_given_only_when_configured() {
     assert_eq!(param_val(run, "NetworkInterface.1.SecurityGroupId.1"), Some(test_cfg().security_group_id.as_str()));
     assert_eq!(param_val(run, "MetadataOptions.HttpTokens"), Some("required"));
     assert_eq!(param_val(run, "MetadataOptions.HttpPutResponseHopLimit"), Some("1"));
-    assert_eq!(param_val(run, "BlockDeviceMappings.1.Ebs.Encrypted"), Some("true"));
+    assert_eq!(param_val(run, "BlockDeviceMapping.1.Ebs.Encrypted"), Some("true"));
     tdb.cleanup().await;
 }
