@@ -197,7 +197,7 @@ export const AccessSection: React.FC = () => {
                   <td>
                     <div className="cell-main">{t.name || KIND_LABEL[t.kind]}</div>
                     <div className="cell-sub row tight">
-                      <span>{KIND_LABEL[t.kind]}</span>
+                      {t.name && t.name !== KIND_LABEL[t.kind] && <span>{KIND_LABEL[t.kind]}</span>}
                       {t.current && <Status tone="ok">this session</Status>}
                     </div>
                   </td>
@@ -212,12 +212,16 @@ export const AccessSection: React.FC = () => {
                       </span>
                     )}
                   </td>
-                  <td className="mono">{fmtTime(t.lastUsedAt, 'never')}</td>
-                  <td className="mono">{fmtTime(t.expiresAt)}</td>
+                  <td className="mono">
+                    <span className="phone-only">used </span>
+                    {fmtTime(t.lastUsedAt, 'never')}
+                  </td>
+                  <td className="mono">
+                    <span className="phone-only">expires </span>
+                    {fmtTime(t.expiresAt)}
+                  </td>
                   <td className="shrink">
-                    {t.current ? (
-                      <span className="faint">—</span>
-                    ) : confirming === t.id ? (
+                    {t.current ? null : confirming === t.id ? (
                       <div className="row tight nowrap">
                         <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleRevoke(t)}>
                           Revoke now
