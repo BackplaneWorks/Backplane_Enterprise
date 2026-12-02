@@ -110,6 +110,18 @@
   border-top: 1px solid var(--line);
 }
 
+/* On a phone the credential's name takes the line; its state and "Take back" sit beneath. */
+@media (max-width: 560px) {
+  .ws-cred {
+    flex-wrap: wrap;
+    gap: 4px 12px;
+  }
+
+  .ws-cred > :first-child {
+    flex: 1 0 100%;
+  }
+}
+
 /* Cloud Hubs: one hub per row, name and state on the left, what to do next on the right. */
 .ws-hubs {
   margin: 0;

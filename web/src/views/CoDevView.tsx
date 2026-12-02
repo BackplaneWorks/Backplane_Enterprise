@@ -412,8 +412,8 @@ export const CoDevView: React.FC = () => {
           value={kicadTarget}
           onChange={(e) => setKicadTarget(e.target.value as 'local' | 'boat_vm')}
         >
-          <option value="boat_vm">Remote VM</option>
-          <option value="local">Local KiCad</option>
+          <option value="boat_vm">On Cloud Hub</option>
+          <option value="local">On this computer</option>
         </select>
 
         <a className="btn btn-primary" href={deepLink}>

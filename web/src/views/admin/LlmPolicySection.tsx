@@ -145,51 +145,52 @@ export const LlmPolicySection: React.FC = () => {
 
   return (
     <>
-      <Panel
-        title="Routing policy"
-        actions={
-          <button
-            type="button"
-            role="switch"
-            aria-checked={llmPolicy.zdrRequired}
-            className="switch"
-            disabled={busy}
-            onClick={toggleZdrRequired}
-          >
-            {llmPolicy.zdrRequired ? 'ZDR-Only Enforced: ON' : 'ZDR-Only Enforced: OFF'}
-          </button>
-        }
-      >
-        <div className="panel-note">
-          Restrict agents to providers with a zero-data-retention contract.
-        </div>
+      <Panel title="Routing policy">
         <dl className="kv flush wide">
           <dt>Zero data retention</dt>
-          <dd className={llmPolicy.zdrRequired ? 'c-ok' : undefined}>
-            {llmPolicy.zdrRequired ? 'required for every request' : 'not required'}
-            <span className="dim">
-              {' '}
-              · {zdrProviders} of {llmPolicy.providers.length} providers marked ZDR
-            </span>
-          </dd>
-          <dt>External MCP servers</dt>
           <dd className="between">
-            <span>{llmPolicy.allowExternalMcp ? 'allowed without approval' : 'need a second person’s approval'}</span>
+            <span>
+              {llmPolicy.zdrRequired ? 'only providers with a ZDR contract are used' : 'any allowed provider is used'}
+              <span className="dim">
+                {' '}
+                · {zdrProviders} of {llmPolicy.providers.length} providers marked ZDR
+              </span>
+            </span>
             <button
               type="button"
-              className="btn btn-ghost btn-sm"
+              role="switch"
+              aria-checked={llmPolicy.zdrRequired}
+              className="switch sm"
               disabled={busy}
-              onClick={() =>
-                void save(
-                  { ...llmPolicy, allowExternalMcp: !llmPolicy.allowExternalMcp },
-                  'admin.llm_policy.external_mcp',
-                  String(!llmPolicy.allowExternalMcp),
-                )
-              }
+              onClick={toggleZdrRequired}
             >
-              {llmPolicy.allowExternalMcp ? 'Require approval' : 'Allow without approval'}
+              {llmPolicy.zdrRequired ? 'ZDR-Only Enforced: ON' : 'ZDR-Only Enforced: OFF'}
             </button>
           </dd>
+          {/* Admin › Approvals holds this setting (its external MCP gate). The row is here only to undo an older
+              policy that lets servers through without asking. */}
+          {llmPolicy.allowExternalMcp && (
+            <>
+            <dt>External MCP servers</dt>
+            <dd className="between">
+              <span>allowed without approval</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() =>
+                  void save(
+                    { ...llmPolicy, allowExternalMcp: false },
+                    'admin.llm_policy.external_mcp',
+                    'false',
+                  )
+                }
+              >
+                Require approval
+              </button>
+            </dd>
+            </>
+          )}
           <dt>Monthly budget</dt>
           <dd>
             {editingBudget ? (
@@ -218,7 +219,7 @@ export const LlmPolicySection: React.FC = () => {
                 </span>
                 <button
                   type="button"
-                  className="btn btn-ghost btn-sm"
+                  className="btn btn-sm"
                   onClick={() => {
                     setBudget(llmPolicy.monthlyBudgetCents !== null ? (llmPolicy.monthlyBudgetCents / 100).toString() : '');
                     setEditingBudget(true);
@@ -244,7 +245,7 @@ export const LlmPolicySection: React.FC = () => {
                 <tr>
                   <th>Provider</th>
                   <th>Allowed models</th>
-                  <th className="r">Retention</th>
+                  <th className="r">Data retention</th>
                 </tr>
               </thead>
               <tbody>
@@ -275,11 +276,7 @@ export const LlmPolicySection: React.FC = () => {
                       </td>
                       <td className="r shrink">
                         <span className="row tight nowrap end">
-                          {blocked ? (
-                            <Status tone="bad">blocked by ZDR-only</Status>
-                          ) : (
-                            <Status tone={prov.zdr ? 'ok' : 'idle'}>{prov.zdr ? 'ZDR contract' : 'standard'}</Status>
-                          )}
+                          {blocked && <Status tone="bad">blocked by ZDR-only</Status>}
                           <button
                             type="button"
                             role="switch"
@@ -289,7 +286,7 @@ export const LlmPolicySection: React.FC = () => {
                             disabled={busy}
                             onClick={() => toggleProviderZdr(prov)}
                           >
-                            ZDR
+                            ZDR contract
                           </button>
                         </span>
                       </td>

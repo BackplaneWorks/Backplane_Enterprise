@@ -305,7 +305,25 @@ function assertNoCredentials(doc: unknown, path: string[] = []): void {
   }
 }
 
-const vmCredentials = new Map<string, VmCredential[]>();
+// The demo admin's own Cloud Hub starts with two vault secrets given: one arrived, one on its way.
+const vmCredentials = new Map<string, VmCredential[]>([
+  [
+    'vm-hub-03',
+    state.secrets
+      .filter((s) => s.scope === 'org')
+      .slice(0, 2)
+      .map((s, i) => ({
+        secretId: s.id,
+        name: s.name,
+        scope: s.scope,
+        envName: s.name.toUpperCase().replace(/[^A-Z0-9_]/g, '_'),
+        version: s.version,
+        grantedAt: '2026-11-22T09:10:00Z',
+        status: i === 0 ? ('delivered' as const) : ('pending' as const),
+        ...(i === 0 ? { syncedVersion: s.version, syncedAt: '2026-11-22T09:11:00Z' } : {}),
+      })),
+  ],
+]);
 
 export const sandboxWorkspaceApi: WorkspaceApi = {
   // Settings sync

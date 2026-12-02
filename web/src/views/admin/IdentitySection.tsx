@@ -1,28 +1,35 @@
-import React, { useState } from 'react';
-import { apiRequest } from '../../api/client';
-import { api } from '../../api/endpoints';
-import { Empty, Panel, Status } from '../../components/ui';
-import { useSession } from '../../context/SessionContext';
-import { fmtTime, personName } from '../../lib/format';
-import { CredentialsPanel } from './CredentialsPanel';
-import type { IdpConfig, IdpProviderKind, NewIdpRequest, OrgUser, Role } from '../../types/domain';
+import React, { useState } from "react";
+import { apiRequest } from "../../api/client";
+import { api } from "../../api/endpoints";
+import { Empty, Panel, Status } from "../../components/ui";
+import { useSession } from "../../context/SessionContext";
+import { fmtTime, personName } from "../../lib/format";
+import { CredentialsPanel } from "./CredentialsPanel";
+import type {
+  IdpConfig,
+  IdpProviderKind,
+  NewIdpRequest,
+  OrgUser,
+  Role,
+} from "../../types/domain";
 
 const IDP_LABEL: Record<IdpProviderKind, string> = {
-  google: 'Google Workspace',
-  microsoft: 'Microsoft Entra ID',
-  oidc: 'OpenID Connect',
-  saml: 'SAML 2.0',
+  google: "Google Workspace",
+  microsoft: "Microsoft Entra ID",
+  oidc: "OpenID Connect",
+  saml: "SAML 2.0",
 };
 
 const ROLE_OPTIONS: Array<[Role, string]> = [
-  ['org_admin', 'Org Admin'],
-  ['engineer', 'Engineer'],
-  ['librarian', 'Librarian'],
-  ['purchasing', 'Purchasing'],
-  ['external_reviewer', 'External Reviewer'],
+  ["org_admin", "Org Admin"],
+  ["engineer", "Engineer"],
+  ["librarian", "Librarian"],
+  ["purchasing", "Purchasing"],
+  ["external_reviewer", "External Reviewer"],
 ];
 
-const message = (err: unknown, fallback: string) => (err instanceof Error ? err.message : fallback);
+const message = (err: unknown, fallback: string) =>
+  err instanceof Error ? err.message : fallback;
 
 const splitDomains = (raw: string) =>
   raw
@@ -32,13 +39,22 @@ const splitDomains = (raw: string) =>
 
 /** Admin → SSO & RBAC: identity providers and the member list, with the flows that change them. */
 export const IdentitySection: React.FC = () => {
-  const { principal, sandboxMode, users, setUsers, idps, setIdps, notify, recordAudit } = useSession();
+  const {
+    principal,
+    sandboxMode,
+    users,
+    setUsers,
+    idps,
+    setIdps,
+    notify,
+    recordAudit,
+  } = useSession();
 
   // ---- members -----------------------------------------------------------
   const [inviting, setInviting] = useState(false);
-  const [inviteEmail, setInviteEmail] = useState('');
-  const [inviteName, setInviteName] = useState('');
-  const [inviteRole, setInviteRole] = useState<Role>('engineer');
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteName, setInviteName] = useState("");
+  const [inviteRole, setInviteRole] = useState<Role>("engineer");
   const [busy, setBusy] = useState(false);
   // Removing a member or a provider asks once more, in the row itself.
   const [confirming, setConfirming] = useState<string | null>(null);
@@ -55,24 +71,39 @@ export const IdentitySection: React.FC = () => {
           email,
           displayName: inviteName.trim(),
           role: inviteRole,
-          status: 'invited',
+          status: "invited",
           lastLoginAt: null,
         };
         setUsers((prev) => [...prev, created]);
-        recordAudit('user.invited', created.email);
-        notify('success', `${created.email} invited.`);
+        recordAudit("user.invited", created.email);
+        notify("success", `${created.email} invited.`);
       } else {
         // A single-use, 7-day link is e-mailed; the member is pre-provisioned
         // so org SSO with the same address works too.
-        const inv = await apiRequest<{ userId: string; email: string; acceptUrl: string; emailSent: boolean }>('/v1/admin/invitations', {
-          method: 'POST',
+        const inv = await apiRequest<{
+          userId: string;
+          email: string;
+          acceptUrl: string;
+          emailSent: boolean;
+        }>("/v1/admin/invitations", {
+          method: "POST",
           body: { email, role: inviteRole },
         });
-        const created: OrgUser = { id: inv.userId, email: inv.email, displayName: '', role: inviteRole, status: 'invited', lastLoginAt: null };
-        setUsers((prev) => [...prev.filter((u) => u.id !== created.id), created]);
-        recordAudit('invitation.created', inv.email);
+        const created: OrgUser = {
+          id: inv.userId,
+          email: inv.email,
+          displayName: "",
+          role: inviteRole,
+          status: "invited",
+          lastLoginAt: null,
+        };
+        setUsers((prev) => [
+          ...prev.filter((u) => u.id !== created.id),
+          created,
+        ]);
+        recordAudit("invitation.created", inv.email);
         if (inv.emailSent) {
-          notify('success', `Invitation e-mailed to ${inv.email}.`);
+          notify("success", `Invitation e-mailed to ${inv.email}.`);
         } else {
           let copied = false;
           try {
@@ -82,18 +113,18 @@ export const IdentitySection: React.FC = () => {
             copied = false;
           }
           notify(
-            'success',
+            "success",
             copied
               ? `Invitation created for ${inv.email}; e-mail is not set up, so the link was copied to your clipboard.`
               : `Invitation created for ${inv.email}; e-mail is not set up. Share this link: ${inv.acceptUrl}`,
           );
         }
       }
-      setInviteEmail('');
-      setInviteName('');
+      setInviteEmail("");
+      setInviteName("");
       setInviting(false);
     } catch (err) {
-      notify('error', message(err, 'Could not invite the member'));
+      notify("error", message(err, "Could not invite the member"));
     } finally {
       setBusy(false);
     }
@@ -101,28 +132,43 @@ export const IdentitySection: React.FC = () => {
 
   const handleRoleChange = async (userId: string, role: Role) => {
     try {
-      const updated = sandboxMode ? null : await api.updateUserRole(userId, role);
-      setUsers((prev) => prev.map((u) => (u.id === userId ? { ...u, ...(updated ?? {}), role } : u)));
-      recordAudit('user.role_changed', `${userId} -> ${role}`);
-      notify('success', 'Role updated. The member’s API tokens were revoked.');
+      const updated = sandboxMode
+        ? null
+        : await api.updateUserRole(userId, role);
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === userId ? { ...u, ...(updated ?? {}), role } : u,
+        ),
+      );
+      recordAudit("user.role_changed", `${userId} -> ${role}`);
+      notify("success", "Role updated. The member’s API tokens were revoked.");
     } catch (err) {
-      notify('error', message(err, 'Could not change the role'));
+      notify("error", message(err, "Could not change the role"));
     }
   };
 
-  const handleStatus = async (user: OrgUser, status: 'active' | 'suspended') => {
+  const handleStatus = async (
+    user: OrgUser,
+    status: "active" | "suspended",
+  ) => {
     try {
-      const updated = sandboxMode ? null : await api.setUserStatus(user.id, status);
-      setUsers((prev) => prev.map((u) => (u.id === user.id ? { ...u, ...(updated ?? {}), status } : u)));
-      recordAudit('user.status_changed', `${user.email} -> ${status}`);
+      const updated = sandboxMode
+        ? null
+        : await api.setUserStatus(user.id, status);
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === user.id ? { ...u, ...(updated ?? {}), status } : u,
+        ),
+      );
+      recordAudit("user.status_changed", `${user.email} -> ${status}`);
       notify(
-        'success',
-        status === 'suspended'
+        "success",
+        status === "suspended"
           ? `${user.email} suspended. Their sessions and tokens are revoked.`
           : `${user.email} reactivated.`,
       );
     } catch (err) {
-      notify('error', message(err, 'Could not change the member’s status'));
+      notify("error", message(err, "Could not change the member’s status"));
     }
   };
 
@@ -130,10 +176,10 @@ export const IdentitySection: React.FC = () => {
     try {
       if (!sandboxMode) await api.deleteUser(user.id);
       setUsers((prev) => prev.filter((u) => u.id !== user.id));
-      recordAudit('user.deleted', user.email);
-      notify('success', `${user.email} removed from the organization.`);
+      recordAudit("user.deleted", user.email);
+      notify("success", `${user.email} removed from the organization.`);
     } catch (err) {
-      notify('error', message(err, 'Could not remove the member'));
+      notify("error", message(err, "Could not remove the member"));
     } finally {
       setConfirming(null);
     }
@@ -141,31 +187,31 @@ export const IdentitySection: React.FC = () => {
 
   // ---- identity providers --------------------------------------------------
   const [addingIdp, setAddingIdp] = useState(false);
-  const [kind, setKind] = useState<IdpProviderKind>('google');
-  const [idpName, setIdpName] = useState('');
-  const [directoryId, setDirectoryId] = useState('');
-  const [issuer, setIssuer] = useState('');
-  const [clientId, setClientId] = useState('');
-  const [clientSecret, setClientSecret] = useState('');
-  const [domains, setDomains] = useState('');
-  const [samlEntityId, setSamlEntityId] = useState('');
-  const [samlSsoUrl, setSamlSsoUrl] = useState('');
-  const [samlCert, setSamlCert] = useState('');
+  const [kind, setKind] = useState<IdpProviderKind>("google");
+  const [idpName, setIdpName] = useState("");
+  const [directoryId, setDirectoryId] = useState("");
+  const [issuer, setIssuer] = useState("");
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+  const [domains, setDomains] = useState("");
+  const [samlEntityId, setSamlEntityId] = useState("");
+  const [samlSsoUrl, setSamlSsoUrl] = useState("");
+  const [samlCert, setSamlCert] = useState("");
   const [autoProvision, setAutoProvision] = useState(false);
-  const [defaultRole, setDefaultRole] = useState<Role>('engineer');
+  const [defaultRole, setDefaultRole] = useState<Role>("engineer");
 
   const resetIdpForm = () => {
-    setIdpName('');
-    setDirectoryId('');
-    setIssuer('');
-    setClientId('');
-    setClientSecret('');
-    setDomains('');
-    setSamlEntityId('');
-    setSamlSsoUrl('');
-    setSamlCert('');
+    setIdpName("");
+    setDirectoryId("");
+    setIssuer("");
+    setClientId("");
+    setClientSecret("");
+    setDomains("");
+    setSamlEntityId("");
+    setSamlSsoUrl("");
+    setSamlCert("");
     setAutoProvision(false);
-    setDefaultRole('engineer');
+    setDefaultRole("engineer");
   };
 
   const handleAddIdp = async (e: React.FormEvent) => {
@@ -179,9 +225,10 @@ export const IdentitySection: React.FC = () => {
       autoProvision,
       defaultRole,
     };
-    if (kind === 'google' || kind === 'microsoft') req.directoryId = directoryId.trim();
-    if (kind === 'oidc') req.issuer = issuer.trim();
-    if (kind !== 'saml') {
+    if (kind === "google" || kind === "microsoft")
+      req.directoryId = directoryId.trim();
+    if (kind === "oidc") req.issuer = issuer.trim();
+    if (kind !== "saml") {
       req.clientId = clientId.trim();
       req.clientSecret = clientSecret;
     } else {
@@ -196,21 +243,26 @@ export const IdentitySection: React.FC = () => {
             id: `idp-${Date.now().toString(36)}`,
             provider: kind,
             displayName: req.displayName,
-            domain: allowedDomains[0] ?? (kind === 'google' ? req.directoryId ?? '' : ''),
+            domain:
+              allowedDomains[0] ??
+              (kind === "google" ? (req.directoryId ?? "") : ""),
             enabled: true,
             enforcedSso: true,
           }
         : await api.createIdp(req);
       setIdps((prev) => [...prev, created]);
-      recordAudit('idp.created', created.displayName ?? created.provider);
-      notify('success', `${created.displayName ?? IDP_LABEL[kind]} added. Members can sign in with it now.`);
+      recordAudit("idp.created", created.displayName ?? created.provider);
+      notify(
+        "success",
+        `${created.displayName ?? IDP_LABEL[kind]} added. Members can sign in with it now.`,
+      );
       resetIdpForm();
       setAddingIdp(false);
     } catch (err) {
-      notify('error', message(err, 'Could not add the identity provider'));
+      notify("error", message(err, "Could not add the identity provider"));
     } finally {
       // The secret never outlives the request in page state.
-      setClientSecret('');
+      setClientSecret("");
       setBusy(false);
     }
   };
@@ -219,27 +271,37 @@ export const IdentitySection: React.FC = () => {
     try {
       if (!sandboxMode) await api.deleteIdp(idp.id);
       setIdps((prev) => prev.filter((i) => i.id !== idp.id));
-      recordAudit('idp.deleted', idp.displayName ?? idp.provider);
-      notify('success', `${idp.displayName ?? IDP_LABEL[idp.provider]} removed.`);
+      recordAudit("idp.deleted", idp.displayName ?? idp.provider);
+      notify(
+        "success",
+        `${idp.displayName ?? IDP_LABEL[idp.provider]} removed.`,
+      );
     } catch (err) {
-      notify('error', message(err, 'Could not remove the identity provider'));
+      notify("error", message(err, "Could not remove the identity provider"));
     } finally {
       setConfirming(null);
     }
   };
 
-  const roleSelect = (value: Role, onChange: (r: Role) => void, label: string, admin = true) => (
+  const roleSelect = (
+    value: Role,
+    onChange: (r: Role) => void,
+    label: string,
+    admin = true,
+  ) => (
     <select
       aria-label={label}
       className="select auto"
       value={value}
       onChange={(e) => onChange(e.target.value as Role)}
     >
-      {ROLE_OPTIONS.filter(([id]) => admin || id !== 'org_admin').map(([id, text]) => (
-        <option key={id} value={id}>
-          {text}
-        </option>
-      ))}
+      {ROLE_OPTIONS.filter(([id]) => admin || id !== "org_admin").map(
+        ([id, text]) => (
+          <option key={id} value={id}>
+            {text}
+          </option>
+        ),
+      )}
     </select>
   );
 
@@ -250,14 +312,21 @@ export const IdentitySection: React.FC = () => {
         meta={idps.length || undefined}
         actions={
           !addingIdp && (
-            <button type="button" className="btn btn-sm" onClick={() => setAddingIdp(true)}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setAddingIdp(true)}
+            >
               Add provider
             </button>
           )
         }
       >
         {addingIdp && (
-          <form className="panel-body stack inset-form" onSubmit={(e) => void handleAddIdp(e)}>
+          <form
+            className="panel-body stack inset-form"
+            onSubmit={(e) => void handleAddIdp(e)}
+          >
             <div className="form-grid three">
               <label className="field">
                 <span className="field-cap">Protocol</span>
@@ -283,21 +352,27 @@ export const IdentitySection: React.FC = () => {
                   onChange={(e) => setIdpName(e.target.value)}
                 />
               </label>
-              {(kind === 'google' || kind === 'microsoft') && (
+              {(kind === "google" || kind === "microsoft") && (
                 <label className="field">
                   <span className="field-cap">
-                    {kind === 'google' ? 'Workspace domain *' : 'Entra tenant ID *'}
+                    {kind === "google"
+                      ? "Workspace domain *"
+                      : "Entra tenant ID *"}
                   </span>
                   <input
                     className="input mono"
                     required
-                    placeholder={kind === 'google' ? 'example.com' : '00000000-0000-0000-0000-000000000000'}
+                    placeholder={
+                      kind === "google"
+                        ? "example.com"
+                        : "00000000-0000-0000-0000-000000000000"
+                    }
                     value={directoryId}
                     onChange={(e) => setDirectoryId(e.target.value)}
                   />
                 </label>
               )}
-              {kind === 'oidc' && (
+              {kind === "oidc" && (
                 <label className="field">
                   <span className="field-cap">Issuer URL *</span>
                   <input
@@ -310,7 +385,7 @@ export const IdentitySection: React.FC = () => {
                   />
                 </label>
               )}
-              {kind === 'saml' && (
+              {kind === "saml" && (
                 <label className="field">
                   <span className="field-cap">IdP entity ID *</span>
                   <input
@@ -323,7 +398,7 @@ export const IdentitySection: React.FC = () => {
               )}
             </div>
 
-            {kind !== 'saml' ? (
+            {kind !== "saml" ? (
               <div className="form-grid two">
                 <label className="field">
                   <span className="field-cap">Client ID *</span>
@@ -345,7 +420,9 @@ export const IdentitySection: React.FC = () => {
                     value={clientSecret}
                     onChange={(e) => setClientSecret(e.target.value)}
                   />
-                  <span className="field-hint">Encrypted at rest, never shown again.</span>
+                  <span className="field-hint">
+                    Encrypted at rest, never shown again.
+                  </span>
                 </label>
               </div>
             ) : (
@@ -362,7 +439,9 @@ export const IdentitySection: React.FC = () => {
                   />
                 </label>
                 <label className="field">
-                  <span className="field-cap">IdP signing certificate (PEM) *</span>
+                  <span className="field-cap">
+                    IdP signing certificate (PEM) *
+                  </span>
                   <textarea
                     className="textarea mono"
                     required
@@ -378,24 +457,27 @@ export const IdentitySection: React.FC = () => {
             <div className="form-grid three">
               <label className="field span-2">
                 <span className="field-cap">
-                  Allowed e-mail domains{kind === 'oidc' || kind === 'saml' ? ' *' : ''}
+                  Allowed e-mail domains
+                  {kind === "oidc" || kind === "saml" ? " *" : ""}
                 </span>
                 <input
                   className="input mono"
-                  required={kind === 'oidc' || kind === 'saml'}
+                  required={kind === "oidc" || kind === "saml"}
                   placeholder="example.com, example.org"
                   value={domains}
                   onChange={(e) => setDomains(e.target.value)}
                 />
-                <span className="field-hint">Only these domains can sign in.</span>
+                <span className="field-hint">
+                  Only these domains can sign in.
+                </span>
               </label>
               <label className="field">
                 <span className="field-cap">New members</span>
                 <select
                   className="select"
                   aria-label="New members"
-                  value={autoProvision ? 'auto' : 'invite'}
-                  onChange={(e) => setAutoProvision(e.target.value === 'auto')}
+                  value={autoProvision ? "auto" : "invite"}
+                  onChange={(e) => setAutoProvision(e.target.value === "auto")}
                 >
                   <option value="invite">Invited only</option>
                   <option value="auto">Join on first sign-in</option>
@@ -404,13 +486,19 @@ export const IdentitySection: React.FC = () => {
             </div>
             {autoProvision && (
               <label className="field">
-                <span className="field-cap">Role for members who join on first sign-in</span>
-                {roleSelect(defaultRole, setDefaultRole, 'Default role', false)}
+                <span className="field-cap">
+                  Role for members who join on first sign-in
+                </span>
+                {roleSelect(defaultRole, setDefaultRole, "Default role", false)}
               </label>
             )}
 
             <div className="row">
-              <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
+              <button
+                type="submit"
+                className="btn btn-primary btn-sm"
+                disabled={busy}
+              >
                 Add provider
               </button>
               <button
@@ -434,7 +522,11 @@ export const IdentitySection: React.FC = () => {
               icon="people"
               variant="compact"
               actions={
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => setAddingIdp(true)}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => setAddingIdp(true)}
+                >
                   Add provider
                 </button>
               }
@@ -449,7 +541,9 @@ export const IdentitySection: React.FC = () => {
                 <tr>
                   <th>Provider</th>
                   <th>Domain</th>
-                  <th>Redirect URI to register</th>
+                  {idps.some((i) => i.redirectUri) && (
+                    <th>Redirect URI to register</th>
+                  )}
                   <th>State</th>
                   <th className="r">
                     <span className="sr-only">Actions</span>
@@ -458,26 +552,48 @@ export const IdentitySection: React.FC = () => {
               </thead>
               <tbody>
                 {idps.map((idp) => (
-                  <tr key={idp.id} className={idp.enabled ? '' : 'off'}>
+                  <tr key={idp.id} className={idp.enabled ? "" : "off"}>
                     <td>
-                      <div className="cell-main">{idp.displayName ?? IDP_LABEL[idp.provider] ?? idp.provider}</div>
+                      <div className="cell-main">
+                        {idp.displayName ??
+                          IDP_LABEL[idp.provider] ??
+                          idp.provider}
+                      </div>
                       <div className="cell-sub">
                         {idp.provider}
-                        {idp.autoProvision ? ' · joins on first sign-in' : ' · invited members only'}
+                        {idp.autoProvision
+                          ? " · joins on first sign-in"
+                          : " · invited members only"}
                       </div>
                     </td>
-                    <td className="break">{idp.domain || <span className="faint">any</span>}</td>
-                    <td className="mono sm break">{idp.redirectUri ?? <span className="faint">—</span>}</td>
+                    <td className="break">
+                      {idp.domain || <span className="faint">any</span>}
+                    </td>
+                    {idps.some((i) => i.redirectUri) && (
+                      <td className="mono sm break">
+                        {idp.redirectUri ?? <span className="faint">—</span>}
+                      </td>
+                    )}
                     <td>
-                      <Status tone={idp.enabled ? 'ok' : 'idle'}>{idp.enabled ? 'enabled' : 'disabled'}</Status>
+                      <Status tone={idp.enabled ? "ok" : "idle"}>
+                        {idp.enabled ? "enabled" : "disabled"}
+                      </Status>
                     </td>
                     <td className="r shrink">
                       {confirming === idp.id ? (
                         <span className="row tight nowrap end">
-                          <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleRemoveIdp(idp)}>
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            onClick={() => void handleRemoveIdp(idp)}
+                          >
                             Remove provider
                           </button>
-                          <button type="button" className="btn btn-sm" onClick={() => setConfirming(null)}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setConfirming(null)}
+                          >
                             Keep
                           </button>
                         </span>
@@ -505,14 +621,21 @@ export const IdentitySection: React.FC = () => {
         meta={users.length || undefined}
         actions={
           !inviting && (
-            <button type="button" className="btn btn-sm" onClick={() => setInviting(true)}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setInviting(true)}
+            >
               Invite member
             </button>
           )
         }
       >
         {inviting && (
-          <form className="panel-body stack inset-form" onSubmit={(e) => void handleInvite(e)}>
+          <form
+            className="panel-body stack inset-form"
+            onSubmit={(e) => void handleInvite(e)}
+          >
             <div className="form-grid three">
               <label className="field">
                 <span className="field-cap">Work e-mail *</span>
@@ -537,14 +660,22 @@ export const IdentitySection: React.FC = () => {
               </label>
               <label className="field">
                 <span className="field-cap">Role</span>
-                {roleSelect(inviteRole, setInviteRole, 'Invite role')}
+                {roleSelect(inviteRole, setInviteRole, "Invite role")}
               </label>
             </div>
             <div className="row">
-              <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !inviteEmail.trim()}>
+              <button
+                type="submit"
+                className="btn btn-primary btn-sm"
+                disabled={busy || !inviteEmail.trim()}
+              >
                 Send invite
               </button>
-              <button type="button" className="btn btn-sm" onClick={() => setInviting(false)}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setInviting(false)}
+              >
                 Cancel
               </button>
               <span className="field-hint">
@@ -578,7 +709,10 @@ export const IdentitySection: React.FC = () => {
                 {users.map((u) => {
                   const self = u.id === principal?.userId;
                   return (
-                    <tr key={u.id} className={u.status === 'suspended' ? 'off' : ''}>
+                    <tr
+                      key={u.id}
+                      className={u.status === "suspended" ? "off" : ""}
+                    >
                       <td>
                         <div className="cell-main">
                           {personName(u.displayName, u.email)}
@@ -587,35 +721,67 @@ export const IdentitySection: React.FC = () => {
                         <div className="cell-sub break">{u.email}</div>
                       </td>
                       <td>
-                        <Status tone={u.status === 'active' ? 'ok' : u.status === 'invited' ? 'accent' : 'bad'}>
+                        <Status
+                          tone={
+                            u.status === "active"
+                              ? "ok"
+                              : u.status === "invited"
+                                ? "accent"
+                                : "bad"
+                          }
+                        >
                           {u.status}
                         </Status>
                       </td>
-                      <td className="faint nowrap">{fmtTime(u.lastLoginAt, 'never')}</td>
+                      <td className="faint nowrap">
+                        {fmtTime(u.lastLoginAt, "never")}
+                      </td>
                       <td className="shrink">
-                        {roleSelect(u.role, (role) => void handleRoleChange(u.id, role), `Role for ${u.email}`)}
+                        {roleSelect(
+                          u.role,
+                          (role) => void handleRoleChange(u.id, role),
+                          `Role for ${u.email}`,
+                        )}
                       </td>
                       <td className="r shrink">
                         {self ? (
                           <span className="faint sm">—</span>
                         ) : confirming === u.id ? (
                           <span className="row tight nowrap end">
-                            <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleRemoveUser(u)}>
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              onClick={() => void handleRemoveUser(u)}
+                            >
                               Remove member
                             </button>
-                            <button type="button" className="btn btn-sm" onClick={() => setConfirming(null)}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => setConfirming(null)}
+                            >
                               Keep
                             </button>
                           </span>
                         ) : (
                           <span className="row tight nowrap end">
-                            {u.status === 'suspended' ? (
-                              <button type="button" className="btn btn-ghost btn-sm" onClick={() => void handleStatus(u, 'active')}>
+                            {u.status === "suspended" ? (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => void handleStatus(u, "active")}
+                              >
                                 Reactivate
                               </button>
                             ) : (
-                              u.status === 'active' && (
-                                <button type="button" className="btn btn-ghost btn-sm" onClick={() => void handleStatus(u, 'suspended')}>
+                              u.status === "active" && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  onClick={() =>
+                                    void handleStatus(u, "suspended")
+                                  }
+                                >
                                   Suspend
                                 </button>
                               )

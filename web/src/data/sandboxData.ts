@@ -565,6 +565,18 @@ export const INITIAL_ORDER_EMAILS: OrderEmailEvent[] = [
 
 export const INITIAL_BOAT_VMS: BoatVm[] = [
   {
+    id: 'vm-hub-03',
+    name: 'vm-maya-us-east',
+    assignedUserEmail: 'maya.chen@aeroworks.example',
+    region: 'us-east-1',
+    kicadVersion: '10.99.0-bp.13.5',
+    tunnelState: 'connected_mtls',
+    certExpiresAt: '2026-11-24 16:00 UTC',
+    idleMinutes: 0,
+    meteredHoursMonth: 311.0,
+    alwaysOn: true,
+  },
+  {
     id: 'vm-hub-01',
     name: 'vm-liam-us-east',
     assignedUserEmail: 'liam.ortiz@aeroworks.example',
