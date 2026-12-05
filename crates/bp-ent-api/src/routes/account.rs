@@ -310,7 +310,8 @@ pub async fn delete_account(tx: &mut Tx, p: &Principal) -> Result<(Outcome, bool
             sqlx::query("RELEASE SAVEPOINT bp_delete_user").execute(&mut **tx).await?;
             Outcome::Deleted
         }
-        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23503") => {
+        // PostgreSQL 18 reports ON DELETE RESTRICT separately from other foreign key violations.
+        Err(sqlx::Error::Database(e)) if matches!(e.code().as_deref(), Some("23001" | "23503")) => {
             sqlx::query("ROLLBACK TO SAVEPOINT bp_delete_user").execute(&mut **tx).await?;
             sqlx::query(
                 "UPDATE users SET status = 'deleted', deleted_at = now(), email = 'deleted-' || id::text || '@deleted.invalid', name = '', \
