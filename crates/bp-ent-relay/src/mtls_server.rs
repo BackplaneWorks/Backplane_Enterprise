@@ -340,6 +340,61 @@ impl ReadinessGate {
         Ok(st.cursor_ready_secs)
     }
 
+    /// Synchronize a DB-minted `attempt_nonce` into the live readiness gate so
+    /// in-memory validation and `WorkspaceCreditLedger` use the exact same nonce.
+    pub fn register_minted_attempt_nonce(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        generation: i64,
+        expected_manifest_rev: i64,
+        cert_serial: &str,
+        attempt_nonce: Uuid,
+    ) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let st = map.entry((tenant_id, vm_id)).or_default();
+        if let Some(prev) = st.active_attempt_nonce.take() {
+            st.invalidated_nonces.insert(prev);
+        }
+        st.generation = generation.max(1);
+        st.expected_manifest_rev = expected_manifest_rev.max(0);
+        st.active_attempt_nonce = Some(attempt_nonce);
+        st.active_cert_serial = Some(cert_serial.to_string());
+        st.receipt_accepted = false;
+        if st.phase != ReadinessPhase::ResumeFallback {
+            st.phase = ReadinessPhase::Hydrating;
+        }
+    }
+
+    /// Invalidate the active session on disconnect regardless of which nonce was
+    /// active, pausing paid metering immediately. Returns `(generation, cursor_ready_secs)`.
+    pub fn invalidate_session(&self, tenant_id: TenantId, vm_id: Uuid) -> Option<(i64, i64)> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let st = map.get_mut(&(tenant_id, vm_id))?;
+        if let Some(prev) = st.active_attempt_nonce.take() {
+            st.invalidated_nonces.insert(prev);
+        }
+        st.active_cert_serial = None;
+        st.receipt_accepted = false;
+        if st.phase == ReadinessPhase::Ready || st.phase == ReadinessPhase::Hydrating {
+            st.phase = ReadinessPhase::OutagePaused;
+            st.outage_started_at = Some(OffsetDateTime::now_utc());
+        }
+        Some((st.generation, st.cursor_ready_secs))
+    }
+
+    /// Return all workspaces currently in `Ready` phase with `billing_active == true`
+    /// so the periodic metering runtime can advance their ready-second cursors.
+    pub fn active_ready_workspaces(&self) -> Vec<(TenantId, Uuid, ReadinessSnapshot)> {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter_map(|(&(tenant_id, vm_id), st)| {
+                let snap = Self::build_snapshot(st);
+                snap.billing_active.then_some((tenant_id, vm_id, snap))
+            })
+            .collect()
+    }
+
     /// Return the server-confirmed readiness snapshot (never exposes `attempt_nonce`).
     pub fn snapshot(&self, tenant_id: TenantId, vm_id: Uuid) -> ReadinessSnapshot {
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());

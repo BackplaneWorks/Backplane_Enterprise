@@ -76,6 +76,8 @@ pub struct RelayState {
     /// The public `wss://…/v1/relay/boat/connect` URL a linked desktop hub
     /// dials (`BP_RELAY_MTLS_PUBLIC_URL`, else `BP_VM_RELAY_MTLS_URL`).
     pub desktop_relay_url: Option<String>,
+    /// Shared generation-scoped readiness gate for mTLS Cloud Workspaces.
+    pub readiness_gate: crate::mtls_server::ReadinessGate,
 }
 
 impl RelayState {
@@ -100,6 +102,7 @@ impl RelayState {
             desktop_relay_url: ["BP_RELAY_MTLS_PUBLIC_URL", "BP_VM_RELAY_MTLS_URL", "BP_BOAT_RELAY_MTLS_URL"]
                 .iter()
                 .find_map(|k| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())),
+            readiness_gate: crate::mtls_server::ReadinessGate::new(),
         }
     }
 }
@@ -125,6 +128,8 @@ fn mtls_routes_without_health(state: RelayState) -> Router {
     Router::new()
         .route("/v1/relay/boat/connect", get(boat_ws_connect))
         .route("/v1/relay/boat/renew", post(boat_csr_renew))
+        .route("/v1/relay/readiness-attempt", post(workspace_readiness_attempt))
+        .route("/v1/relay/readiness-receipt", post(workspace_readiness_receipt))
         .with_state(state)
 }
 
@@ -2412,6 +2417,200 @@ async fn handle_boat_socket(
     state
         .registry
         .unregister_vm(identity.tenant_id, identity.vm_id, session_id)
+        .await;
+
+    handle_workspace_tunnel_disconnect(&state, identity.tenant_id, identity.vm_id).await;
+}
+
+/// Server-issued readiness attempt nonce request over authenticated mTLS.
+/// Binds `tenant_id`, `vm_id`, and `cert_serial` strictly from `VerifiedBoatIdentity`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadinessAttemptReq {
+    generation: i64,
+    expected_manifest_rev: i64,
+}
+
+async fn workspace_readiness_attempt(
+    State(state): State<RelayState>,
+    Extension(identity): Extension<VerifiedBoatIdentity>,
+    Json(req): Json<ReadinessAttemptReq>,
+) -> Result<Json<serde_json::Value>> {
+    let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(state.ctx.db.clone());
+    let attempt = ledger
+        .mint_attempt_nonce(
+            identity.tenant_id,
+            identity.vm_id,
+            req.generation,
+            req.expected_manifest_rev,
+        )
+        .await?;
+    state.readiness_gate.register_minted_attempt_nonce(
+        identity.tenant_id,
+        identity.vm_id,
+        attempt.generation,
+        attempt.expected_manifest_rev,
+        &identity.serial_hex,
+        attempt.attempt_nonce,
+    );
+    Ok(Json(serde_json::json!({
+        "attemptNonce": attempt.attempt_nonce,
+        "generation": attempt.generation,
+        "expectedManifestRev": attempt.expected_manifest_rev,
+    })))
+}
+
+/// Guest readiness receipt payload submitted over authenticated mTLS.
+/// `tenant_id`, `vm_id`, and `cert_serial` are NEVER read from the request body;
+/// they are taken strictly from `Extension<VerifiedBoatIdentity>`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GuestReadinessReceiptReq {
+    generation: i64,
+    attempt_nonce: Uuid,
+    hydrated_manifest_rev: i64,
+    tool_name: String,
+    tool_ready_ok: bool,
+}
+
+async fn workspace_readiness_receipt(
+    State(state): State<RelayState>,
+    Extension(identity): Extension<VerifiedBoatIdentity>,
+    conn_nonce: Option<Extension<crate::mtls_server::ConnectionAttemptNonce>>,
+    Json(req): Json<GuestReadinessReceiptReq>,
+) -> Result<Json<serde_json::Value>> {
+    // 1. Validate against in-memory ReadinessGate (enforces nonce, generation,
+    //    manifest rev, tool_ready_ok, and mTLS cert_serial).
+    let effective_nonce = match conn_nonce {
+        Some(Extension(c)) if c.attempt_nonce == req.attempt_nonce => c.attempt_nonce,
+        _ => req.attempt_nonce,
+    };
+    let gate_snap = state
+        .readiness_gate
+        .accept_receipt(&crate::mtls_server::ReadinessReceiptSubmission {
+            tenant_id: identity.tenant_id,
+            vm_id: identity.vm_id,
+            generation: req.generation,
+            attempt_nonce: effective_nonce,
+            hydrated_manifest_rev: req.hydrated_manifest_rev,
+            tool_name: req.tool_name.clone(),
+            tool_ready_ok: req.tool_ready_ok,
+            cert_serial: identity.serial_hex.clone(),
+        })
+        .map_err(|reason| Error::conflict(format!("readiness receipt rejected: {reason}")))?;
+
+    // 2. Persist receipt in WorkspaceCreditLedger and open the paid interval so
+    //    the in-memory gate and DB ledger stay in lockstep.
+    let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(state.ctx.db.clone());
+    let accepted = ledger
+        .accept_readiness_receipt(&crate::credit_ledger::ReadinessReceiptSubmission {
+            tenant_id: identity.tenant_id,
+            vm_id: identity.vm_id,
+            generation: req.generation,
+            attempt_nonce: effective_nonce,
+            expected_manifest_rev: req.hydrated_manifest_rev,
+            tool_name: req.tool_name,
+            tool_ready_ok: req.tool_ready_ok,
+            cert_serial: identity.serial_hex,
+        })
+        .await?;
+
+    let sponsor_user_id: Option<Uuid> = {
+        let mut tx = state.ctx.db.tenant_tx(identity.tenant_id).await?;
+        let uid: Option<Uuid> = sqlx::query_scalar(
+            "SELECT sponsor_user_id FROM workspace_generation_reservations \
+             WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 AND status = 'active'",
+        )
+        .bind(identity.tenant_id.0)
+        .bind(identity.vm_id)
+        .bind(req.generation)
+        .fetch_optional(&mut *tx)
+        .await
+        .ok()
+        .flatten();
+        let _ = tx.commit().await;
+        uid
+    };
+
+    let interval = ledger
+        .open_paid_interval(
+            identity.tenant_id,
+            identity.vm_id,
+            req.generation,
+            identity.tenant_id,
+            sponsor_user_id,
+            gate_snap.cursor_ready_secs,
+            crate::credit_ledger::STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
+        )
+        .await?;
+
+    Ok(Json(serde_json::json!({
+        "accepted": true,
+        "receiptId": accepted.receipt_id,
+        "transitionId": interval.transition_id,
+        "snapshot": gate_snap,
+    })))
+}
+
+/// Disconnect hook invoked when an mTLS VM tunnel closes:
+/// 1. Invalidates nonces in `ReadinessGate` and `WorkspaceCreditLedger`.
+/// 2. Closes any open paid interval at the current ready-second cursor.
+/// 3. Records a free `outage` interval so disconnected wall time is never billed.
+async fn handle_workspace_tunnel_disconnect(
+    state: &RelayState,
+    tenant_id: TenantId,
+    vm_id: Uuid,
+) {
+    let Some((generation, cursor_sec)) = state.readiness_gate.invalidate_session(tenant_id, vm_id)
+    else {
+        return;
+    };
+    let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(state.ctx.db.clone());
+    let _ = ledger
+        .invalidate_attempt_nonces(tenant_id, vm_id, generation)
+        .await;
+
+    let open_paid: Option<(Uuid, Option<Uuid>)> = match state.ctx.db.tenant_tx(tenant_id).await {
+        Ok(mut tx) => {
+            let row = sqlx::query(
+                "SELECT transition_id, sponsor_user_id FROM workspace_meter_intervals \
+                 WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 \
+                   AND kind = 'paid' AND cursor_end_sec IS NULL",
+            )
+            .bind(tenant_id.0)
+            .bind(vm_id)
+            .bind(generation)
+            .fetch_optional(&mut *tx)
+            .await
+            .ok()
+            .flatten();
+            let _ = tx.commit().await;
+            row.map(|r| (r.get("transition_id"), r.get("sponsor_user_id")))
+        }
+        Err(_) => None,
+    };
+
+    let sponsor_user_id = if let Some((tid, suid)) = open_paid {
+        let _ = ledger
+            .close_paid_interval(tenant_id, vm_id, generation, tid, cursor_sec.max(1))
+            .await;
+        suid
+    } else {
+        None
+    };
+
+    let now = OffsetDateTime::now_utc();
+    let _ = ledger
+        .record_free_interval(
+            tenant_id,
+            vm_id,
+            generation,
+            tenant_id,
+            sponsor_user_id,
+            crate::credit_ledger::IntervalKind::Outage,
+            now,
+            None,
+        )
         .await;
 }
 

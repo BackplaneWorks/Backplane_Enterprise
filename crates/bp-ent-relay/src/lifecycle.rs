@@ -814,6 +814,149 @@ impl WorkspaceLifecycleController {
     }
 }
 
+/// Summary of one periodic metering tick executed by [`WorkspaceMeterRuntime`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MeterTickReport {
+    pub advanced_workspaces: usize,
+    pub cap_drained_workspaces: usize,
+}
+
+/// Periodic live metering runtime that advances `ReadinessGate::advance_ready_cursor`
+/// for all active ready workspaces and automatically triggers free 60s save-and-drain
+/// (`WorkspaceCreditLedger::trigger_save_and_drain` +
+/// `WorkspaceLifecycleController::sleep_cloud_workspace_free_drain`) on cap exhaustion,
+/// plus records free 10-minute `idle_grace` windows.
+pub struct WorkspaceMeterRuntime {
+    db: Db,
+    readiness_gate: crate::mtls_server::ReadinessGate,
+    controller: Arc<WorkspaceLifecycleController>,
+}
+
+impl WorkspaceMeterRuntime {
+    pub fn new(
+        db: Db,
+        readiness_gate: crate::mtls_server::ReadinessGate,
+        controller: Arc<WorkspaceLifecycleController>,
+    ) -> Self {
+        Self {
+            db,
+            readiness_gate,
+            controller,
+        }
+    }
+
+    /// Execute one periodic metering tick (`delta_secs` > 0) across all active
+    /// ready Cloud Workspaces.
+    pub async fn tick_once(&self, delta_secs: i64) -> Result<MeterTickReport> {
+        let active = self.readiness_gate.active_ready_workspaces();
+        let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(self.db.clone());
+        let mut report = MeterTickReport::default();
+
+        for (tenant_id, vm_id, snap) in active {
+            let Ok(new_cursor) =
+                self.readiness_gate
+                    .advance_ready_cursor(tenant_id, vm_id, delta_secs)
+            else {
+                continue;
+            };
+            report.advanced_workspaces += 1;
+
+            // Check active reservation cap in Postgres.
+            let budget: Option<(i64, Option<Uuid>)> = match self.db.tenant_tx(tenant_id).await {
+                Ok(mut tx) => {
+                    let row = sqlx::query(
+                        "SELECT reserved_microcredits, sponsor_user_id \
+                         FROM workspace_generation_reservations \
+                         WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 \
+                           AND status = 'active'",
+                    )
+                    .bind(tenant_id.0)
+                    .bind(vm_id)
+                    .bind(snap.workspace_generation)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .ok()
+                    .flatten();
+                    let _ = tx.commit().await;
+                    row.map(|r| (r.get("reserved_microcredits"), r.get("sponsor_user_id")))
+                }
+                Err(_) => None,
+            };
+
+            if let Some((reserved_microcredits, sponsor_user_id)) = budget {
+                let consumed_microcredits = new_cursor.saturating_mul(
+                    crate::credit_ledger::STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
+                );
+                if consumed_microcredits >= reserved_microcredits {
+                    let _ = ledger
+                        .trigger_save_and_drain(
+                            tenant_id,
+                            vm_id,
+                            snap.workspace_generation,
+                            tenant_id,
+                            sponsor_user_id,
+                            new_cursor,
+                        )
+                        .await;
+                    let _ = self
+                        .controller
+                        .sleep_cloud_workspace_free_drain(
+                            tenant_id,
+                            vm_id,
+                            snap.workspace_generation,
+                        )
+                        .await;
+                    report.cap_drained_workspaces += 1;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Record a free 10-minute `idle_grace` window in the ledger (`0 credits`).
+    pub async fn record_idle_grace(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        generation: i64,
+        sponsor_user_id: Option<Uuid>,
+        wall_started_at: OffsetDateTime,
+        wall_ended_at: Option<OffsetDateTime>,
+    ) -> Result<crate::credit_ledger::MeterInterval> {
+        let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(self.db.clone());
+        ledger
+            .record_free_interval(
+                tenant_id,
+                vm_id,
+                generation,
+                tenant_id,
+                sponsor_user_id,
+                crate::credit_ledger::IntervalKind::IdleGrace,
+                wall_started_at,
+                wall_ended_at,
+            )
+            .await
+    }
+
+    /// Spawn the background periodic ready-second metering loop.
+    pub fn spawn(
+        self: Arc<Self>,
+        tick_interval: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let delta_secs = tick_interval.as_secs().max(1) as i64;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tick_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Err(err) = self.tick_once(delta_secs).await {
+                    tracing::warn!(error = %err, "workspace meter tick failed");
+                }
+            }
+        })
+    }
+}
+
 /// Persist a usage record inside the caller's tenant-scoped transaction and
 /// emit it to the configured `UsageMeterSink`.
 pub async fn record_usage_in_tx(
