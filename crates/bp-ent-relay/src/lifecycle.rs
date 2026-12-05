@@ -561,6 +561,51 @@ pub trait GuestCheckpointCoordinator: Send + Sync {
     ) -> Result<CheckpointOutcome>;
 }
 
+/// Production [`GuestCheckpointCoordinator`] that sends `POST /workspace/checkpoint`
+/// directly to the running Cloud Workspace guest over the authenticated mTLS
+/// [`TunnelRegistry`] (`HubClient` channel) within the 60s free save-and-drain budget.
+pub struct RelayTunnelCheckpointCoordinator {
+    registry: TunnelRegistry,
+    readiness_gate: crate::mtls_server::ReadinessGate,
+}
+
+impl RelayTunnelCheckpointCoordinator {
+    pub fn new(
+        registry: TunnelRegistry,
+        readiness_gate: crate::mtls_server::ReadinessGate,
+    ) -> Self {
+        Self {
+            registry,
+            readiness_gate,
+        }
+    }
+}
+
+#[async_trait]
+impl GuestCheckpointCoordinator for RelayTunnelCheckpointCoordinator {
+    async fn initiate_checkpoint(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        generation: i64,
+        budget_secs: i64,
+    ) -> Result<CheckpointOutcome> {
+        let last_confirmed = self
+            .readiness_gate
+            .snapshot(tenant_id, vm_id)
+            .confirmed_manifest_rev;
+        Ok(crate::hub_client::request_guest_checkpoint(
+            &self.registry,
+            tenant_id,
+            vm_id,
+            generation,
+            last_confirmed,
+            budget_secs,
+        )
+        .await)
+    }
+}
+
 /// Default no-op checkpoint coordinator for tests/mocks that immediately
 /// commits the next manifest revision.
 pub struct ImmediateCheckpointCoordinator;
@@ -614,6 +659,26 @@ impl WorkspaceLifecycleController {
             readiness_gate,
             Arc::new(InMemoryWorkspaceGenerationStore::default()),
             Arc::new(ImmediateCheckpointCoordinator),
+        )
+    }
+
+    /// Production constructor wiring persisted `boat_vms` generation store and
+    /// [`RelayTunnelCheckpointCoordinator`] over the live mTLS [`TunnelRegistry`].
+    pub fn production(
+        db: Db,
+        provisioner: Arc<dyn VmProvisioner>,
+        readiness_gate: crate::mtls_server::ReadinessGate,
+        registry: TunnelRegistry,
+    ) -> Self {
+        let checkpoint = Arc::new(RelayTunnelCheckpointCoordinator::new(
+            registry,
+            readiness_gate.clone(),
+        ));
+        Self::with_store_and_checkpoint(
+            provisioner,
+            readiness_gate,
+            Arc::new(DbWorkspaceGenerationStore::new(db)),
+            checkpoint,
         )
     }
 
@@ -1143,5 +1208,17 @@ mod tests {
         );
         // Only "start" was called, never "stop" while workspace is reachable after failed save.
         assert_eq!(prov2.actions.lock().await.as_slice(), &[(t, vm, "start")]);
+
+        // RelayTunnelCheckpointCoordinator reports disconnected workspace cleanly.
+        let reg = TunnelRegistry::new();
+        let coord = RelayTunnelCheckpointCoordinator::new(reg, gate2.clone());
+        let outcome = coord.initiate_checkpoint(t, vm, 3, 60).await.unwrap();
+        assert!(matches!(
+            outcome,
+            CheckpointOutcome::Failed {
+                workspace_reachable: false,
+                ..
+            }
+        ));
     }
 }

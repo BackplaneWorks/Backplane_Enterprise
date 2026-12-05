@@ -674,6 +674,105 @@ pub async fn hub_busy(registry: &crate::registry::TunnelRegistry, tenant_id: bp_
     tokio::time::timeout(BUSY_PROBE_TIMEOUT, ask).await.unwrap_or(0)
 }
 
+/// Request a guest-driven S3 autosave + manifest commit over the authenticated
+/// mTLS `HubClient` tunnel (`POST /workspace/checkpoint`) within `budget_secs`
+/// (capped at 60s for the platform-funded save-and-drain window).
+pub async fn request_guest_checkpoint(
+    registry: &crate::registry::TunnelRegistry,
+    tenant_id: bp_ent_core::TenantId,
+    vm_id: Uuid,
+    generation: i64,
+    last_confirmed_manifest_rev: i64,
+    budget_secs: i64,
+) -> crate::lifecycle::CheckpointOutcome {
+    let Some((to_vm, mux)) = registry.hub_client(tenant_id, vm_id).await else {
+        return crate::lifecycle::CheckpointOutcome::Failed {
+            last_confirmed_manifest_rev,
+            reason: "workspace tunnel is disconnected".into(),
+            workspace_reachable: false,
+        };
+    };
+    let Ok(permit) = mux.http_sem.clone().try_acquire_owned() else {
+        return crate::lifecycle::CheckpointOutcome::Failed {
+            last_confirmed_manifest_rev,
+            reason: "workspace tunnel is saturated; retry checkpoint".into(),
+            workspace_reachable: true,
+        };
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let body = Bytes::from(
+        serde_json::json!({
+            "generation": generation,
+            "budgetSecs": budget_secs.clamp(1, 60),
+        })
+        .to_string(),
+    );
+    let started = Instant::now();
+    let timeout = Duration::from_secs(budget_secs.clamp(1, 60) as u64);
+
+    let call = async {
+        let resp = forward_http(
+            to_vm,
+            mux,
+            permit,
+            Method::POST,
+            "/workspace/checkpoint".to_string(),
+            &headers,
+            body,
+        )
+        .await;
+        let status = resp.status();
+        let raw = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap_or_default();
+        (status, raw)
+    };
+
+    match tokio::time::timeout(timeout, call).await {
+        Ok((StatusCode::OK, raw)) => {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null);
+            if let Some(manifest_rev) = parsed.get("manifestRev").and_then(|v| v.as_i64()) {
+                let duration_secs = parsed
+                    .get("durationSecs")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or_else(|| started.elapsed().as_secs() as i64);
+                crate::lifecycle::CheckpointOutcome::Committed {
+                    manifest_rev,
+                    duration_secs: duration_secs.max(0),
+                }
+            } else {
+                crate::lifecycle::CheckpointOutcome::Failed {
+                    last_confirmed_manifest_rev,
+                    reason: "guest checkpoint response missing manifestRev".into(),
+                    workspace_reachable: registry.hub_client(tenant_id, vm_id).await.is_some(),
+                }
+            }
+        }
+        Ok((status, raw)) => {
+            let detail = serde_json::from_slice::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string))
+                .unwrap_or_else(|| format!("guest checkpoint failed with HTTP {status}"));
+            crate::lifecycle::CheckpointOutcome::Failed {
+                last_confirmed_manifest_rev,
+                reason: detail,
+                workspace_reachable: registry.hub_client(tenant_id, vm_id).await.is_some(),
+            }
+        }
+        Err(_) => crate::lifecycle::CheckpointOutcome::Failed {
+            last_confirmed_manifest_rev,
+            reason: "guest checkpoint timed out before committing S3 manifest".into(),
+            workspace_reachable: registry.hub_client(tenant_id, vm_id).await.is_some(),
+        },
+    }
+}
+
 async fn forward_http(to_vm: mpsc::Sender<TunnelPacket>, mux: HubMux, permit: tokio::sync::OwnedSemaphorePermit, method: Method, target: String, headers: &HeaderMap, body: Bytes) -> Response {
     let id = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel::<HttpEvent>(32);
