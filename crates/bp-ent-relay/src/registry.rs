@@ -424,7 +424,7 @@ impl TunnelRegistry {
                 .map(|(id, c)| (*id, c.tx.clone()))
                 .collect()
         };
-        let mut closed = Vec::new();
+        let mut evict = Vec::new();
         let last_idx = targets.len().saturating_sub(1);
         let mut pkt_opt = Some(packet);
         for (idx, (cid, tx)) in targets.into_iter().enumerate() {
@@ -435,21 +435,24 @@ impl TunnelRegistry {
             };
             match tx.try_send(pkt) {
                 Ok(()) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => closed.push(cid),
+                Err(mpsc::error::TrySendError::Closed(_)) => evict.push(cid),
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     tracing::warn!(
                         %tenant_id,
                         %vm_id,
                         client_session_id = %cid,
-                        "dropping vm->desktop packet for backpressured client (non-blocking fan-out)"
+                        "evicting backpressured client so it reconnects and resyncs without a stream gap"
                     );
+                    evict.push(cid);
                 }
             }
         }
-        if !closed.is_empty() {
+        if !evict.is_empty() {
             let mut clients = tunnel.active_clients.lock().await;
-            for cid in closed {
-                clients.remove(&cid);
+            for cid in evict {
+                if let Some(c) = clients.remove(&cid) {
+                    c.kick.notify_one();
+                }
             }
         }
         Ok(())
@@ -541,10 +544,10 @@ mod tests {
         // c_slow never reads its receiver; c_live actively consumes frames.
         let c_slow = Uuid::new_v4();
         let c_live = Uuid::new_v4();
-        let (_t1, _rx_slow, _s1) = reg.attach_client(tenant, vm_id, c_slow).await.unwrap();
+        let (_t1, _rx_slow, _s1, ctrl_slow) = reg.attach_client_with_control(tenant, vm_id, c_slow).await.unwrap();
         let (_t2, mut rx_live, _s2) = reg.attach_client(tenant, vm_id, c_live).await.unwrap();
 
-        // Fill c_slow's 256-slot buffer completely, then send one more frame.
+        // Fill c_slow's 256-slot buffer completely, then send more frames.
         let start = std::time::Instant::now();
         for i in 0..260u32 {
             let pkt = TunnelPacket::Bin(i.to_be_bytes().to_vec());
@@ -556,6 +559,11 @@ mod tests {
             "stalled observer must not head-of-line block live client (took {:?})",
             start.elapsed()
         );
+        // Stalled observer must be evicted and kicked so it reconnects cleanly instead of continuing with a gap.
+        assert_eq!(reg.active_client_count(tenant, vm_id).await, 1);
+        tokio::time::timeout(std::time::Duration::from_secs(1), ctrl_slow.kick.notified())
+            .await
+            .expect("stalled observer must be kicked on buffer overflow");
     }
 
     #[tokio::test]
