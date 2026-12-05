@@ -670,23 +670,27 @@ async fn update_vm(
 }
 
 /// Prevent legacy `/v1/vms/{id}/wake|stop` endpoints from bypassing ready-second
-/// metering or free save-and-drain on a generation-reserved Cloud Workspace.
+/// metering or spend-cap preflight on any Cloud Workspace enrolled in credit
+/// metering (including while asleep after a prior reservation was released).
 async fn refuse_if_credit_metered(
     tx: &mut bp_ent_core::Tx,
     tenant_id: TenantId,
     vm_id: Uuid,
 ) -> Result<()> {
-    let reserved: bool = sqlx::query_scalar(
+    let credit_metered: bool = sqlx::query_scalar(
         "SELECT EXISTS ( \
            SELECT 1 FROM workspace_generation_reservations \
-            WHERE tenant_id = $1 AND vm_id = $2 AND status = 'active' \
+            WHERE tenant_id = $1 AND vm_id = $2 \
+         ) OR EXISTS ( \
+           SELECT 1 FROM workspace_meter_intervals \
+            WHERE tenant_id = $1 AND vm_id = $2 \
          )",
     )
     .bind(tenant_id.0)
     .bind(vm_id)
     .fetch_one(&mut **tx)
     .await?;
-    if reserved {
+    if credit_metered {
         return Err(Error::conflict(
             "credit-metered Cloud Workspaces must be managed through Cloud Compute wake and sleep controls",
         ));

@@ -1330,7 +1330,11 @@ async fn reap_single_idle_vm(
            AND NOT always_on AND vm_tier <> 'bot_home' AND last_active_at < $3 \
            AND NOT EXISTS ( \
              SELECT 1 FROM workspace_generation_reservations r \
-              WHERE r.tenant_id = boat_vms.tenant_id AND r.vm_id = boat_vms.id AND r.status = 'active' \
+              WHERE r.tenant_id = boat_vms.tenant_id AND r.vm_id = boat_vms.id \
+           ) \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM workspace_meter_intervals i \
+              WHERE i.tenant_id = boat_vms.tenant_id AND i.vm_id = boat_vms.id \
            ) \
          FOR UPDATE SKIP LOCKED",
     )
@@ -1489,7 +1493,11 @@ pub async fn reap_idle_vms_with_busy_ceiling(
                    AND NOT always_on AND vm_tier <> 'bot_home' AND last_active_at < $2 \
                    AND NOT EXISTS ( \
                      SELECT 1 FROM workspace_generation_reservations r \
-                      WHERE r.tenant_id = boat_vms.tenant_id AND r.vm_id = boat_vms.id AND r.status = 'active' \
+                      WHERE r.tenant_id = boat_vms.tenant_id AND r.vm_id = boat_vms.id \
+                   ) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM workspace_meter_intervals i \
+                      WHERE i.tenant_id = boat_vms.tenant_id AND i.vm_id = boat_vms.id \
                    )",
             )
             .bind(tenant.0)
