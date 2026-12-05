@@ -44,6 +44,9 @@ struct ActiveClient {
     probing: Arc<Mutex<()>>,
 }
 
+/// Maximum number of concurrent desktop/client sessions attached to a single VM tunnel.
+pub const MAX_CLIENTS_PER_VM: usize = 32;
+
 /// A session that received a frame from its peer this recently is alive without asking: a
 /// session busy with traffic may be slow to take a probe, and must never lose its slot for that.
 pub const CLIENT_RECENT_RX: std::time::Duration = std::time::Duration::from_secs(5);
@@ -81,7 +84,9 @@ struct ActiveTunnel {
     connected_at: OffsetDateTime,
     last_heartbeat: Arc<Mutex<OffsetDateTime>>,
     to_vm_tx: mpsc::Sender<TunnelPacket>,
-    active_client: Arc<Mutex<Option<ActiveClient>>>,
+    /// Multi-client fan-out map keyed by `client_session_id` so multiple desktops/clients
+    /// can observe and interact with the same remote VM concurrently.
+    active_clients: Arc<Mutex<HashMap<Uuid, ActiveClient>>>,
     shutdown_tx: watch::Sender<bool>,
     /// The control plane's own requests and sockets on this VM's hub (phones).
     hub: crate::hub_client::HubMux,
@@ -117,7 +122,7 @@ impl TunnelRegistry {
             connected_at: now,
             last_heartbeat: Arc::new(Mutex::new(now)),
             to_vm_tx,
-            active_client: Arc::new(Mutex::new(None)),
+            active_clients: Arc::new(Mutex::new(HashMap::new())),
             shutdown_tx,
             hub: Default::default(),
         };
@@ -139,7 +144,11 @@ impl TunnelRegistry {
         if let Some(tunnel) = self.tunnels.write().await.remove(&key) {
             let _ = tunnel.shutdown_tx.send(true);
             tunnel.hub.close_all();
-            *tunnel.active_client.lock().await = None;
+            let mut clients = tunnel.active_clients.lock().await;
+            for c in clients.values() {
+                c.kick.notify_one();
+            }
+            clients.clear();
             true
         } else {
             false
@@ -166,7 +175,7 @@ impl TunnelRegistry {
             .contains_key(&VmKey::new(tenant_id, vm_id))
     }
 
-    pub async fn has_active_client(&self, tenant_id: TenantId, vm_id: Uuid) -> bool {
+    pub async fn active_client_count(&self, tenant_id: TenantId, vm_id: Uuid) -> usize {
         let Some(tunnel) = self
             .tunnels
             .read()
@@ -174,15 +183,19 @@ impl TunnelRegistry {
             .get(&VmKey::new(tenant_id, vm_id))
             .cloned()
         else {
-            return false;
+            return 0;
         };
-        let active = tunnel
-            .active_client
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|c| !c.tx.is_closed());
-        active
+        let mut clients = tunnel.active_clients.lock().await;
+        clients.retain(|_, c| !c.tx.is_closed());
+        clients.len()
+    }
+
+    pub async fn has_active_client(&self, tenant_id: TenantId, vm_id: Uuid) -> bool {
+        self.active_client_count(tenant_id, vm_id).await > 0
+    }
+
+    pub async fn is_at_client_cap(&self, tenant_id: TenantId, vm_id: Uuid) -> bool {
+        self.active_client_count(tenant_id, vm_id).await >= MAX_CLIENTS_PER_VM
     }
 
     pub async fn touch_heartbeat(&self, tenant_id: TenantId, vm_id: Uuid) {
@@ -198,9 +211,7 @@ impl TunnelRegistry {
         map.entry(key).or_insert_with(|| Arc::new(Notify::new())).clone()
     }
 
-    /// Attach a desktop/web client to the active VM tunnel.
-    /// Rejects a second concurrent client with `409 Conflict` so an existing
-    /// user's reply stream can never be silently hijacked.
+    /// Attach a desktop/web client to the active VM tunnel (multi-client concurrent up to `MAX_CLIENTS_PER_VM`).
     pub async fn attach_client(
         &self,
         tenant_id: TenantId,
@@ -218,7 +229,7 @@ impl TunnelRegistry {
     }
 
     /// [`Self::attach_client`], plus the session's [`ClientControl`] so it can be probed and,
-    /// when its peer is gone, replaced by a newcomer without waiting out the idle timeout.
+    /// when its peer is gone, evicted without waiting out the idle timeout.
     pub async fn attach_client_with_control(
         &self,
         tenant_id: TenantId,
@@ -239,27 +250,29 @@ impl TunnelRegistry {
             .cloned()
             .ok_or(Error::NotFound)?;
 
-        let mut guard = tunnel.active_client.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            if !existing.tx.is_closed() {
-                return Err(Error::conflict(
-                    "this VM already has an active desktop session",
-                ));
-            }
+        let mut guard = tunnel.active_clients.lock().await;
+        guard.retain(|_, c| !c.tx.is_closed());
+        if guard.len() >= MAX_CLIENTS_PER_VM && !guard.contains_key(&client_session_id) {
+            return Err(Error::conflict(
+                "this VM has reached the maximum number of concurrent desktop sessions",
+            ));
         }
 
         let (to_client_tx, to_client_rx) = mpsc::channel(256);
         let (probe_tx, probe_rx) = mpsc::channel(1);
         let kick = Arc::new(Notify::new());
         let last_rx = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
-        *guard = Some(ActiveClient {
+        guard.insert(
             client_session_id,
-            tx: to_client_tx,
-            probe_tx,
-            kick: kick.clone(),
-            last_rx: last_rx.clone(),
-            probing: Arc::new(Mutex::new(())),
-        });
+            ActiveClient {
+                client_session_id,
+                tx: to_client_tx,
+                probe_tx,
+                kick: kick.clone(),
+                last_rx: last_rx.clone(),
+                probing: Arc::new(Mutex::new(())),
+            },
+        );
         Ok((
             tunnel.to_vm_tx,
             to_client_rx,
@@ -268,12 +281,9 @@ impl TunnelRegistry {
         ))
     }
 
-    /// Ask the attached desktop session, if any, to prove its peer still answers within `wait`.
+    /// Ask the quietest attached desktop session, if any, to prove its peer still answers within `wait`.
     /// `Silent` only when the probe was handed to the session and the whole `wait` passed with no
-    /// frame from its peer. Anything else leaves the incumbent in place: checks of one session run
-    /// one at a time (a second newcomer waits for the first verdict and then looks again), a
-    /// session that cannot take the probe right now is busy, not silent, and a session whose task
-    /// ended meanwhile is simply gone (`Free`).
+    /// frame from its peer.
     pub async fn probe_active_client(
         &self,
         tenant_id: TenantId,
@@ -289,20 +299,29 @@ impl TunnelRegistry {
         else {
             return ClientProbe::Free;
         };
-        let Some(first_seen) = tunnel.active_client.lock().await.clone() else {
+        let first_seen = {
+            let mut clients = tunnel.active_clients.lock().await;
+            clients.retain(|_, c| !c.tx.is_closed());
+            clients
+                .values()
+                .min_by_key(|c| *c.last_rx.lock().unwrap())
+                .cloned()
+        };
+        let Some(first_seen) = first_seen else {
             return ClientProbe::Free;
         };
         let _one_at_a_time = first_seen.probing.lock().await;
-        // Whoever checked before us may have replaced it: look at the slot as it is now.
-        let Some(client) = tunnel.active_client.lock().await.clone() else {
+        let Some(client) = tunnel
+            .active_clients
+            .lock()
+            .await
+            .get(&first_seen.client_session_id)
+            .cloned()
+        else {
             return ClientProbe::Free;
         };
         if client.tx.is_closed() {
             return ClientProbe::Free;
-        }
-        if client.client_session_id != first_seen.client_session_id {
-            // Another session holds the slot now (it attached a moment ago): it stays.
-            return ClientProbe::Alive;
         }
         if client.last_rx.lock().unwrap().elapsed() < CLIENT_RECENT_RX {
             return ClientProbe::Alive;
@@ -310,26 +329,22 @@ impl TunnelRegistry {
         let (ack_tx, ack_rx) = oneshot::channel();
         match client.probe_tx.try_send(ack_tx) {
             Ok(()) => {}
-            // Its task has not taken an earlier probe yet: busy. Not evidence of silence.
             Err(mpsc::error::TrySendError::Full(_)) => return ClientProbe::Alive,
-            // Its task is gone (or it was attached without control): never evicted on that alone.
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 return if client.tx.is_closed() { ClientProbe::Free } else { ClientProbe::Alive };
             }
         }
         match tokio::time::timeout(wait, ack_rx).await {
             Ok(Ok(())) => ClientProbe::Alive,
-            // The probe was dropped unanswered: the task ended (the slot frees itself) or took a newer probe.
             Ok(Err(_)) => {
                 if client.tx.is_closed() { ClientProbe::Free } else { ClientProbe::Alive }
             }
-            // The deadline passed with the probe in the session's hands and nothing heard from its peer.
             Err(_) => ClientProbe::Silent(client.client_session_id),
         }
     }
 
-    /// Close and release the desktop session `client_session_id` (found `Silent`) so a newcomer
-    /// can attach. A different session that attached meanwhile is left alone. Returns whether it was released.
+    /// Close and release the desktop session `client_session_id` (found `Silent`).
+    /// Other concurrent clients are left untouched. Returns whether it was released.
     pub async fn evict_client(
         &self,
         tenant_id: TenantId,
@@ -345,18 +360,16 @@ impl TunnelRegistry {
         else {
             return false;
         };
-        let mut guard = tunnel.active_client.lock().await;
-        match guard.as_ref() {
-            Some(c) if c.client_session_id == client_session_id => {
-                c.kick.notify_one();
-                *guard = None;
-                true
-            }
-            _ => false,
+        let mut guard = tunnel.active_clients.lock().await;
+        if let Some(c) = guard.remove(&client_session_id) {
+            c.kick.notify_one();
+            true
+        } else {
+            false
         }
     }
 
-    /// Release the active client slot when `client_session_id` disconnects.
+    /// Release `client_session_id` when it disconnects (leaving other concurrent clients intact).
     pub async fn detach_client(
         &self,
         tenant_id: TenantId,
@@ -365,13 +378,7 @@ impl TunnelRegistry {
     ) {
         let key = VmKey::new(tenant_id, vm_id);
         if let Some(tunnel) = self.tunnels.read().await.get(&key).cloned() {
-            let mut guard = tunnel.active_client.lock().await;
-            if guard
-                .as_ref()
-                .is_some_and(|c| c.client_session_id == client_session_id)
-            {
-                *guard = None;
-            }
+            tunnel.active_clients.lock().await.remove(&client_session_id);
         }
     }
 
@@ -391,7 +398,7 @@ impl TunnelRegistry {
         }
     }
 
-    /// Forward a frame received from a Boat VM to its currently attached desktop client.
+    /// Forward a frame received from a remote VM to all currently attached desktop/web clients.
     pub async fn forward_from_vm(
         &self,
         tenant_id: TenantId,
@@ -407,22 +414,39 @@ impl TunnelRegistry {
             .cloned()
             .ok_or(Error::NotFound)?;
         *tunnel.last_heartbeat.lock().await = OffsetDateTime::now_utc();
-        let maybe_tx = tunnel
-            .active_client
-            .lock()
-            .await
-            .as_ref()
-            .map(|c| c.tx.clone());
-        if let Some(tx) = maybe_tx {
-            if tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(packet))
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    %tenant_id,
-                    %vm_id,
-                    "dropping vm->desktop packet: client channel backpressured or closed"
-                );
+        let targets: Vec<(Uuid, mpsc::Sender<TunnelPacket>)> = {
+            let mut clients = tunnel.active_clients.lock().await;
+            clients.retain(|_, c| !c.tx.is_closed());
+            clients
+                .iter()
+                .map(|(id, c)| (*id, c.tx.clone()))
+                .collect()
+        };
+        let mut closed = Vec::new();
+        let count = targets.len();
+        for (idx, (cid, tx)) in targets.into_iter().enumerate() {
+            let pkt = if idx + 1 == count {
+                packet.clone()
+            } else {
+                packet.clone()
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(pkt)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => closed.push(cid),
+                Err(_) => {
+                    tracing::warn!(
+                        %tenant_id,
+                        %vm_id,
+                        client_session_id = %cid,
+                        "dropping vm->desktop packet: client channel backpressured"
+                    );
+                }
+            }
+        }
+        if !closed.is_empty() {
+            let mut clients = tunnel.active_clients.lock().await;
+            for cid in closed {
+                clients.remove(&cid);
             }
         }
         Ok(())
@@ -444,7 +468,7 @@ mod tests {
     use axum::http::StatusCode;
 
     #[tokio::test]
-    async fn tunnels_are_strictly_isolated_by_tenant_and_reject_concurrent_hijack() {
+    async fn tunnels_are_strictly_isolated_by_tenant_and_fan_out_to_concurrent_clients() {
         let reg = TunnelRegistry::new();
         let tenant_a = TenantId::new();
         let tenant_b = TenantId::new();
@@ -458,22 +482,43 @@ mod tests {
             .await
             .is_err());
 
-        // First client attaches.
+        // First and second clients attach concurrently to the same VM.
         let c1 = Uuid::new_v4();
-        let (to_vm_a, _from_vm_a, _c1_shut) = reg.attach_client(tenant_a, vm_id, c1).await.unwrap();
-        let frame = RelayFrame::new(RelayChannel::BackplaneChat, b"hello".to_vec()).unwrap();
-        let pkt = TunnelPacket::Json(frame);
-        to_vm_a.send(pkt.clone()).await.unwrap();
-        assert_eq!(vm_rx_a.recv().await.unwrap(), pkt);
-
-        // Concurrent second client is rejected with 409 Conflict (no silent hijack).
         let c2 = Uuid::new_v4();
-        let err = reg.attach_client(tenant_a, vm_id, c2).await.unwrap_err();
-        assert_eq!(err.status(), StatusCode::CONFLICT);
+        let (to_vm_1, mut from_vm_1, _c1_shut) = reg.attach_client(tenant_a, vm_id, c1).await.unwrap();
+        let (to_vm_2, mut from_vm_2, _c2_shut) = reg.attach_client(tenant_a, vm_id, c2).await.unwrap();
+        assert_eq!(reg.active_client_count(tenant_a, vm_id).await, 2);
 
-        // After first client detaches, second client can attach.
+        // Both clients can send to the VM.
+        let frame1 = RelayFrame::new(RelayChannel::BackplaneChat, b"from-c1".to_vec()).unwrap();
+        let frame2 = RelayFrame::new(RelayChannel::BackplaneChat, b"from-c2".to_vec()).unwrap();
+        to_vm_1.send(TunnelPacket::Json(frame1.clone())).await.unwrap();
+        to_vm_2.send(TunnelPacket::Json(frame2.clone())).await.unwrap();
+        assert_eq!(vm_rx_a.recv().await.unwrap(), TunnelPacket::Json(frame1));
+        assert_eq!(vm_rx_a.recv().await.unwrap(), TunnelPacket::Json(frame2));
+
+        // Frames from the VM fan out to both concurrent clients.
+        let reply = TunnelPacket::Bin(b"vm-broadcast".to_vec());
+        reg.forward_from_vm(tenant_a, vm_id, reply.clone()).await.unwrap();
+        assert_eq!(from_vm_1.recv().await.unwrap(), reply);
+        assert_eq!(from_vm_2.recv().await.unwrap(), reply);
+
+        // Detaching c1 leaves c2 attached and receiving frames.
         reg.detach_client(tenant_a, vm_id, c1).await;
-        assert!(reg.attach_client(tenant_a, vm_id, c2).await.is_ok());
+        assert_eq!(reg.active_client_count(tenant_a, vm_id).await, 1);
+        let reply2 = TunnelPacket::Bin(b"only-c2".to_vec());
+        reg.forward_from_vm(tenant_a, vm_id, reply2.clone()).await.unwrap();
+        assert_eq!(from_vm_2.recv().await.unwrap(), reply2);
+
+        // Enforcing MAX_CLIENTS_PER_VM returns 409 Conflict when full.
+        let mut extras = Vec::new();
+        for _ in 1..MAX_CLIENTS_PER_VM {
+            extras.push(reg.attach_client(tenant_a, vm_id, Uuid::new_v4()).await.unwrap());
+        }
+        assert!(reg.is_at_client_cap(tenant_a, vm_id).await);
+        let err = reg.attach_client(tenant_a, vm_id, Uuid::new_v4()).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+        drop(extras);
 
         // force_disconnect_vm signals shutdown watch and drops tunnel.
         assert!(reg.force_disconnect_vm(tenant_a, vm_id).await);
@@ -509,10 +554,6 @@ mod tests {
             control
         });
         assert_eq!(reg.probe_active_client(tenant, vm_id, wait).await, ClientProbe::Alive);
-        assert_eq!(
-            reg.attach_client(tenant, vm_id, Uuid::new_v4()).await.unwrap_err().status(),
-            StatusCode::CONFLICT
-        );
         let mut control = answering.await.unwrap();
         // (answering the probe is itself a frame heard; quiet again for the silent case)
         quiet(&control);

@@ -1794,7 +1794,7 @@ async fn desktop_ws_connect(
         }
     }
 
-    let contested = state.registry.has_active_client(principal.tenant_id, vm_id).await;
+    let at_cap = state.registry.is_at_client_cap(principal.tenant_id, vm_id).await;
 
     let now = OffsetDateTime::now_utc();
     if vm_state != VmState::Running {
@@ -1823,17 +1823,16 @@ async fn desktop_ws_connect(
 
     tx.commit().await?;
 
-    // One desktop session per VM. A caller allowed on this VM (checked above) who finds the slot
-    // taken does not hijack a live session: the incumbent is pinged and keeps the slot if it
-    // answers. Only a session whose peer is gone gives way. (Probed after the row lock is released.)
-    if contested {
+    // Multiple desktop sessions may observe a VM concurrently up to `MAX_CLIENTS_PER_VM`.
+    // Only when the cap is reached do we probe the quietest incumbent and evict it if silent.
+    if at_cap {
         match state
             .registry
             .probe_active_client(principal.tenant_id, vm_id, CLIENT_PROBE_WAIT)
             .await
         {
             ClientProbe::Alive => {
-                return Err(Error::conflict("this VM already has an active desktop session"));
+                return Err(Error::conflict("this VM has reached the maximum number of concurrent desktop sessions"));
             }
             ClientProbe::Silent(stale) => {
                 if state.registry.evict_client(principal.tenant_id, vm_id, stale).await {
