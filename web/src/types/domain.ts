@@ -318,6 +318,8 @@ export interface PendingApproval {
   requestedByEmail: string;
   requestedVia?: string;
   canDecide?: boolean;
+  decidedByName?: string | null;
+  decidedByEmail?: string | null;
   createdAt: string;
   expiresAt?: string;
   grant?: CreatedApprovalGrant | null;

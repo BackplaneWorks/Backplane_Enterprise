@@ -79,7 +79,9 @@ export const BotsSection: React.FC = () => {
   const [grantsByBot, setGrantsByBot] = useState<Record<string, BotGrant[]>>({});
   const [grantsLoading, setGrantsLoading] = useState<string | null>(null);
   const [grantsError, setGrantsError] = useState<Record<string, string | null>>({});
+  const [confirmingGrant, setConfirmingGrant] = useState<string | null>(null);
   const [revokingGrant, setRevokingGrant] = useState<string | null>(null);
+  const [revokedJustNow, setRevokedJustNow] = useState<Record<string, boolean>>({});
 
   const loadGrants = async (botId: string) => {
     setGrantsLoading(botId);
@@ -110,9 +112,11 @@ export const BotsSection: React.FC = () => {
       setGrantsByBot((prev) => ({
         ...prev,
         [bot.id]: (prev[bot.id] ?? []).map((g) =>
-          g.id === grant.id ? { ...g, revokedAt: new Date().toISOString() } : g,
+          g.id === grant.id ? { ...g, revokedAt: new Date().toISOString(), revokedBy: 'you' } : g,
         ),
       }));
+      setRevokedJustNow((prev) => ({ ...prev, [grant.id]: true }));
+      setConfirmingGrant(null);
       recordAudit('bot.grant.revoked', `${bot.handle}:${grant.capability}`);
       notify('success', `Revoked ${grant.capability} on ${grant.resourceRef.name} for ${bot.name}.`);
     } catch (err) {
@@ -579,23 +583,47 @@ export const BotsSection: React.FC = () => {
                                           <Tag tone={grant.effect === 'deny' ? 'bad' : 'accent'}>{grant.effect}</Tag>
                                           <Tag tone={statusTone}>{status}</Tag>
                                         </div>
-                                        {status === 'active' && canGrant && (
-                                          <button
-                                            type="button"
-                                            className="btn btn-danger btn-sm"
-                                            disabled={revokingGrant === grant.id}
-                                            onClick={() => void handleRevokeGrant(bot, grant)}
-                                          >
-                                            {revokingGrant === grant.id ? 'Revoking…' : 'Revoke'}
-                                          </button>
-                                        )}
+                                        {status === 'active' && canGrant &&
+                                          (confirmingGrant === grant.id ? (
+                                            <div className="row tight nowrap">
+                                              <button
+                                                type="button"
+                                                className="btn btn-danger btn-sm"
+                                                disabled={revokingGrant === grant.id}
+                                                onClick={() => void handleRevokeGrant(bot, grant)}
+                                              >
+                                                {revokingGrant === grant.id ? 'Revoking…' : 'Revoke: press again'}
+                                              </button>
+                                              <button
+                                                type="button"
+                                                className="btn btn-sm"
+                                                onClick={() => setConfirmingGrant(null)}
+                                              >
+                                                Cancel
+                                              </button>
+                                            </div>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              className="btn btn-danger btn-sm"
+                                              disabled={revokingGrant === grant.id}
+                                              onClick={() => setConfirmingGrant(grant.id)}
+                                            >
+                                              Revoke
+                                            </button>
+                                          ))}
                                       </div>
                                       <div className="item-meta break">
                                         Granted by {grant.grantedBy.name ?? 'a removed member'} ·{' '}
-                                        {grant.untilRevoked || !grant.expiresAt
-                                          ? 'Until revoked'
-                                          : `Expires ${fmtTime(grant.expiresAt)}`}
-                                        {grant.revokedAt ? ` · Revoked ${fmtTime(grant.revokedAt)}` : ''}
+                                        {status === 'revoked'
+                                          ? revokedJustNow[grant.id]
+                                            ? 'Revoked just now by you'
+                                            : `Revoked ${fmtTime(grant.revokedAt)}${grant.revokedBy ? ` by ${grant.revokedBy}` : ''}`
+                                          : grant.untilRevoked || !grant.expiresAt
+                                            ? 'Until revoked'
+                                            : status === 'expired'
+                                              ? `Expired ${fmtTime(grant.expiresAt)}`
+                                              : `Expires ${fmtTime(grant.expiresAt)}`}
                                       </div>
                                     </div>
                                   );

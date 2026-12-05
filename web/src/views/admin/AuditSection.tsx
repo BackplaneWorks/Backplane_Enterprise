@@ -120,8 +120,8 @@ export const AuditLogPanel: React.FC<{ actions?: React.ReactNode }> = ({ actions
                     <th>Timestamp</th>
                     <th>Actor</th>
                     <th>Action</th>
-                    <th>Target</th>
-                    <th>Prev → Entry hash</th>
+                    <th className="audit-target-col">Target</th>
+                    <th className="shrink">Prev → Entry</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -160,12 +160,16 @@ export const AuditLogPanel: React.FC<{ actions?: React.ReactNode }> = ({ actions
                             </div>
                           </td>
                           <td className="cell-main">{auditAction(entry.action)}</td>
-                          <td className="break">{entry.target}</td>
-                          <td className="nowrap">
+                          <td className="audit-target-col">
+                            <div className="clip audit-target" title={entry.target}>
+                              {entry.target}
+                            </div>
+                          </td>
+                          <td className="nowrap shrink audit-hash">
                             <span className="faint" title={entry.prevHash}>
-                              {shortHash(entry.prevHash)} →{' '}
+                              {entry.prevHash.slice(0, 6)}… →{' '}
                             </span>
-                            <span title={entry.entryHash}>{shortHash(entry.entryHash)}</span>
+                            <span title={entry.entryHash}>{shortHash(entry.entryHash).slice(0, 6)}…</span>
                           </td>
                         </tr>
                         {expanded && (

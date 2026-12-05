@@ -120,6 +120,7 @@ describe('Enterprise bot portal UI', () => {
       const approved = {
         ...pendingBotApproval,
         status: 'approved',
+        decidedByName: 'Maya Chen',
         grant: {
           id: 'gr-101',
           expiresAt: '2026-12-12T01:00:00Z',
@@ -140,16 +141,81 @@ describe('Enterprise bot portal UI', () => {
     expect(queue.textContent).not.toContain('{"');
     expect(container.textContent).not.toMatch(/\bBoat\b/);
 
-    // Choose Until... scope and approve
+    // Choose Until... scope and approve (button states exact outcome)
     fireEvent.click(within(queue).getByLabelText('Until…'));
-    fireEvent.click(within(queue).getByText('Approve'));
+    const approveBtn = within(queue).getByRole('button', { name: /^Approve for 7 days \(until / });
+    fireEvent.click(approveBtn);
 
     await waitFor(() => expect(writes.length).toBe(1));
     expect(writes[0].path).toBe('/v1/admin/approvals/ap-bot-1/decide');
     expect(writes[0].body).toMatchObject({ decision: 'approved', scope: 'until_time' });
     expect((writes[0].body as Record<string, unknown>).until).toEqual(expect.any(String));
 
-    await waitFor(() => expect(queue.textContent).toContain('Allowed until 2026-12-12 01:00 UTC'));
+    await waitFor(() => expect(queue.textContent).toContain('Approved by Maya Chen · allowed until 2026-12-12 01:00 UTC'));
+  });
+
+  it('shows inline error and refreshes fresh state when deciding a stale approval fails', async () => {
+    const staleApproval = {
+      id: 'ap-stale',
+      gateKind: 'bot_migrate',
+      subject: 'bot:dfm-review:migrate',
+      status: 'pending',
+      requestedByEmail: 'liam@acme.test',
+      requestedVia: 'device',
+      canDecide: true,
+      createdAt: '2026-12-05T01:00:00Z',
+      expiresAt: '2026-12-06T01:00:00Z',
+      summary: {
+        gateKind: 'bot_migrate',
+        bot: { id: 'bot-dfm', name: 'DFM Review' },
+        onBehalfOf: { id: 'usr-liam', name: 'Liam Ortiz' },
+        fromMachine: { id: 'mach-lab', name: 'Lab Mac' },
+        toMachine: { id: 'mach-cloud', name: 'Cloud Hub West' },
+        offeredScopes: ['once', 'until_time'],
+      },
+    };
+    const routes: Record<string, unknown> = {
+      '/v1/admin/approval-gates': { gates: [], allowSelfApproval: false, ttlHours: 72 },
+      '/v1/admin/approvals': [staleApproval],
+      '/v1/admin/users': [],
+      '/v1/admin/idp': [],
+      '/v1/admin/audit': [],
+      '/v1/orders': [],
+      '/v1/admin/llm-policy': { providers: [], zdrRequired: false, allowExternalMcp: false, monthlyBudgetCents: null },
+      '/v1/admin/keys': { activeVersion: 1, provider: 'local_kek', kekId: 'local:v1', wrappedDekFingerprint: 'ab', lastRotatedAt: null },
+      '/v1/bridges': [],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        const ok = (body: unknown) => ({ ok: true, status: 200, statusText: 'OK', json: async () => body });
+        if (method !== 'GET') {
+          routes['/v1/admin/approvals'] = [{ ...staleApproval, status: 'expired' }];
+          return {
+            ok: false,
+            status: 409,
+            statusText: 'Conflict',
+            json: async () => ({ error: { code: 'conflict', message: 'Approval already expired' } }),
+          };
+        }
+        if (path === '/v1/me') return ok(adminMe);
+        if (path in routes) return ok(routes[path]);
+        return { ok: false, status: 404, statusText: 'Not Found', json: async () => ({}) };
+      }),
+    );
+
+    window.history.replaceState(null, '', '/#/admin/gates');
+    render(<App />);
+
+    const queue = (await screen.findByText('Approval queue')).closest('section')!;
+    expect(queue.textContent).toContain('DFM Review (for Liam Ortiz) wants to move from Lab Mac to Cloud Hub West.');
+    expect(queue.textContent).toContain('request expires 2026-12-06 01:00 UTC');
+
+    fireEvent.click(within(queue).getByRole('button', { name: 'Approve once' }));
+    await waitFor(() => expect(within(queue).getByRole('alert')).toHaveTextContent('Approval already expired'));
+    await waitFor(() => expect(queue.textContent).toContain('expired'));
   });
 
   it('renders bot audit rows as "<bot> (for <person>) · <machine>" and supports filtering by bot/person/machine', async () => {
@@ -284,8 +350,16 @@ describe('Enterprise bot portal UI', () => {
     expect(screen.getByText(/Granted by Maya Chen/)).toBeInTheDocument();
     expect(screen.getByText(/Granted by a removed member/)).toBeInTheDocument();
 
+    // Revoked row drops "Until revoked"
+    const revokedRow = screen.getByText(/Granted by a removed member/).closest('.item')!;
+    expect(revokedRow.textContent).not.toContain('Until revoked');
+
+    // Two-press revoke confirmation
     const revokeBtn = screen.getByRole('button', { name: 'Revoke' });
     fireEvent.click(revokeBtn);
+    expect(writes.length).toBe(0);
+    const confirmBtn = screen.getByRole('button', { name: 'Revoke: press again' });
+    fireEvent.click(confirmBtn);
 
     await waitFor(() => expect(writes.length).toBe(1));
     expect(writes[0]).toEqual({
@@ -293,6 +367,7 @@ describe('Enterprise bot portal UI', () => {
       path: '/v1/bots/bot-1/grants/gr-1',
       body: undefined,
     });
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Revoke' })).toBeNull());
+    await waitFor(() => expect(screen.getByText(/Revoked just now by you/)).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: 'Revoke' })).toBeNull();
   });
 });

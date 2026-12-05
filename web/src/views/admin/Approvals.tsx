@@ -55,14 +55,24 @@ function namedField(value: unknown): string | null {
 }
 
 export interface BotApprovalView {
+  gateKind: ApprovalGateKind;
   botName: string;
   onBehalfOf: string | null;
+  fromMachine: string | null;
+  toMachine: string | null;
   machineName: string | null;
+  secretName: string | null;
   project: string | null;
   action: string;
   capability: string | null;
   whatChanges: string | null;
   offeredScopes: ApprovalGrantScope[];
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function fmtShortDate(date: Date): string {
+  return `${MONTHS[date.getUTCMonth()]} ${date.getUTCDate()}`;
 }
 
 export function parseBotApproval(item: PendingApproval): BotApprovalView | null {
@@ -71,16 +81,24 @@ export function parseBotApproval(item: PendingApproval): BotApprovalView | null 
   const s = item.summary as Record<string, unknown>;
   const botName = namedField(s.bot) ?? namedField(s.botName) ?? 'A bot';
   const onBehalfOf = namedField(s.onBehalfOf) ?? namedField(s.onBehalfOfName);
-  const machineName = namedField(s.machine) ?? namedField(s.machineName);
+  const fromMachine = namedField(s.fromMachine) ?? namedField(s.sourceMachine);
+  const toMachine = namedField(s.toMachine) ?? namedField(s.targetMachine) ?? namedField(s.machine) ?? namedField(s.machineName);
+  const machineName = namedField(s.machine) ?? namedField(s.machineName) ?? toMachine;
+  const secretName =
+    (typeof s.secretName === 'string' && s.secretName.trim()) ||
+    namedField(s.secret) ||
+    null;
   const project = namedField(s.project);
   const capability = typeof s.capability === 'string' && s.capability.trim() ? s.capability.trim() : null;
   const action =
     (typeof s.action === 'string' && s.action.trim()) ||
     capability ||
     (item.gateKind === 'bot_migrate'
-      ? 'move to another machine'
+      ? 'move'
       : item.gateKind === 'bot_secret_access'
-        ? 'read a vault secret'
+        ? secretName
+          ? `read secret ${secretName}`
+          : 'read a vault secret'
         : 'run an action');
   const whatChanges = typeof s.whatChanges === 'string' && s.whatChanges.trim() ? s.whatChanges.trim() : null;
   const rawScopes = Array.isArray(s.offeredScopes) ? s.offeredScopes : [];
@@ -89,13 +107,117 @@ export function parseBotApproval(item: PendingApproval): BotApprovalView | null 
   );
   const offeredScopes: ApprovalGrantScope[] =
     validScopes.length > 0 ? validScopes : ['once', 'until_time', 'this_project'];
-  return { botName, onBehalfOf, machineName, project, action, capability, whatChanges, offeredScopes };
+  return {
+    gateKind: item.gateKind,
+    botName,
+    onBehalfOf,
+    fromMachine,
+    toMachine,
+    machineName,
+    secretName,
+    project,
+    action,
+    capability,
+    whatChanges,
+    offeredScopes,
+  };
 }
 
-export function grantStatusLine(grant: CreatedApprovalGrant): string {
-  if (grant.untilRevoked) return 'Allowed for this project until revoked';
-  if (grant.expiresAt) return `Allowed until ${fmtTime(grant.expiresAt)}`;
-  return 'Allowed once';
+export function grantStatusLine(grant: CreatedApprovalGrant, approver?: string | null): string {
+  const clause = grant.untilRevoked
+    ? 'allowed for this project until revoked'
+    : grant.expiresAt
+      ? `allowed until ${fmtTime(grant.expiresAt)}`
+      : 'allowed once';
+  if (approver) return `Approved by ${approver} · ${clause}`;
+  return clause.charAt(0).toUpperCase() + clause.slice(1);
+}
+
+function botApproveButtonLabel(
+  botReq: BotApprovalView,
+  scope: ApprovalGrantScope,
+  hours: number,
+): string {
+  if (scope === 'once') return 'Approve once';
+  if (scope === 'this_project') {
+    return botReq.project ? `Approve for ${botReq.project}` : 'Approve for this project';
+  }
+  const preset = UNTIL_PRESETS.find((p) => p.hours === hours);
+  const label = preset ? preset.label : `${hours} hours`;
+  const untilDate = new Date(Date.now() + hours * 3_600_000);
+  return `Approve for ${label} (until ${fmtShortDate(untilDate)})`;
+}
+
+function BotRequestSentence({ botReq }: { botReq: BotApprovalView }) {
+  const forPerson = botReq.onBehalfOf ? ` (for ${botReq.onBehalfOf})` : '';
+  if (botReq.gateKind === 'bot_migrate') {
+    return (
+      <div className="prose">
+        <strong>{botReq.botName}</strong>
+        {forPerson} wants to <strong>move</strong>
+        {botReq.fromMachine ? (
+          <>
+            {' '}
+            from <strong>{botReq.fromMachine}</strong>
+          </>
+        ) : null}
+        {botReq.toMachine ? (
+          <>
+            {' '}
+            to <strong>{botReq.toMachine}</strong>
+          </>
+        ) : null}
+        {botReq.project ? (
+          <>
+            {' '}
+            in <strong>{botReq.project}</strong>
+          </>
+        ) : null}
+        .
+      </div>
+    );
+  }
+  if (botReq.gateKind === 'bot_secret_access') {
+    const secretPhrase = botReq.secretName ? `read secret ${botReq.secretName}` : botReq.action;
+    return (
+      <div className="prose">
+        <strong>{botReq.botName}</strong>
+        {forPerson} wants to <strong>{secretPhrase}</strong>
+        {botReq.machineName ? (
+          <>
+            {' '}
+            on <strong>{botReq.machineName}</strong>
+          </>
+        ) : null}
+        {botReq.project ? (
+          <>
+            {' '}
+            in <strong>{botReq.project}</strong>
+          </>
+        ) : null}
+        .
+      </div>
+    );
+  }
+  return (
+    <div className="prose">
+      <strong>{botReq.botName}</strong>
+      {forPerson} wants to <strong>{botReq.action}</strong>
+      {botReq.machineName ? (
+        <>
+          {' '}
+          on <strong>{botReq.machineName}</strong>
+        </>
+      ) : null}
+      {botReq.project ? (
+        <>
+          {' '}
+          in <strong>{botReq.project}</strong>
+        </>
+      ) : null}
+      .
+    </div>
+  );
 }
 
 /** A request's summary is whatever the gate recorded: show it as labelled facts, not as JSON. */
@@ -127,12 +249,13 @@ function summaryFacts(summary: PendingApproval['summary']): Array<[string, strin
  * (admins and the gates' approver roles): on Overview and under Admin → Approval Gates.
  */
 export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval queue' }) => {
-  const { sandboxMode, pendingApprovals, setPendingApprovals, notify, recordAudit, refreshAll } = useSession();
+  const { principal, sandboxMode, pendingApprovals, setPendingApprovals, notify, recordAudit, refreshAll } = useSession();
   const [rejecting, setRejecting] = useState<string | null>(null);
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [scopeById, setScopeById] = useState<Record<string, ApprovalGrantScope>>({});
   const [hoursById, setHoursById] = useState<Record<string, number>>({});
+  const [inlineErrorById, setInlineErrorById] = useState<Record<string, string>>({});
 
   const pendingCount = pendingApprovals.filter((a) => a.status === 'pending').length;
 
@@ -144,6 +267,12 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
     until?: string,
   ) => {
     setBusy(item.id);
+    setInlineErrorById((prev) => {
+      if (!(item.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
     try {
       const updated = sandboxMode
         ? null
@@ -163,6 +292,8 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
                 ...a,
                 ...(updated ?? {}),
                 status: decision,
+                decidedByName: updated?.decidedByName ?? principal?.displayName ?? a.decidedByName,
+                decidedByEmail: updated?.decidedByEmail ?? principal?.email ?? a.decidedByEmail,
                 ...(sandboxGrant !== undefined ? { grant: sandboxGrant } : {}),
               }
             : a,
@@ -175,7 +306,11 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
       // What was waiting on this decision (an order, a part, a bot) has moved: re-read it.
       void refreshAll();
     } catch (err) {
-      notify('error', message(err, 'Could not record the decision'));
+      const text = message(err, 'Could not record the decision');
+      setInlineErrorById((prev) => ({ ...prev, [item.id]: text }));
+      notify('error', text);
+      // Stale / already-decided / expired request: pull the fresh queue state inline.
+      void refreshAll();
     } finally {
       setBusy(null);
     }
@@ -194,6 +329,8 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
           const viaAgent = item.requestedVia === 'token' || item.requestedVia === 'device';
           const selectedScope: ApprovalGrantScope = scopeById[item.id] ?? botReq?.offeredScopes[0] ?? 'once';
           const selectedHours = hoursById[item.id] ?? 24 * 7;
+          const approver = item.decidedByName ?? item.decidedByEmail ?? null;
+          const inlineError = inlineErrorById[item.id];
           const statusTone =
             item.status === 'approved'
               ? 'ok'
@@ -223,24 +360,7 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
               </div>
               {botReq ? (
                 <div className="stack sm-gap">
-                  <div className="prose">
-                    <strong>{botReq.botName}</strong>
-                    {botReq.onBehalfOf ? ` (for ${botReq.onBehalfOf})` : ''} wants to{' '}
-                    <strong>{botReq.action}</strong>
-                    {botReq.machineName ? (
-                      <>
-                        {' '}
-                        on <strong>{botReq.machineName}</strong>
-                      </>
-                    ) : null}
-                    {botReq.project ? (
-                      <>
-                        {' '}
-                        in <strong>{botReq.project}</strong>
-                      </>
-                    ) : null}
-                    .
-                  </div>
+                  <BotRequestSentence botReq={botReq} />
                   {(botReq.whatChanges || botReq.capability) && (
                     <dl className="facts">
                       {botReq.whatChanges && (
@@ -270,17 +390,24 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
                   </dl>
                 )
               )}
-              {item.status === 'approved' && item.grant && (
+              {item.status === 'approved' && (item.grant || approver) && (
                 <div className="row tight">
-                  <Tag tone="ok">{grantStatusLine(item.grant)}</Tag>
+                  <Tag tone="ok">
+                    {item.grant ? grantStatusLine(item.grant, approver) : `Approved by ${approver}`}
+                  </Tag>
                 </div>
               )}
               <div className="item-meta break">
                 requested by {item.requestedByEmail ?? 'unknown'}
                 {viaAgent ? ' through an agent' : ''} · {fmtTime(item.createdAt)}
-                {item.status === 'pending' && item.expiresAt ? ` · expires ${fmtTime(item.expiresAt)}` : ''}
-                {item.status === 'expired' && item.expiresAt ? ` · expired ${fmtTime(item.expiresAt)}` : ''}
+                {item.status === 'pending' && item.expiresAt ? ` · request expires ${fmtTime(item.expiresAt)}` : ''}
+                {item.status === 'expired' && item.expiresAt ? ` · request expired ${fmtTime(item.expiresAt)}` : ''}
               </div>
+              {inlineError && (
+                <div className="note warn" role="alert">
+                  {inlineError}
+                </div>
+              )}
               {item.status === 'pending' &&
                 (rejecting === item.id ? (
                   <form
@@ -309,7 +436,11 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
                 ) : (
                   <div className="stack sm-gap">
                     {botReq && (
-                      <div className="row tight" role="radiogroup" aria-label="Approval scope">
+                      <div
+                        className="scope-group"
+                        role="radiogroup"
+                        aria-label="Approval scope"
+                      >
                         {botReq.offeredScopes.includes('once') && (
                           <label className="check">
                             <input
@@ -322,31 +453,33 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
                           </label>
                         )}
                         {botReq.offeredScopes.includes('until_time') && (
-                          <label className="check">
-                            <input
-                              type="radio"
-                              name={`scope-${item.id}`}
-                              checked={selectedScope === 'until_time'}
-                              onChange={() => setScopeById((prev) => ({ ...prev, [item.id]: 'until_time' }))}
-                            />
-                            Until…
-                          </label>
-                        )}
-                        {selectedScope === 'until_time' && (
-                          <select
-                            className="select"
-                            aria-label="Grant duration"
-                            value={selectedHours}
-                            onChange={(e) =>
-                              setHoursById((prev) => ({ ...prev, [item.id]: Number(e.target.value) }))
-                            }
-                          >
-                            {UNTIL_PRESETS.map((p) => (
-                              <option key={p.hours} value={p.hours}>
-                                {p.label}
-                              </option>
-                            ))}
-                          </select>
+                          <span className="scope-until">
+                            <label className="check">
+                              <input
+                                type="radio"
+                                name={`scope-${item.id}`}
+                                checked={selectedScope === 'until_time'}
+                                onChange={() => setScopeById((prev) => ({ ...prev, [item.id]: 'until_time' }))}
+                              />
+                              Until…
+                            </label>
+                            {selectedScope === 'until_time' && (
+                              <select
+                                className="select select-inline"
+                                aria-label="Grant duration"
+                                value={selectedHours}
+                                onChange={(e) =>
+                                  setHoursById((prev) => ({ ...prev, [item.id]: Number(e.target.value) }))
+                                }
+                              >
+                                {UNTIL_PRESETS.map((p) => (
+                                  <option key={p.hours} value={p.hours}>
+                                    {p.label}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </span>
                         )}
                         {botReq.offeredScopes.includes('this_project') && (
                           <label className="check">
@@ -356,7 +489,15 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
                               checked={selectedScope === 'this_project'}
                               onChange={() => setScopeById((prev) => ({ ...prev, [item.id]: 'this_project' }))}
                             />
-                            This project (until revoked)
+                            <span>
+                              {botReq.project ? (
+                                <>
+                                  <strong>{botReq.project}</strong>, until revoked
+                                </>
+                              ) : (
+                                'This project, until revoked'
+                              )}
+                            </span>
                           </label>
                         )}
                       </div>
@@ -368,7 +509,7 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
                         disabled={item.canDecide === false || busy === item.id}
                         onClick={handleApprove}
                       >
-                        Approve
+                        {botReq ? botApproveButtonLabel(botReq, selectedScope, selectedHours) : 'Approve'}
                       </button>
                       <button
                         type="button"

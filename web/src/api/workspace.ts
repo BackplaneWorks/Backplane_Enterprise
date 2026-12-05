@@ -108,6 +108,7 @@ export interface BotGrant {
   expiresAt: string | null;
   untilRevoked: boolean;
   revokedAt: string | null;
+  revokedBy?: string | null;
 }
 
 export interface OrgBot {
