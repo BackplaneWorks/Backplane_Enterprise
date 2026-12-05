@@ -2,7 +2,7 @@
 // personal access tokens, push devices and remote VM enrollment.
 // Mirrors crates/bp-ent-workspace (and the me / push / relay routes it sits beside).
 import { apiRequest } from './client';
-import type { BoatVm, Role } from '../types/domain';
+import type { BoatVm, McpSkillPolicy, Role } from '../types/domain';
 
 // ---------------------------------------------------------------- settings
 
@@ -193,6 +193,187 @@ export interface BoatEnrollment {
   expiresAt?: string;
 }
 
+// ------------------------------------------------------------ MCP & skills
+
+export type McpTransport = 'stdio' | 'http' | 'sse';
+export type RegistryScope = 'org' | 'user';
+export type RegistryStatus = 'active' | 'disabled' | 'pending_approval';
+export type SkillSourceKind = 'inline' | 'git';
+
+export interface McpKv {
+  k: string;
+  v: string;
+  secret?: boolean;
+  pre?: string;
+}
+
+export interface McpServer {
+  id: string;
+  scope: RegistryScope;
+  slug: string;
+  name: string;
+  description: string;
+  transport: McpTransport;
+  command: string;
+  args: string[];
+  cwd: string;
+  url: string;
+  env: McpKv[];
+  headers: McpKv[];
+  secretNames: string[];
+  providers: string[];
+  projects: string[];
+  bots: string[] | null;
+  disabledTools: string[];
+  allowedTools: string[];
+  allowedRoles: Role[];
+  enabled: boolean;
+  status: RegistryStatus;
+  approvalId?: string;
+  policyBlocked?: string;
+  source: string;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  updatedBy?: string;
+  canManage: boolean;
+}
+
+export interface McpServerDraft {
+  scope: RegistryScope;
+  slug: string;
+  name: string;
+  description: string;
+  transport: McpTransport;
+  command: string;
+  args: string[];
+  cwd: string;
+  url: string;
+  env: McpKv[];
+  headers: McpKv[];
+  providers: string[];
+  projects: string[];
+  bots: string[] | null;
+  disabledTools: string[];
+  allowedTools: string[];
+  allowedRoles: Role[];
+  enabled: boolean;
+}
+
+export interface Skill {
+  id: string;
+  scope: RegistryScope;
+  slug: string;
+  name: string;
+  description: string;
+  sourceKind: SkillSourceKind;
+  gitUrl: string;
+  gitRef: string;
+  subpath: string;
+  scripts: string[];
+  providers: string[];
+  projects: string[];
+  bots: string[] | null;
+  modelPattern: string;
+  allowedRoles: Role[];
+  userInvocable: boolean;
+  disableModelInvocation: boolean;
+  enabled: boolean;
+  status: RegistryStatus;
+  approvalId?: string;
+  policyBlocked?: string;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  updatedBy?: string;
+  canManage: boolean;
+  content?: string;
+  files?: Record<string, string>;
+}
+
+export interface SkillDraft {
+  scope: RegistryScope;
+  slug: string;
+  name: string;
+  description: string;
+  sourceKind: SkillSourceKind;
+  content: string;
+  files: Record<string, string>;
+  gitUrl: string;
+  gitRef: string;
+  subpath: string;
+  providers: string[];
+  projects: string[];
+  bots: string[] | null;
+  modelPattern: string;
+  allowedRoles: Role[];
+  userInvocable: boolean;
+  disableModelInvocation: boolean;
+  enabled: boolean;
+}
+
+export interface HubConfig {
+  version: number;
+  unchanged: boolean;
+  fingerprint: string;
+  policy?: McpSkillPolicy;
+  mcpServers?: Array<{
+    id: string;
+    enterpriseId: string;
+    scope: RegistryScope;
+    name: string;
+    transport: McpTransport;
+    command: string;
+    args: string[];
+    env: McpKv[];
+    cwd: string;
+    url: string;
+    headers: McpKv[];
+    enabled: boolean;
+    providers: string[];
+    projects: string[];
+    bots: string[] | null;
+    disabledTools: string[];
+    allowedTools: string[];
+    source: string;
+    revision: number;
+  }>;
+  skills?: Array<{
+    id: string;
+    enterpriseId: string;
+    scope: RegistryScope;
+    name: string;
+    description: string;
+    sourceKind: SkillSourceKind;
+    content: string;
+    files: Record<string, string>;
+    gitUrl: string;
+    gitRef: string;
+    subpath: string;
+    scripts: string[];
+    providers: string[];
+    projects: string[];
+    bots: string[] | null;
+    modelPattern: string;
+    userInvocable: boolean;
+    disableModelInvocation: boolean;
+    enabled: boolean;
+    revision: number;
+  }>;
+  disabledBundledSkills?: string[];
+}
+
+export const AGENT_PROVIDERS: Array<{ id: string; label: string }> = [
+  { id: 'claude', label: 'Claude Code' },
+  { id: 'codex', label: 'Codex' },
+  { id: 'antigravity', label: 'Antigravity' },
+  { id: 'grok', label: 'Grok' },
+  { id: 'opencode', label: 'OpenCode' },
+  { id: 'muse', label: 'Muse' },
+  { id: 'pi', label: 'Pi' },
+  { id: 'omp', label: 'Oh My Pi' },
+];
+
 const enc = encodeURIComponent;
 
 export const workspaceApi = {
@@ -276,4 +457,35 @@ export const workspaceApi = {
     apiRequest<BoatVm>(`/v1/vms/${enc(id)}`, { method: 'PATCH', body: { alwaysOn } }),
   enrollBoat: (id: string) =>
     apiRequest<BoatEnrollment>(`/v1/vms/${enc(id)}/enroll`, { method: 'POST' }),
+
+  // MCP servers
+  listMcpServers: (scope?: RegistryScope) =>
+    apiRequest<McpServer[]>(scope ? `/v1/mcp/servers?scope=${enc(scope)}` : '/v1/mcp/servers'),
+  getMcpServer: (id: string) => apiRequest<McpServer>(`/v1/mcp/servers/${enc(id)}`),
+  createMcpServer: (body: McpServerDraft) =>
+    apiRequest<McpServer>('/v1/mcp/servers', { method: 'POST', body }),
+  updateMcpServer: (id: string, body: Partial<Omit<McpServerDraft, 'scope' | 'slug'>>) =>
+    apiRequest<McpServer>(`/v1/mcp/servers/${enc(id)}`, { method: 'PATCH', body }),
+  deleteMcpServer: (id: string) =>
+    apiRequest<void>(`/v1/mcp/servers/${enc(id)}`, { method: 'DELETE' }),
+  activateMcpServer: (id: string) =>
+    apiRequest<McpServer>(`/v1/mcp/servers/${enc(id)}/activate`, { method: 'POST' }),
+  disableMcpServer: (id: string) =>
+    apiRequest<McpServer>(`/v1/mcp/servers/${enc(id)}/disable`, { method: 'POST' }),
+
+  // Custom skills
+  listSkills: (scope?: RegistryScope) =>
+    apiRequest<Skill[]>(scope ? `/v1/skills?scope=${enc(scope)}` : '/v1/skills'),
+  getSkill: (id: string) => apiRequest<Skill>(`/v1/skills/${enc(id)}`),
+  createSkill: (body: SkillDraft) => apiRequest<Skill>('/v1/skills', { method: 'POST', body }),
+  updateSkill: (id: string, body: Partial<Omit<SkillDraft, 'scope' | 'slug'>>) =>
+    apiRequest<Skill>(`/v1/skills/${enc(id)}`, { method: 'PATCH', body }),
+  deleteSkill: (id: string) => apiRequest<void>(`/v1/skills/${enc(id)}`, { method: 'DELETE' }),
+  activateSkill: (id: string) =>
+    apiRequest<Skill>(`/v1/skills/${enc(id)}/activate`, { method: 'POST' }),
+  disableSkill: (id: string) =>
+    apiRequest<Skill>(`/v1/skills/${enc(id)}/disable`, { method: 'POST' }),
+
+  // Hub config sync
+  getHubConfig: () => apiRequest<HubConfig>('/v1/hub/config'),
 };

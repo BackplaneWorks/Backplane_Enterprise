@@ -213,6 +213,7 @@ async fn revoke_token(State(st): State<ApiState>, p: Principal, Path(id): Path<U
 struct PolicyOut {
     llm_policy: policy::LlmPolicy,
     approval_gates: policy::ApprovalGates,
+    mcp_skill_policy: policy::McpSkillPolicy,
 }
 
 /// The org's governance policy, readable by every member so clients can
@@ -223,7 +224,8 @@ async fn get_policy(State(st): State<ApiState>, p: Principal) -> Result<Json<Pol
     }
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
     let (llm_policy, approval_gates) = policy::load(&mut tx, p.tenant_id).await?;
-    Ok(Json(PolicyOut { llm_policy, approval_gates }))
+    let mcp_skill_policy = policy::load_mcp_skill_policy(&mut tx, p.tenant_id).await?;
+    Ok(Json(PolicyOut { llm_policy, approval_gates, mcp_skill_policy }))
 }
 
 #[derive(Deserialize)]

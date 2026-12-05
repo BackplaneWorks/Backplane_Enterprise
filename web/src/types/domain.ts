@@ -28,7 +28,7 @@ export type Permission =
 
 export type NavTab = 'overview' | 'codev' | 'librarian' | 'purchasing' | 'workspace' | 'admin';
 
-export type AdminSection = 'sso' | 'llm' | 'gates' | 'bridges' | 'billing' | 'audit';
+export type AdminSection = 'sso' | 'llm' | 'mcp' | 'gates' | 'bridges' | 'billing' | 'audit';
 
 export interface Principal {
   tenantId: string;
@@ -261,11 +261,23 @@ export interface LlmPolicy {
   monthlyBudgetCents: number | null;
 }
 
+export interface McpSkillPolicy {
+  allowUserMcpServers: boolean;
+  requireApprovalForUserMcp: boolean;
+  allowedTransports: string[];
+  allowedRemoteHosts: string[];
+  allowUserSkills: boolean;
+  allowGitSkills: boolean;
+  requireApprovalForScriptSkills: boolean;
+  disabledBundledSkills: string[];
+}
+
 export type ApprovalGateKind =
   | 'place_order'
   | 'modify_released_part'
   | 'modify_released_board'
   | 'enable_external_mcp'
+  | 'approve_skill_scripts'
   | 'spend_over_budget';
 
 export interface ApprovalGate {

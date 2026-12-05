@@ -634,6 +634,67 @@ async fn approval_queue_over_http() {
 }
 
 #[tokio::test]
+async fn mcp_skill_policy_rbac_and_member_readback() {
+    let h = harness!();
+    let t = h.db.tenant("acme").await;
+    let (admin_p, admin) = h.session(t, Role::OrgAdmin).await;
+    let (_, eng) = h.session(t, Role::Engineer).await;
+    let admin_tok = h.db.token(&admin_p, AuthKind::UserToken).await;
+
+    // Non-admin cannot read or update /v1/admin/mcp-skill-policy.
+    assert_eq!(h.call(Method::GET, "/v1/admin/mcp-skill-policy", Cred::Cookie(&eng), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        h.call(Method::PUT, "/v1/admin/mcp-skill-policy", Cred::Cookie(&eng), Some(json!({ "allowUserMcpServers": false }))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // Admin API token cannot update policy (must be interactive session).
+    assert_eq!(
+        h.call(Method::PUT, "/v1/admin/mcp-skill-policy", Cred::Bearer(&admin_tok), Some(json!({ "allowUserMcpServers": false }))).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin session updates policy cleanly.
+    let (s, saved, _) = h
+        .call(
+            Method::PUT,
+            "/v1/admin/mcp-skill-policy",
+            Cred::Cookie(&admin),
+            Some(json!({
+                "allowUserMcpServers": false,
+                "requireApprovalForUserMcp": true,
+                "allowedTransports": ["http", "sse"],
+                "allowedRemoteHosts": ["*.corp.example"],
+                "allowUserSkills": true,
+                "allowGitSkills": false,
+                "requireApprovalForScriptSkills": true,
+                "disabledBundledSkills": ["kicad-sim"]
+            })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{saved}");
+    assert_eq!(saved["allowUserMcpServers"], false);
+    assert_eq!(saved["allowedTransports"], json!(["http", "sse"]));
+    assert_eq!(saved["disabledBundledSkills"], json!(["kicad-sim"]));
+
+    // Member reads the updated policy via /v1/policy.
+    let (s, pol, _) = h.call(Method::GET, "/v1/policy", Cred::Cookie(&eng), None).await;
+    assert_eq!(s, StatusCode::OK, "{pol}");
+    assert_eq!(pol["mcpSkillPolicy"]["allowUserMcpServers"], false);
+    assert_eq!(pol["mcpSkillPolicy"]["allowGitSkills"], false);
+
+    // Invalid host pattern is rejected.
+    let (s, _, _) = h
+        .call(
+            Method::PUT,
+            "/v1/admin/mcp-skill-policy",
+            Cred::Cookie(&admin),
+            Some(json!({ "allowedRemoteHosts": ["https://bad.example/path"] })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
 async fn key_rotation_over_http() {
     let h = harness!();
     let t = h.db.tenant("acme").await;

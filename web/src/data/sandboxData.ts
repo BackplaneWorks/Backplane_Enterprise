@@ -11,6 +11,7 @@ import type {
   LibraryPart,
   LlmPolicy,
   MailConnector,
+  McpSkillPolicy,
   OrderEmailEvent,
   OrderRecord,
   OrgUser,
@@ -623,6 +624,17 @@ export const INITIAL_LLM_POLICY: LlmPolicy = {
   monthlyBudgetCents: 150000,
 };
 
+export const INITIAL_MCP_SKILL_POLICY: McpSkillPolicy = {
+  allowUserMcpServers: true,
+  requireApprovalForUserMcp: true,
+  allowedTransports: ['stdio', 'http', 'sse'],
+  allowedRemoteHosts: [],
+  allowUserSkills: true,
+  allowGitSkills: true,
+  requireApprovalForScriptSkills: true,
+  disabledBundledSkills: [],
+};
+
 export const INITIAL_APPROVAL_GATES: ApprovalGate[] = [
   {
     id: 'gate-order',
@@ -648,6 +660,14 @@ export const INITIAL_APPROVAL_GATES: ApprovalGate[] = [
     approvers: ['org_admin'],
     agentsOnly: false,
     description: 'Require Org Admin approval before enabling external MCP servers',
+  },
+  {
+    id: 'gate-skill-scripts',
+    kind: 'approve_skill_scripts',
+    enabled: true,
+    approvers: ['org_admin'],
+    agentsOnly: false,
+    description: 'Require Org Admin approval before enabling skills with scripts or hooks',
   },
 ];
 

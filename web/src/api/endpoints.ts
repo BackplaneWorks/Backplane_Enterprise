@@ -21,6 +21,7 @@ import type {
   LibraryPart,
   LlmPolicy,
   MailConnector,
+  McpSkillPolicy,
   OrderEmailEvent,
   OrderRecord,
   OrderState,
@@ -259,6 +260,14 @@ export const api = {
       method: 'PUT',
       body: policy,
     }),
+  getMcpSkillPolicy: () => apiRequest<McpSkillPolicy>('/v1/admin/mcp-skill-policy'),
+  updateMcpSkillPolicy: (policy: McpSkillPolicy) =>
+    apiRequest<McpSkillPolicy>('/v1/admin/mcp-skill-policy', {
+      method: 'PUT',
+      body: policy,
+    }),
+  getPolicy: () =>
+    apiRequest<{ llmPolicy: LlmPolicy; approvalGates: unknown; mcpSkillPolicy: McpSkillPolicy }>('/v1/policy'),
   listApprovalGates: () => apiRequest<ApprovalGatesResponse>('/v1/admin/approval-gates'),
   toggleApprovalGate: (gateId: string, enabled: boolean) =>
     apiRequest<ApprovalGate>(`/v1/admin/approval-gates/${encodeURIComponent(gateId)}`, {

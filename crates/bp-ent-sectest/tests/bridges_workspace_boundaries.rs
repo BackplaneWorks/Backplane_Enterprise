@@ -399,3 +399,148 @@ async fn workspace_vault_and_bots_block_ciphertext_transplant_and_privilege_esca
 
     db.cleanup().await;
 }
+
+/// Attack: (1) cross-tenant ciphertext transplant on `mcp_servers.config_enc` and
+/// `skills.content_enc` fails AAD + tenant DEK verification; (2) org_admin cannot
+/// view or delete another member's personal MCP server or skill; (3) external
+/// reviewer and non-interactive admin API token are blocked from org writes.
+#[tokio::test]
+async fn workspace_mcp_and_skills_block_ciphertext_transplant_and_tenant_crossover() {
+    let Some(db) = TestDb::new([bp_ent_workspace::migrator()]).await else { return };
+    let ctx = db.app_ctx();
+    let app = bp_ent_workspace::router_with_limits(ctx.clone(), 60);
+
+    let ta = db.tenant("acme").await;
+    let tb = db.tenant("globex").await;
+    let admin_a = db.user(ta, Role::OrgAdmin).await;
+    let eng_a = db.user(ta, Role::Engineer).await;
+    let guest_a = db.user(ta, Role::ExternalReviewer).await;
+    let admin_b = db.user(tb, Role::OrgAdmin).await;
+
+    let admin_a_sess = db.token(&admin_a, AuthKind::Session).await;
+    let admin_a_tok = db.token(&admin_a, AuthKind::UserToken).await;
+    let eng_a_sess = db.token(&eng_a, AuthKind::Session).await;
+    let guest_a_sess = db.token(&guest_a, AuthKind::Session).await;
+    let admin_b_sess = db.token(&admin_b, AuthKind::Session).await;
+
+    // External reviewer cannot access MCP servers, skills, or hub sync.
+    for path in ["/v1/mcp/servers", "/v1/skills", "/v1/hub/config"] {
+        let (st, _) = call(&app, Method::GET, path, (&guest_a_sess, true), None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "guest should be blocked from {path}");
+    }
+
+    // Non-interactive admin API token cannot mutate org MCP catalog or org skills.
+    let (st, _) = call(
+        &app,
+        Method::POST,
+        "/v1/mcp/servers",
+        (&admin_a_tok, false),
+        Some(json!({ "scope": "org", "slug": "tok-mcp", "name": "Tok", "transport": "http", "url": "https://mcp.corp.example/v1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = call(
+        &app,
+        Method::POST,
+        "/v1/skills",
+        (&admin_a_tok, false),
+        Some(json!({ "scope": "org", "slug": "tok-skill", "name": "Tok", "sourceKind": "inline", "content": "hi" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Engineer creates a personal MCP server and a personal skill.
+    let (st, user_mcp) = call(
+        &app,
+        Method::POST,
+        "/v1/mcp/servers",
+        (&eng_a_sess, true),
+        Some(json!({
+            "scope": "user",
+            "slug": "priv-mcp",
+            "name": "Private MCP",
+            "transport": "http",
+            "url": "https://priv.example/mcp",
+            "headers": [{ "k": "X-Custom", "v": "canary-header-991" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{user_mcp}");
+    let mcp_id = Uuid::parse_str(user_mcp["id"].as_str().unwrap()).unwrap();
+
+    let (st, user_skill) = call(
+        &app,
+        Method::POST,
+        "/v1/skills",
+        (&eng_a_sess, true),
+        Some(json!({
+            "scope": "user",
+            "slug": "priv-skill",
+            "name": "Private Skill",
+            "sourceKind": "inline",
+            "content": "# Secret personal checklist canary-773"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{user_skill}");
+    let skill_id = Uuid::parse_str(user_skill["id"].as_str().unwrap()).unwrap();
+
+    // OrgAdmin in same tenant cannot see or delete Engineer's personal entries.
+    assert_eq!(call(&app, Method::GET, &format!("/v1/mcp/servers/{mcp_id}"), (&admin_a_sess, true), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, Method::DELETE, &format!("/v1/mcp/servers/{mcp_id}"), (&admin_a_sess, true), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, Method::GET, &format!("/v1/skills/{skill_id}"), (&admin_a_sess, true), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, Method::DELETE, &format!("/v1/skills/{skill_id}"), (&admin_a_sess, true), None).await.0, StatusCode::NOT_FOUND);
+
+    // Ciphertext transplant: copy tenant A's sealed `config_enc` and `content_enc` into tenant B's rows.
+    let (st, mcp_b) = call(
+        &app,
+        Method::POST,
+        "/v1/mcp/servers",
+        (&admin_b_sess, true),
+        Some(json!({ "scope": "org", "slug": "b-mcp", "name": "B MCP", "transport": "http", "url": "https://b.example/mcp" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let mcp_b_id = Uuid::parse_str(mcp_b["id"].as_str().unwrap()).unwrap();
+    let stolen_mcp_enc: Vec<u8> = sqlx::query_scalar("SELECT config_enc FROM mcp_servers WHERE id = $1")
+        .bind(mcp_id)
+        .fetch_one(db.admin_pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mcp_servers SET config_enc = $2 WHERE id = $1")
+        .bind(mcp_b_id)
+        .bind(&stolen_mcp_enc)
+        .execute(db.admin_pool())
+        .await
+        .unwrap();
+    let (st, body) = call(&app, Method::GET, &format!("/v1/mcp/servers/{mcp_b_id}"), (&admin_b_sess, true), None).await;
+    assert!(st.is_server_error(), "transplanted MCP ciphertext must not decrypt: {st} {body}");
+    assert!(!body.to_string().contains("canary-header-991"));
+
+    let (st, skill_b) = call(
+        &app,
+        Method::POST,
+        "/v1/skills",
+        (&admin_b_sess, true),
+        Some(json!({ "scope": "org", "slug": "b-skill", "name": "B Skill", "sourceKind": "inline", "content": "plain" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let skill_b_id = Uuid::parse_str(skill_b["id"].as_str().unwrap()).unwrap();
+    let stolen_skill_enc: Vec<u8> = sqlx::query_scalar("SELECT content_enc FROM skills WHERE id = $1")
+        .bind(skill_id)
+        .fetch_one(db.admin_pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE skills SET content_enc = $2 WHERE id = $1")
+        .bind(skill_b_id)
+        .bind(&stolen_skill_enc)
+        .execute(db.admin_pool())
+        .await
+        .unwrap();
+    let (st, body) = call(&app, Method::GET, &format!("/v1/skills/{skill_b_id}"), (&admin_b_sess, true), None).await;
+    assert!(st.is_server_error(), "transplanted skill ciphertext must not decrypt: {st} {body}");
+    assert!(!body.to_string().contains("canary-773"));
+
+    db.cleanup().await;
+}

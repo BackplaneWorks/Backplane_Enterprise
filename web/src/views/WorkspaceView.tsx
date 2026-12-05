@@ -7,14 +7,16 @@ import { AccessSection } from './workspace/AccessSection';
 import { AccountSection } from './workspace/AccountSection';
 import { BotsSection } from './workspace/BotsSection';
 import { MachinesSection } from './workspace/MachinesSection';
+import { McpSkillsSection } from './workspace/McpSkillsSection';
 import { SettingsSection } from './workspace/SettingsSection';
 import { VaultSection } from './workspace/VaultSection';
 
-export type WorkspaceSection = 'machines' | 'bots' | 'vault' | 'settings' | 'account';
+export type WorkspaceSection = 'machines' | 'bots' | 'mcp' | 'vault' | 'settings' | 'account';
 
 const SECTIONS: Array<{ id: WorkspaceSection; label: string }> = [
   { id: 'machines', label: 'Cloud Hubs' },
   { id: 'bots', label: 'Shared bots' },
+  { id: 'mcp', label: 'MCP & Skills' },
   { id: 'vault', label: 'Vault' },
   { id: 'settings', label: 'Settings sync' },
   { id: 'account', label: 'Account' },
@@ -55,6 +57,7 @@ export const WorkspaceView: React.FC<{ initialSection?: WorkspaceSection }> = ({
   const can: Record<WorkspaceSection, boolean> = {
     machines: hasPermission(principal, 'VmUse') || hasPermission(principal, 'VmManage'),
     bots: hasPermission(principal, 'LlmUse') || hasPermission(principal, 'BotsManage'),
+    mcp: hasPermission(principal, 'LlmUse') || hasPermission(principal, 'AdminManage'),
     vault: hasPermission(principal, 'SecretsRead'),
     settings: true,
     account: true,
@@ -82,6 +85,7 @@ export const WorkspaceView: React.FC<{ initialSection?: WorkspaceSection }> = ({
       <div role="tabpanel" aria-label={SECTIONS.find((s) => s.id === section)?.label}>
         {section === 'machines' && <MachinesSection />}
         {section === 'bots' && <BotsSection />}
+        {section === 'mcp' && <McpSkillsSection />}
         {section === 'vault' && <VaultSection />}
         {section === 'settings' && <SettingsSection />}
         {section === 'account' && (

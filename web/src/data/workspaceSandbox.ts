@@ -5,11 +5,17 @@ import { ApiError } from '../api/client';
 import type {
   AccessToken,
   BotDraft,
+  HubConfig,
+  McpServer,
+  McpServerDraft,
   OrgBot,
   PushDevice,
+  RegistryScope,
   SettingsDocument,
   SettingsSnapshot,
   SettingsSnapshotFull,
+  Skill,
+  SkillDraft,
   VaultSecret,
   VmCredential,
   workspaceApi,
@@ -75,6 +81,8 @@ const state: {
   baseline: StoredSnapshot | null;
   secrets: Array<VaultSecret & { value: string }>;
   bots: Array<OrgBot & { instructions: string }>;
+  mcpServers: McpServer[];
+  skills: Array<Skill & { content: string; files: Record<string, string> }>;
   tokens: AccessToken[];
   devices: PushDevice[];
 } = {
@@ -225,6 +233,184 @@ const state: {
       updatedBy: 'admin@acme-hardware.example',
       canManage: true,
       instructions: 'Compare the board STEP export with the enclosure model and list interferences.',
+    },
+  ],
+  mcpServers: [
+    {
+      id: nextId('mcp'),
+      scope: 'org',
+      slug: 'distributor-catalog',
+      name: 'Distributor Stock & Pricing',
+      description: 'Org-approved remote MCP for live distributor stock, lead times, and lifecycle checks.',
+      transport: 'http',
+      command: '',
+      args: [],
+      cwd: '',
+      url: 'https://mcp.distributor.example/v1',
+      env: [],
+      headers: [{ k: 'Authorization', v: 'distributor-api-key', secret: true, pre: 'Bearer ' }],
+      secretNames: ['distributor-api-key'],
+      providers: [],
+      projects: [],
+      bots: null,
+      disabledTools: ['place_live_order'],
+      allowedTools: [],
+      allowedRoles: ['engineer', 'purchasing'],
+      enabled: true,
+      status: 'active',
+      source: 'manual',
+      revision: 3,
+      createdAt: '2026-10-10T09:00:00Z',
+      updatedAt: '2026-11-24T14:20:00Z',
+      updatedBy: 'admin@acme-hardware.example',
+      canManage: true,
+    },
+    {
+      id: nextId('mcp'),
+      scope: 'org',
+      slug: 'stm32-docs',
+      name: 'STM32 Datasheet Index',
+      description: 'Local stdio MCP serving indexed STMicroelectronics reference manuals and errata.',
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', '@acme/stm32-docs-mcp'],
+      cwd: '',
+      url: '',
+      env: [{ k: 'LOG_LEVEL', v: 'warn', secret: false }],
+      headers: [],
+      secretNames: [],
+      providers: ['claude', 'codex', 'antigravity'],
+      projects: [],
+      bots: ['dfm-review'],
+      disabledTools: [],
+      allowedTools: [],
+      allowedRoles: [],
+      enabled: true,
+      status: 'active',
+      source: 'manual',
+      revision: 1,
+      createdAt: '2026-11-05T11:30:00Z',
+      updatedAt: '2026-11-05T11:30:00Z',
+      updatedBy: 'admin@acme-hardware.example',
+      canManage: true,
+    },
+    {
+      id: nextId('mcp'),
+      scope: 'user',
+      slug: 'lab-oscilloscope',
+      name: 'Bench Oscilloscope Bridge',
+      description: 'Personal bench instrument MCP for waveform captures.',
+      transport: 'sse',
+      command: '',
+      args: [],
+      cwd: '',
+      url: 'https://bench.local.example/mcp/sse',
+      env: [],
+      headers: [],
+      secretNames: [],
+      providers: [],
+      projects: [],
+      bots: [],
+      disabledTools: [],
+      allowedTools: [],
+      allowedRoles: [],
+      enabled: true,
+      status: 'pending_approval',
+      approvalId: 'appr-mcp-01',
+      source: 'manual',
+      revision: 1,
+      createdAt: '2026-11-28T17:15:00Z',
+      updatedAt: '2026-11-28T17:15:00Z',
+      canManage: true,
+    },
+  ],
+  skills: [
+    {
+      id: nextId('skl'),
+      scope: 'org',
+      slug: 'dfm-signoff-checklist',
+      name: 'DFM Sign-off Checklist',
+      description: 'Run before releasing any 4+ layer board revision for fabrication.',
+      sourceKind: 'inline',
+      gitUrl: '',
+      gitRef: '',
+      subpath: '',
+      scripts: [],
+      providers: [],
+      projects: [],
+      bots: null,
+      modelPattern: '',
+      allowedRoles: ['engineer', 'librarian'],
+      userInvocable: true,
+      disableModelInvocation: false,
+      enabled: true,
+      status: 'active',
+      revision: 2,
+      createdAt: '2026-10-18T12:00:00Z',
+      updatedAt: '2026-11-22T09:10:00Z',
+      updatedBy: 'admin@acme-hardware.example',
+      canManage: true,
+      content:
+        '---\nname: dfm-signoff-checklist\ndescription: "Run before releasing any 4+ layer board revision for fabrication."\n---\n\n# DFM Sign-off\n1. Verify fab stackup impedance targets.\n2. Confirm silkscreen-to-pad clearances >= 0.15 mm.\n3. Verify all BOM lines carry preferred MPNs.\n',
+      files: { 'references/stackup.md': '# 4-Layer Reference Stackup\nSignal / GND / PWR / Signal' },
+    },
+    {
+      id: nextId('skl'),
+      scope: 'org',
+      slug: 'bom-cost-rollup',
+      name: 'BOM Cost Rollup',
+      description: 'Computes tiered prototype and pilot BOM cost estimates with a helper script.',
+      sourceKind: 'inline',
+      gitUrl: '',
+      gitRef: '',
+      subpath: '',
+      scripts: ['scripts/rollup.py'],
+      providers: ['claude', 'codex'],
+      projects: [],
+      bots: ['bom-buyer'],
+      modelPattern: 'claude-*',
+      allowedRoles: [],
+      userInvocable: true,
+      disableModelInvocation: false,
+      enabled: true,
+      status: 'pending_approval',
+      approvalId: 'appr-skl-01',
+      revision: 1,
+      createdAt: '2026-11-26T15:00:00Z',
+      updatedAt: '2026-11-26T15:00:00Z',
+      updatedBy: 'admin@acme-hardware.example',
+      canManage: true,
+      content:
+        '---\nname: bom-cost-rollup\ndescription: "Computes tiered prototype and pilot BOM cost estimates."\n---\n\nRun `python3 scripts/rollup.py bom.csv` and summarize unit prices at qty 10, 50, and 250.\n',
+      files: { 'scripts/rollup.py': '#!/usr/bin/env python3\nprint("rollup ready")\n' },
+    },
+    {
+      id: nextId('skl'),
+      scope: 'user',
+      slug: 'schematic-notes',
+      name: 'Personal Schematic Review Notes',
+      description: 'Quick personal checklist for power rail sequencing and test points.',
+      sourceKind: 'inline',
+      gitUrl: '',
+      gitRef: '',
+      subpath: '',
+      scripts: [],
+      providers: [],
+      projects: [],
+      bots: [],
+      modelPattern: '',
+      allowedRoles: [],
+      userInvocable: true,
+      disableModelInvocation: false,
+      enabled: true,
+      status: 'active',
+      revision: 1,
+      createdAt: '2026-11-20T08:40:00Z',
+      updatedAt: '2026-11-20T08:40:00Z',
+      canManage: true,
+      content:
+        '---\nname: schematic-notes\ndescription: "Quick personal checklist for power rail sequencing and test points."\n---\n\nCheck EN pull-downs, bulk capacitance derating, and SWD test pads.\n',
+      files: {},
     },
   ],
   tokens: [
@@ -582,4 +768,186 @@ export const sandboxWorkspaceApi: WorkspaceApi = {
     enrollmentToken: `bpe_enroll_sandbox_${id}_not_a_real_token`,
     expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
   }),
+
+  // MCP servers
+  listMcpServers: async (scope?: RegistryScope) =>
+    clone(scope ? state.mcpServers.filter((s) => s.scope === scope) : state.mcpServers),
+  getMcpServer: async (id) => clone(find(state.mcpServers, id)),
+  createMcpServer: async (body: McpServerDraft) => {
+    if (state.mcpServers.some((s) => s.scope === body.scope && s.slug === body.slug)) {
+      throw new ApiError(409, 'conflict', `an MCP server with slug \`${body.slug}\` already exists in this scope`);
+    }
+    const secretNames = [...body.env, ...body.headers].filter((kv) => kv.secret).map((kv) => kv.v);
+    const created: McpServer = {
+      ...clone(body),
+      id: nextId('mcp'),
+      secretNames,
+      status: !body.enabled ? 'disabled' : body.scope === 'user' ? 'pending_approval' : 'active',
+      approvalId: body.enabled && body.scope === 'user' ? nextId('appr') : undefined,
+      source: 'manual',
+      revision: 1,
+      createdAt: now(),
+      updatedAt: now(),
+      updatedBy: 'sandbox@acme-hardware.example',
+      canManage: true,
+    };
+    state.mcpServers.push(created);
+    return clone(created);
+  },
+  updateMcpServer: async (id, body) => {
+    const server = find(state.mcpServers, id);
+    Object.assign(server, clone(body));
+    server.secretNames = [...server.env, ...server.headers].filter((kv) => kv.secret).map((kv) => kv.v);
+    server.revision += 1;
+    server.updatedAt = now();
+    if (body.enabled === false) server.status = 'disabled';
+    else if (body.enabled === true && server.status === 'disabled') {
+      server.status = server.scope === 'user' ? 'pending_approval' : 'active';
+    }
+    return clone(server);
+  },
+  deleteMcpServer: async (id) => {
+    find(state.mcpServers, id);
+    state.mcpServers = state.mcpServers.filter((s) => s.id !== id);
+  },
+  activateMcpServer: async (id) => {
+    const server = find(state.mcpServers, id);
+    server.enabled = true;
+    server.status = 'active';
+    server.updatedAt = now();
+    return clone(server);
+  },
+  disableMcpServer: async (id) => {
+    const server = find(state.mcpServers, id);
+    server.enabled = false;
+    server.status = 'disabled';
+    server.updatedAt = now();
+    return clone(server);
+  },
+
+  // Custom skills
+  listSkills: async (scope?: RegistryScope) =>
+    clone(
+      (scope ? state.skills.filter((s) => s.scope === scope) : state.skills).map(
+        ({ content: _content, files: _files, ...meta }) => meta,
+      ),
+    ),
+  getSkill: async (id) => clone(find(state.skills, id)),
+  createSkill: async (body: SkillDraft) => {
+    if (state.skills.some((s) => s.scope === body.scope && s.slug === body.slug)) {
+      throw new ApiError(409, 'conflict', `a skill with slug \`${body.slug}\` already exists in this scope`);
+    }
+    const scripts = detectSandboxScripts(body.content, body.files);
+    const needsGate = scripts.length > 0 || (body.scope === 'user' && body.sourceKind === 'git');
+    const created: Skill & { content: string; files: Record<string, string> } = {
+      ...clone(body),
+      id: nextId('skl'),
+      scripts,
+      status: !body.enabled ? 'disabled' : needsGate ? 'pending_approval' : 'active',
+      approvalId: body.enabled && needsGate ? nextId('appr') : undefined,
+      revision: 1,
+      createdAt: now(),
+      updatedAt: now(),
+      updatedBy: 'sandbox@acme-hardware.example',
+      canManage: true,
+    };
+    state.skills.push(created);
+    return clone(created);
+  },
+  updateSkill: async (id, body) => {
+    const skill = find(state.skills, id);
+    Object.assign(skill, clone(body));
+    skill.scripts = detectSandboxScripts(skill.content, skill.files);
+    skill.revision += 1;
+    skill.updatedAt = now();
+    if (body.enabled === false) skill.status = 'disabled';
+    else if (skill.scripts.length > 0 && skill.status === 'disabled') skill.status = 'pending_approval';
+    else if (body.enabled === true && skill.status === 'disabled') skill.status = 'active';
+    return clone(skill);
+  },
+  deleteSkill: async (id) => {
+    find(state.skills, id);
+    state.skills = state.skills.filter((s) => s.id !== id);
+  },
+  activateSkill: async (id) => {
+    const skill = find(state.skills, id);
+    skill.enabled = true;
+    skill.status = 'active';
+    skill.updatedAt = now();
+    return clone(skill);
+  },
+  disableSkill: async (id) => {
+    const skill = find(state.skills, id);
+    skill.enabled = false;
+    skill.status = 'disabled';
+    skill.updatedAt = now();
+    return clone(skill);
+  },
+
+  // Hub config sync
+  getHubConfig: async (): Promise<HubConfig> => {
+    const activeMcp = state.mcpServers.filter((s) => s.enabled && s.status === 'active');
+    const activeSkills = state.skills.filter((s) => s.enabled && s.status === 'active');
+    const payload = {
+      version: 1,
+      unchanged: false,
+      mcpServers: activeMcp.map((s) => ({
+        id: s.slug,
+        enterpriseId: s.id,
+        scope: s.scope,
+        name: s.name,
+        transport: s.transport,
+        command: s.command,
+        args: s.args,
+        env: s.env,
+        cwd: s.cwd,
+        url: s.url,
+        headers: s.headers,
+        enabled: true,
+        providers: s.providers,
+        projects: s.projects,
+        bots: s.bots,
+        disabledTools: s.disabledTools,
+        allowedTools: s.allowedTools,
+        source: s.source,
+        revision: s.revision,
+      })),
+      skills: activeSkills.map((s) => ({
+        id: s.slug,
+        enterpriseId: s.id,
+        scope: s.scope,
+        name: s.name,
+        description: s.description,
+        sourceKind: s.sourceKind,
+        content: s.content,
+        files: s.files,
+        gitUrl: s.gitUrl,
+        gitRef: s.gitRef,
+        subpath: s.subpath,
+        scripts: s.scripts,
+        providers: s.providers,
+        projects: s.projects,
+        bots: s.bots,
+        modelPattern: s.modelPattern,
+        userInvocable: s.userInvocable,
+        disableModelInvocation: s.disableModelInvocation,
+        enabled: true,
+        revision: s.revision,
+      })),
+      disabledBundledSkills: [],
+    };
+    return { ...payload, fingerprint: digest(payload) };
+  },
 };
+
+function detectSandboxScripts(content: string, files: Record<string, string>): string[] {
+  const out: string[] = [];
+  if (/^hooks:/m.test(content)) out.push('SKILL.md (frontmatter hooks)');
+  if (/!`[^`\n]+`/.test(content)) out.push('SKILL.md (inline shell command)');
+  for (const [k, v] of Object.entries(files)) {
+    if (/\.(sh|py|js|ts|bash|rb|pl|ps1)$/i.test(k) || /(^|\/)(scripts|bin)\//.test(k) || v.startsWith('#!')) {
+      out.push(k);
+    }
+  }
+  return Array.from(new Set(out)).sort();
+}

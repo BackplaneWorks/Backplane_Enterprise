@@ -439,6 +439,9 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
         // Pairing a desktop with a headless VM: the VM's side of the exchange.
         #[cfg(feature = "workspace")]
         let mtls_relay_router = mtls_relay_router.merge(bp_ent_workspace::vm_pairing::vm_mtls_router(ctx.clone()));
+        // Managed hub MCP servers & custom skills config sync.
+        #[cfg(feature = "workspace")]
+        let mtls_relay_router = mtls_relay_router.merge(bp_ent_workspace::hub_sync::vm_mtls_router(ctx.clone()));
 
         // Boat VMs dial in over mutual TLS on their own port.
         let mtls_addr: SocketAddr = bp_ent_core::config::env_parse("BP_RELAY_MTLS_ADDR", SocketAddr::from(([0, 0, 0, 0], 8443)))?;

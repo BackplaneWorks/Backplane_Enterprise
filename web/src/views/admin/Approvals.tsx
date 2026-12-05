@@ -13,6 +13,7 @@ const GATE: Record<string, { title: string; guards: string; threshold?: string }
   modify_released_part: { title: 'Change a released part', guards: 'Editing or removing a part that is already Released' },
   modify_released_board: { title: 'Change a released board', guards: 'Changing the files of a released board revision' },
   enable_external_mcp: { title: 'Connect an external MCP server', guards: 'Giving an agent a tool server outside the organization' },
+  approve_skill_scripts: { title: 'Enable a skill with scripts', guards: 'Enabling a custom skill that runs scripts, hooks, or shell commands' },
   spend_over_budget: { title: 'Spend over the LLM budget', guards: 'Agent spend beyond the monthly LLM budget', threshold: 'Only spend over' },
 };
 

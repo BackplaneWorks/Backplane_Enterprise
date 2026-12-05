@@ -159,6 +159,7 @@ pub enum GateKind {
     ModifyReleasedPart,
     ModifyReleasedBoard,
     EnableExternalMcp,
+    ApproveSkillScripts,
     SpendOverBudget { amount_cents: i64 },
 }
 
@@ -169,6 +170,7 @@ impl GateKind {
             GateKind::ModifyReleasedPart => "modify_released_part",
             GateKind::ModifyReleasedBoard => "modify_released_board",
             GateKind::EnableExternalMcp => "enable_external_mcp",
+            GateKind::ApproveSkillScripts => "approve_skill_scripts",
             GateKind::SpendOverBudget { .. } => "spend_over_budget",
         }
     }
@@ -195,6 +197,8 @@ pub struct ApprovalGates {
     pub modify_released_part: GateRule,
     pub modify_released_board: GateRule,
     pub enable_external_mcp: GateRule,
+    #[serde(default = "default_skill_scripts_gate")]
+    pub approve_skill_scripts: GateRule,
     pub spend_over_budget: GateRule,
     /// Let the requester approve their own request (single-admin orgs).
     /// Off by default: approvals are four-eyes.
@@ -203,6 +207,10 @@ pub struct ApprovalGates {
     /// Hours a pending or approved-but-unused request stays valid.
     #[serde(default = "default_ttl_hours")]
     pub ttl_hours: u32,
+}
+
+fn default_skill_scripts_gate() -> GateRule {
+    GateRule { enabled: true, threshold_cents: None, approvers: vec![Role::OrgAdmin], agents_only: false }
 }
 
 fn default_ttl_hours() -> u32 {
@@ -218,6 +226,7 @@ impl Default for ApprovalGates {
             modify_released_part: rule(&[Role::OrgAdmin, Role::Librarian]),
             modify_released_board: rule(&[Role::OrgAdmin]),
             enable_external_mcp: rule(&[Role::OrgAdmin]),
+            approve_skill_scripts: default_skill_scripts_gate(),
             spend_over_budget: rule(&[Role::OrgAdmin]),
             allow_self_approval: false,
             ttl_hours: default_ttl_hours(),
@@ -226,8 +235,14 @@ impl Default for ApprovalGates {
 }
 
 impl ApprovalGates {
-    pub const GATES: [&'static str; 5] =
-        ["place_order", "modify_released_part", "modify_released_board", "enable_external_mcp", "spend_over_budget"];
+    pub const GATES: [&'static str; 6] = [
+        "place_order",
+        "modify_released_part",
+        "modify_released_board",
+        "enable_external_mcp",
+        "approve_skill_scripts",
+        "spend_over_budget",
+    ];
 
     pub fn rule_mut(&mut self, gate: &str) -> Option<&mut GateRule> {
         Some(match gate {
@@ -235,6 +250,7 @@ impl ApprovalGates {
             "modify_released_part" => &mut self.modify_released_part,
             "modify_released_board" => &mut self.modify_released_board,
             "enable_external_mcp" => &mut self.enable_external_mcp,
+            "approve_skill_scripts" => &mut self.approve_skill_scripts,
             "spend_over_budget" => &mut self.spend_over_budget,
             _ => return None,
         })
@@ -246,6 +262,7 @@ impl ApprovalGates {
             "modify_released_part" => &self.modify_released_part,
             "modify_released_board" => &self.modify_released_board,
             "enable_external_mcp" => &self.enable_external_mcp,
+            "approve_skill_scripts" => &self.approve_skill_scripts,
             "spend_over_budget" => &self.spend_over_budget,
             _ => return None,
         })
@@ -264,7 +281,14 @@ impl ApprovalGates {
     }
 
     pub fn validate(&self) -> Result<()> {
-        for r in [&self.place_order, &self.modify_released_part, &self.modify_released_board, &self.enable_external_mcp, &self.spend_over_budget] {
+        for r in [
+            &self.place_order,
+            &self.modify_released_part,
+            &self.modify_released_board,
+            &self.enable_external_mcp,
+            &self.approve_skill_scripts,
+            &self.spend_over_budget,
+        ] {
             if r.enabled && r.approvers.is_empty() {
                 return Err(Error::invalid("an enabled gate needs at least one approver role"));
             }
@@ -282,13 +306,165 @@ impl ApprovalGates {
     }
 }
 
+// ==================================================== MCP & skill policy
+
+pub const MCP_TRANSPORTS: [&str; 3] = ["stdio", "http", "sse"];
+
+fn yes() -> bool {
+    true
+}
+
+fn default_allowed_transports() -> Vec<String> {
+    MCP_TRANSPORTS.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Org-wide governance for MCP servers and custom skills.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpSkillPolicy {
+    /// Whether members may register personal (`scope = "user"`) MCP servers
+    /// in addition to the org-managed catalog.
+    #[serde(default = "yes")]
+    pub allow_user_mcp_servers: bool,
+    /// Whether user-added MCP servers must pass the `enable_external_mcp`
+    /// approval gate before becoming active.
+    #[serde(default = "yes")]
+    pub require_approval_for_user_mcp: bool,
+    /// Allowed MCP transports (`stdio`, `http`, `sse`).
+    #[serde(default = "default_allowed_transports")]
+    pub allowed_transports: Vec<String>,
+    /// Optional allowlist of remote MCP hostnames or `*.domain` patterns.
+    /// Empty means any valid remote host is allowed.
+    #[serde(default)]
+    pub allowed_remote_hosts: Vec<String>,
+    /// Whether members may register personal (`scope = "user"`) custom skills.
+    #[serde(default = "yes")]
+    pub allow_user_skills: bool,
+    /// Whether skills may reference external Git repositories.
+    #[serde(default = "yes")]
+    pub allow_git_skills: bool,
+    /// Whether skills with executable scripts, hooks, or inline shell commands
+    /// require the `approve_skill_scripts` approval gate before becoming active.
+    #[serde(default = "yes")]
+    pub require_approval_for_script_skills: bool,
+    /// Built-in bundled skill slugs disabled across the org.
+    #[serde(default)]
+    pub disabled_bundled_skills: Vec<String>,
+}
+
+impl Default for McpSkillPolicy {
+    fn default() -> Self {
+        Self {
+            allow_user_mcp_servers: true,
+            require_approval_for_user_mcp: true,
+            allowed_transports: default_allowed_transports(),
+            allowed_remote_hosts: Vec::new(),
+            allow_user_skills: true,
+            allow_git_skills: true,
+            require_approval_for_script_skills: true,
+            disabled_bundled_skills: Vec::new(),
+        }
+    }
+}
+
+fn valid_host_pattern(pattern: &str) -> bool {
+    let p = pattern.trim();
+    if p.is_empty() || p.len() > 253 || p.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | ':' | '@' | '?' | '#')) {
+        return false;
+    }
+    let host = p.strip_prefix("*.").unwrap_or(p);
+    if host.is_empty() || host.contains('*') || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+fn valid_bundled_slug(slug: &str) -> bool {
+    !slug.is_empty() && slug.len() <= 64 && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+impl McpSkillPolicy {
+    pub fn normalized(&self) -> Result<Self> {
+        let mut out = self.clone();
+        let mut transports = Vec::new();
+        for t in &self.allowed_transports {
+            let t = t.trim().to_ascii_lowercase();
+            if !MCP_TRANSPORTS.contains(&t.as_str()) {
+                return Err(Error::invalid(format!("unknown MCP transport `{t}`")));
+            }
+            if !transports.contains(&t) {
+                transports.push(t);
+            }
+        }
+        out.allowed_transports = transports;
+
+        if self.allowed_remote_hosts.len() > 200 {
+            return Err(Error::invalid("at most 200 allowed remote host patterns"));
+        }
+        let mut hosts = Vec::new();
+        for h in &self.allowed_remote_hosts {
+            let h = h.trim().to_ascii_lowercase();
+            if !valid_host_pattern(&h) {
+                return Err(Error::invalid(format!("invalid remote host pattern `{h}` (use host.example or *.host.example)")));
+            }
+            if !hosts.contains(&h) {
+                hosts.push(h);
+            }
+        }
+        hosts.sort();
+        out.allowed_remote_hosts = hosts;
+
+        if self.disabled_bundled_skills.len() > 200 {
+            return Err(Error::invalid("at most 200 disabled bundled skills"));
+        }
+        let mut bundled = Vec::new();
+        for s in &self.disabled_bundled_skills {
+            let s = s.trim().to_ascii_lowercase();
+            if !valid_bundled_slug(&s) {
+                return Err(Error::invalid(format!("invalid bundled skill id `{s}`")));
+            }
+            if !bundled.contains(&s) {
+                bundled.push(s);
+            }
+        }
+        bundled.sort();
+        out.disabled_bundled_skills = bundled;
+
+        Ok(out)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let _ = self.normalized()?;
+        Ok(())
+    }
+
+    pub fn transport_allowed(&self, transport: &str) -> bool {
+        self.allowed_transports.iter().any(|t| t == transport)
+    }
+
+    pub fn remote_host_allowed(&self, host: &str) -> bool {
+        if self.allowed_remote_hosts.is_empty() {
+            return true;
+        }
+        let h = host.trim().to_ascii_lowercase();
+        self.allowed_remote_hosts.iter().any(|pat| {
+            if let Some(suffix) = pat.strip_prefix("*.") {
+                h == suffix || (h.len() > suffix.len() && h.ends_with(suffix) && h.as_bytes()[h.len() - suffix.len() - 1] == b'.')
+            } else {
+                h == *pat
+            }
+        })
+    }
+}
+
 // ------------------------------------------------------------- persistence
 
 pub(crate) async fn store_defaults(tx: &mut Tx, tenant: TenantId) -> Result<()> {
-    sqlx::query("INSERT INTO tenant_settings (tenant_id, llm_policy, approval_gates) VALUES ($1, $2, $3) ON CONFLICT (tenant_id) DO NOTHING")
+    sqlx::query("INSERT INTO tenant_settings (tenant_id, llm_policy, approval_gates, mcp_skill_policy) VALUES ($1, $2, $3, $4) ON CONFLICT (tenant_id) DO NOTHING")
         .bind(tenant.0)
         .bind(sqlx::types::Json(LlmPolicy::default()))
         .bind(sqlx::types::Json(ApprovalGates::default()))
+        .bind(sqlx::types::Json(McpSkillPolicy::default()))
         .execute(&mut **tx)
         .await?;
     Ok(())
@@ -310,6 +486,43 @@ pub async fn load(tx: &mut Tx, tenant: TenantId) -> Result<(LlmPolicy, ApprovalG
         serde_json::from_value(llm).map_err(|e| Error::internal(anyhow::anyhow!("stored LLM policy is unreadable: {e}")))?,
         serde_json::from_value(gates).map_err(|e| Error::internal(anyhow::anyhow!("stored approval gates are unreadable: {e}")))?,
     ))
+}
+
+pub async fn load_mcp_skill_policy(tx: &mut Tx, tenant: TenantId) -> Result<McpSkillPolicy> {
+    let row = sqlx::query("SELECT mcp_skill_policy FROM tenant_settings WHERE tenant_id = $1")
+        .bind(tenant.0)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(row) = row else {
+        return Ok(McpSkillPolicy::default());
+    };
+    let raw: serde_json::Value = row.get("mcp_skill_policy");
+    if raw.as_object().is_some_and(|o| o.is_empty()) {
+        return Ok(McpSkillPolicy::default());
+    }
+    serde_json::from_value(raw).map_err(|e| Error::internal(anyhow::anyhow!("stored MCP/skill policy is unreadable: {e}")))
+}
+
+pub async fn save_mcp_skill_policy(tx: &mut Tx, admin: &Principal, policy: &McpSkillPolicy) -> Result<McpSkillPolicy> {
+    admin.require(Permission::AdminManage)?;
+    admin.require_interactive()?;
+    let normalized = policy.normalized()?;
+    let before = load_mcp_skill_policy(tx, admin.tenant_id).await?;
+    store_defaults(tx, admin.tenant_id).await?;
+    sqlx::query("UPDATE tenant_settings SET mcp_skill_policy = $2, updated_at = now() WHERE tenant_id = $1")
+        .bind(admin.tenant_id.0)
+        .bind(sqlx::types::Json(&normalized))
+        .execute(&mut **tx)
+        .await?;
+    audit::append(
+        tx,
+        admin,
+        "mcp_skill_policy.updated",
+        "tenant_settings:mcp_skill_policy",
+        serde_json::json!({ "before": before, "after": normalized }),
+    )
+    .await?;
+    Ok(normalized)
 }
 
 pub async fn load_llm_policy(tx: &mut Tx, tenant: TenantId) -> Result<LlmPolicy> {
@@ -627,5 +840,37 @@ mod tests {
         let c = payload_hash("place_order", "order:2", &serde_json::json!({ "total": 100 }));
         assert_ne!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn mcp_skill_policy_validates_and_matches_hosts() {
+        let d = McpSkillPolicy::default();
+        assert!(d.validate().is_ok());
+        assert!(d.transport_allowed("stdio"));
+        assert!(d.remote_host_allowed("mcp.anything.example"));
+
+        let mut p = McpSkillPolicy {
+            allowed_transports: vec!["HTTP".into(), "sse".into(), "http".into()],
+            allowed_remote_hosts: vec!["*.Corp.Example".into(), "api.vendor.io".into()],
+            disabled_bundled_skills: vec!["kicad-sim".into()],
+            ..Default::default()
+        };
+        p = p.normalized().unwrap();
+        assert_eq!(p.allowed_transports, vec!["http", "sse"]);
+        assert!(!p.transport_allowed("stdio"));
+        assert!(p.remote_host_allowed("mcp.corp.example"));
+        assert!(p.remote_host_allowed("corp.example"));
+        assert!(p.remote_host_allowed("api.vendor.io"));
+        assert!(!p.remote_host_allowed("evilcorp.example"));
+        assert!(!p.remote_host_allowed("other.example"));
+
+        let bad_transport = McpSkillPolicy { allowed_transports: vec!["grpc".into()], ..Default::default() };
+        assert!(bad_transport.validate().is_err());
+        for bad_host in ["https://a.example", "a.example/path", "*.*.example", "bad host", ""] {
+            let bad = McpSkillPolicy { allowed_remote_hosts: vec![bad_host.into()], ..Default::default() };
+            assert!(bad.validate().is_err(), "{bad_host}");
+        }
+        let bad_bundled = McpSkillPolicy { disabled_bundled_skills: vec!["../escape".into()], ..Default::default() };
+        assert!(bad_bundled.validate().is_err());
     }
 }

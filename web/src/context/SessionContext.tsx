@@ -18,6 +18,7 @@ import type {
   LibraryPart,
   LlmPolicy,
   MailConnector,
+  McpSkillPolicy,
   NavTab,
   OrderEmailEvent,
   OrderRecord,
@@ -31,6 +32,7 @@ const NAV_TABS: readonly NavTab[] = ['overview', 'codev', 'librarian', 'purchasi
 const ADMIN_SECTIONS: readonly AdminSection[] = [
   'sso',
   'llm',
+  'mcp',
   'gates',
   'bridges',
   'billing',
@@ -44,6 +46,16 @@ const EMPTY_LLM_POLICY: LlmPolicy = {
   zdrRequired: false,
   allowExternalMcp: false,
   monthlyBudgetCents: null,
+};
+const DEFAULT_MCP_SKILL_POLICY: McpSkillPolicy = {
+  allowUserMcpServers: true,
+  requireApprovalForUserMcp: true,
+  allowedTransports: ['stdio', 'http', 'sse'],
+  allowedRemoteHosts: [],
+  allowUserSkills: true,
+  allowGitSkills: true,
+  requireApprovalForScriptSkills: true,
+  disabledBundledSkills: [],
 };
 const EMPTY_KEY_INFO: KeyInfo = {
   activeVersion: 0,
@@ -138,6 +150,8 @@ interface SessionContextValue {
   setBoatVms: React.Dispatch<React.SetStateAction<BoatVm[]>>;
   llmPolicy: LlmPolicy;
   setLlmPolicy: React.Dispatch<React.SetStateAction<LlmPolicy>>;
+  mcpSkillPolicy: McpSkillPolicy;
+  setMcpSkillPolicy: React.Dispatch<React.SetStateAction<McpSkillPolicy>>;
   approvalGates: ApprovalGate[];
   setApprovalGates: React.Dispatch<React.SetStateAction<ApprovalGate[]>>;
   pendingApprovals: PendingApproval[];
@@ -180,6 +194,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [orderEmails, setOrderEmails] = useState<OrderEmailEvent[]>([]);
   const [boatVms, setBoatVms] = useState<BoatVm[]>([]);
   const [llmPolicy, setLlmPolicy] = useState<LlmPolicy>(EMPTY_LLM_POLICY);
+  const [mcpSkillPolicy, setMcpSkillPolicy] = useState<McpSkillPolicy>(DEFAULT_MCP_SKILL_POLICY);
   const [approvalGates, setApprovalGates] = useState<ApprovalGate[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditEntry[]>([]);
@@ -252,6 +267,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setOrderEmails(demo ? demo.INITIAL_ORDER_EMAILS : []);
     setBoatVms(demo ? demo.INITIAL_BOAT_VMS : []);
     setLlmPolicy(demo ? demo.INITIAL_LLM_POLICY : EMPTY_LLM_POLICY);
+    setMcpSkillPolicy(demo ? demo.INITIAL_MCP_SKILL_POLICY : DEFAULT_MCP_SKILL_POLICY);
     setApprovalGates(demo ? demo.INITIAL_APPROVAL_GATES : []);
     setPendingApprovals(demo ? demo.INITIAL_PENDING_APPROVALS : []);
     setAuditLogs(demo ? demo.INITIAL_AUDIT_LOGS : []);
@@ -325,6 +341,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     load('members', admin, api.listUsers, setUsers);
     load('identity providers', admin, api.listIdps, setIdps);
     load('LLM policy', admin, api.getLlmPolicy, setLlmPolicy);
+    load('MCP & skill policy', admin, api.getMcpSkillPolicy, setMcpSkillPolicy);
+    if (!admin && me.role !== 'external_reviewer') {
+      load('workspace policy', true, api.getPolicy, (res) => {
+        if (res.mcpSkillPolicy) setMcpSkillPolicy(res.mcpSkillPolicy);
+      });
+    }
     load('approval gates', admin, api.listApprovalGates, (res) => setApprovalGates(res.gates));
     load('tenant keys', admin, api.getKeyInfo, setKeyInfo);
     load('bridges', admin, api.listBridges, setBridges);
@@ -513,6 +535,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setBoatVms,
         llmPolicy,
         setLlmPolicy,
+        mcpSkillPolicy,
+        setMcpSkillPolicy,
         approvalGates,
         setApprovalGates,
         pendingApprovals: shownApprovals,

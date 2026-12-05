@@ -12,7 +12,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
-use bp_ent_core::policy::{self, ApprovalGates, GateRule, LlmPolicy};
+use bp_ent_core::policy::{self, ApprovalGates, GateRule, LlmPolicy, McpSkillPolicy};
 use bp_ent_core::{audit, auth, Error, Permission, Principal, Result, Role, Tx, UserId};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -31,6 +31,7 @@ pub fn router() -> Router<ApiState> {
         .route("/v1/admin/idp", get(list_idps).post(create_idp))
         .route("/v1/admin/idp/{id}", put(update_idp).delete(delete_idp))
         .route("/v1/admin/llm-policy", get(get_llm).put(put_llm))
+        .route("/v1/admin/mcp-skill-policy", get(get_mcp_skill_policy).put(put_mcp_skill_policy))
         .route("/v1/admin/approval-gates", get(list_gates).put(put_gates))
         .route("/v1/admin/approval-gates/{gate}", patch(patch_gate))
         .route("/v1/admin/approvals", get(list_approvals))
@@ -564,6 +565,20 @@ async fn put_llm(State(st): State<ApiState>, p: Principal, Json(new): Json<LlmPo
     Ok(Json(new))
 }
 
+async fn get_mcp_skill_policy(State(st): State<ApiState>, p: Principal) -> Result<Json<McpSkillPolicy>> {
+    p.require(Permission::AdminManage)?;
+    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    Ok(Json(policy::load_mcp_skill_policy(&mut tx, p.tenant_id).await?))
+}
+
+async fn put_mcp_skill_policy(State(st): State<ApiState>, p: Principal, Json(new): Json<McpSkillPolicy>) -> Result<Json<McpSkillPolicy>> {
+    admin_write(&p)?;
+    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    let saved = policy::save_mcp_skill_policy(&mut tx, &p, &new).await?;
+    tx.commit().await?;
+    Ok(Json(saved))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GateOut {
@@ -580,6 +595,7 @@ fn gate_description(gate: &str) -> &'static str {
         "modify_released_part" => "Changing or deleting a Released library part",
         "modify_released_board" => "Changing a released board revision",
         "enable_external_mcp" => "Connecting an agent to an external MCP server",
+        "approve_skill_scripts" => "Enabling a custom skill that runs scripts, hooks, or shell commands",
         _ => "Spending beyond the monthly LLM budget",
     }
 }
