@@ -270,6 +270,30 @@ impl ReadinessGate {
         }
     }
 
+    /// Mark a workspace cleanly asleep after save-and-drain checkpoint + stop
+    /// succeed so subsequent status reads show `Asleep` (and final receipt)
+    /// rather than staying in `SaveDrain`.
+    pub fn mark_asleep(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        confirmed_manifest_rev: Option<i64>,
+    ) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = map.get_mut(&(tenant_id, vm_id)) {
+            if let Some(prev) = st.active_attempt_nonce.take() {
+                st.invalidated_nonces.insert(prev);
+            }
+            st.active_cert_serial = None;
+            st.receipt_accepted = false;
+            st.phase = ReadinessPhase::Asleep;
+            if let Some(rev) = confirmed_manifest_rev {
+                st.confirmed_manifest_rev = st.confirmed_manifest_rev.max(rev);
+                st.expected_manifest_rev = st.expected_manifest_rev.max(rev);
+            }
+        }
+    }
+
     /// Verify and accept a guest readiness receipt. Returns `Ok(ReadinessSnapshot)`
     /// iff `(generation, attempt_nonce, expected_manifest_rev, tool_ready_ok, cert_serial)`
     /// all match the live session. Otherwise rejects and keeps billing paused.

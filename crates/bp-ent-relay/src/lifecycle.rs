@@ -646,6 +646,7 @@ pub struct WorkspaceLifecycleController {
     readiness_gate: crate::mtls_server::ReadinessGate,
     generation_store: Arc<dyn WorkspaceGenerationStore>,
     checkpoint: Arc<dyn GuestCheckpointCoordinator>,
+    latest_drain: std::sync::Mutex<HashMap<(TenantId, Uuid, i64), SleepDrainResult>>,
 }
 
 impl WorkspaceLifecycleController {
@@ -695,6 +696,7 @@ impl WorkspaceLifecycleController {
             readiness_gate,
             generation_store,
             checkpoint,
+            latest_drain: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -705,6 +707,22 @@ impl WorkspaceLifecycleController {
         vm_id: Uuid,
     ) -> crate::mtls_server::ReadinessSnapshot {
         self.readiness_gate.snapshot(tenant_id, vm_id)
+    }
+
+    /// Return the latest save-and-drain checkpoint outcome & confirmed stop state
+    /// for `(tenant_id, vm_id, generation)` so Portal `GET` requests can render
+    /// Retry after refresh or final receipt after confirmed stop.
+    pub fn latest_drain_outcome(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        generation: i64,
+    ) -> Option<SleepDrainResult> {
+        self.latest_drain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(tenant_id, vm_id, generation))
+            .cloned()
     }
 
     /// Launch a Cloud Workspace whose new `generation` and credit reservation were
@@ -788,6 +806,8 @@ impl WorkspaceLifecycleController {
                     .record_confirmed_manifest(tenant_id, vm_id, *manifest_rev)
                     .await?;
                 self.provisioner.stop_vm(tenant_id, vm_id).await?;
+                self.readiness_gate
+                    .mark_asleep(tenant_id, vm_id, Some(*manifest_rev));
                 true
             }
             CheckpointOutcome::Failed {
@@ -802,15 +822,21 @@ impl WorkspaceLifecycleController {
                 ..
             } => {
                 self.provisioner.stop_vm(tenant_id, vm_id).await?;
+                self.readiness_gate.mark_asleep(tenant_id, vm_id, None);
                 true
             }
         };
 
-        Ok(SleepDrainResult {
+        let result = SleepDrainResult {
             snapshot: self.readiness_gate.snapshot(tenant_id, vm_id),
             checkpoint: outcome,
             stopped,
-        })
+        };
+        self.latest_drain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((tenant_id, vm_id, expected_generation), result.clone());
+        Ok(result)
     }
 }
 
@@ -865,6 +891,18 @@ impl WorkspaceMeterRuntime {
             controller,
             workspace_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Expose the latest save-and-drain checkpoint outcome & confirmed stop state
+    /// keyed by `(tenant_id, vm_id, generation)` for Portal `GET` projections.
+    pub fn latest_drain_outcome(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        generation: i64,
+    ) -> Option<SleepDrainResult> {
+        self.controller
+            .latest_drain_outcome(tenant_id, vm_id, generation)
     }
 
     async fn workspace_lock(&self, tenant_id: TenantId, vm_id: Uuid) -> Arc<Mutex<()>> {
@@ -953,9 +991,10 @@ impl WorkspaceMeterRuntime {
         )
         .await?;
 
+        let drain_started = std::time::Instant::now();
         let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(self.db.clone());
-        if snap.cursor_ready_secs > 0 {
-            let _ = ledger
+        let drain_transition_id: Option<Uuid> = if snap.cursor_ready_secs > 0 {
+            ledger
                 .trigger_save_and_drain(
                     tenant_id,
                     vm_id,
@@ -964,11 +1003,13 @@ impl WorkspaceMeterRuntime {
                     sponsor_user_id,
                     snap.cursor_ready_secs,
                 )
-                .await;
+                .await
+                .ok()
+                .map(|o| o.save_drain_interval.transition_id)
         } else {
             // Immediate sleep before any paid ready second elapsed: record free
             // save_drain without manufacturing a billed second.
-            let _ = ledger
+            ledger
                 .record_free_interval(
                     tenant_id,
                     vm_id,
@@ -979,12 +1020,29 @@ impl WorkspaceMeterRuntime {
                     OffsetDateTime::now_utc(),
                     None,
                 )
-                .await;
-        }
+                .await
+                .ok()
+                .map(|i| i.transition_id)
+        };
         let result = self
             .controller
             .sleep_cloud_workspace_free_drain(tenant_id, vm_id, expected_generation)
             .await?;
+        if let Some(tid) = drain_transition_id {
+            let wall_secs = match &result.checkpoint {
+                CheckpointOutcome::Committed { duration_secs, .. } => (*duration_secs).max(0),
+                CheckpointOutcome::Failed { .. } => drain_started.elapsed().as_secs() as i64,
+            };
+            let _ = ledger
+                .complete_save_and_drain(
+                    tenant_id,
+                    vm_id,
+                    expected_generation,
+                    tid,
+                    wall_secs,
+                )
+                .await;
+        }
         if result.stopped {
             let _ = ledger
                 .release_generation_reservation(tenant_id, vm_id, expected_generation)
@@ -1128,7 +1186,8 @@ impl WorkspaceMeterRuntime {
             };
 
             if new_cursor >= cap_cursor {
-                let _ = ledger
+                let drain_started = std::time::Instant::now();
+                let drain_tid = ledger
                     .trigger_save_and_drain(
                         tenant_id,
                         vm_id,
@@ -1137,7 +1196,9 @@ impl WorkspaceMeterRuntime {
                         sponsor_user_id,
                         cap_cursor,
                     )
-                    .await;
+                    .await
+                    .ok()
+                    .map(|o| o.save_drain_interval.transition_id);
                 let drain = self
                     .controller
                     .sleep_cloud_workspace_free_drain(
@@ -1146,6 +1207,25 @@ impl WorkspaceMeterRuntime {
                         snap.workspace_generation,
                     )
                     .await;
+                if let (Some(tid), Ok(ref d)) = (drain_tid, &drain) {
+                    let wall_secs = match &d.checkpoint {
+                        CheckpointOutcome::Committed { duration_secs, .. } => {
+                            (*duration_secs).max(0)
+                        }
+                        CheckpointOutcome::Failed { .. } => {
+                            drain_started.elapsed().as_secs() as i64
+                        }
+                    };
+                    let _ = ledger
+                        .complete_save_and_drain(
+                            tenant_id,
+                            vm_id,
+                            snap.workspace_generation,
+                            tid,
+                            wall_secs,
+                        )
+                        .await;
+                }
                 if matches!(drain, Ok(ref d) if d.stopped) {
                     let _ = ledger
                         .release_generation_reservation(
@@ -1566,17 +1646,20 @@ mod tests {
         assert!(!snap.billing_active);
         assert_eq!(store.state.lock().await.get(&(t, vm)).unwrap().0, 2);
 
-        // Sleep with stale generation 1 is rejected; generation 2 checkpoints then stops.
+        // Sleep with stale generation 1 is rejected; generation 2 checkpoints then stops
+        // and transitions ReadinessGate to Asleep while recording latest_drain_outcome.
         assert!(ctrl.sleep_cloud_workspace_free_drain(t, vm, 1).await.is_err());
         let drained = ctrl.sleep_cloud_workspace_free_drain(t, vm, 2).await.unwrap();
         assert_eq!(
             drained.snapshot.phase,
-            crate::mtls_server::ReadinessPhase::SaveDrain
+            crate::mtls_server::ReadinessPhase::Asleep
         );
         assert!(!drained.snapshot.billing_active);
         assert!(drained.stopped);
+        assert_eq!(ctrl.latest_drain_outcome(t, vm, 2), Some(drained));
 
-        // Failed checkpoint while reachable keeps VM running (not stopped) with billing paused.
+        // Failed checkpoint while reachable keeps VM running (not stopped) with billing paused
+        // and records latest_drain_outcome so refresh can show Retry.
         let prov2 = Arc::new(LocalMockProvisioner::tracking());
         let gate2 = crate::mtls_server::ReadinessGate::new();
         let ctrl2 = WorkspaceLifecycleController::with_store_and_checkpoint(
@@ -1590,6 +1673,10 @@ mod tests {
         assert!(!failed.stopped);
         assert!(!failed.snapshot.billing_active);
         assert_eq!(
+            failed.snapshot.phase,
+            crate::mtls_server::ReadinessPhase::SaveDrain
+        );
+        assert_eq!(
             failed.checkpoint,
             CheckpointOutcome::Failed {
                 last_confirmed_manifest_rev: 42,
@@ -1597,6 +1684,7 @@ mod tests {
                 workspace_reachable: true,
             }
         );
+        assert_eq!(ctrl2.latest_drain_outcome(t, vm, 3), Some(failed));
         // Only "start" was called, never "stop" while workspace is reachable after failed save.
         assert_eq!(prov2.actions.lock().await.as_slice(), &[(t, vm, "start")]);
 
