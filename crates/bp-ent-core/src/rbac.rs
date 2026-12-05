@@ -43,7 +43,7 @@ impl Role {
             Role::OrgAdmin => &Permission::ALL,
             Role::Engineer => &[
                 PartsRead, PartsWrite, BoardsRead, BoardsComment, BoardsWrite, OrdersRead,
-                OrdersWrite, VmUse, LlmUse, SecretsRead,
+                OrdersWrite, VmUse, LlmUse, SecretsRead, BotsOperate,
             ],
             Role::Librarian => &[
                 PartsRead, PartsWrite, PartsRelease, BoardsRead, BoardsComment, VmUse, LlmUse, SecretsRead,
@@ -101,10 +101,14 @@ pub enum Permission {
     SecretsManage,
     /// Publish and edit shared org bots.
     BotsManage,
+    /// Start, stop, and move shared org bots.
+    BotsOperate,
+    /// Grant or revoke org bot capability grants (OrgAdmin, browser session only).
+    BotsGrant,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 19] = [
+    pub const ALL: [Permission; 21] = [
         Permission::PartsRead,
         Permission::PartsWrite,
         Permission::PartsRelease,
@@ -124,6 +128,8 @@ impl Permission {
         Permission::SecretsRead,
         Permission::SecretsManage,
         Permission::BotsManage,
+        Permission::BotsOperate,
+        Permission::BotsGrant,
     ];
 
     /// The scope string used in tokens, e.g. `parts:read`.
@@ -148,6 +154,8 @@ impl Permission {
             Permission::SecretsRead => "secrets:read",
             Permission::SecretsManage => "secrets:manage",
             Permission::BotsManage => "bots:manage",
+            Permission::BotsOperate => "bots:operate",
+            Permission::BotsGrant => "bots:grant",
         }
     }
 

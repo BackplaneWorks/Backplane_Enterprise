@@ -1,0 +1,757 @@
+//! Enterprise bot runtime: compare-and-swap lease arbiter, scoped capability grants,
+//! and transactional online authority admission claims.
+//!
+//! Critical invariant: `admit_action` verifies `(holder_machine, term, expires_at > now())`
+//! on `bot_leases ... FOR UPDATE` in the **same serial database transaction** that checks
+//! `human ∩ bot` permissions, evaluates `bot_grants`, runs `policy::require_approval_for_bot`,
+//! and inserts the `bot_action_admissions` row.
+
+use crate::bot_token::{self, BotPrincipal};
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Extension, Json, Router};
+use bp_ent_core::audit::{self, BotAuditActor};
+use bp_ent_core::policy::{self, Approval, GateKind};
+use bp_ent_core::{AppCtx, Error, Permission, Result, Role, Secret, TenantId, Tx, UserId};
+use bp_ent_relay::VerifiedBoatIdentity;
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+pub const LEASE_TTL_SECS: i64 = 120;
+pub const ARBITER_GRACE_SECS: i64 = 10;
+pub const ADMISSION_TTL_SECS: i64 = 30;
+
+/// Closed set of structured admission denial reason codes so portal & clients
+/// can clearly explain which side (`human` vs `bot`) lacked permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionDenialReason {
+    BotInactive,
+    StaleLease,
+    HumanInactive,
+    HumanLacksPermission,
+    BotLacksGrant,
+    GrantExplicitlyDenied,
+    DigestMismatch,
+    OutcomeUnknownNoAutoRetry,
+}
+
+impl AdmissionDenialReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AdmissionDenialReason::BotInactive => "bot.deny.inactive",
+            AdmissionDenialReason::StaleLease => "bot.deny.stale_lease",
+            AdmissionDenialReason::HumanInactive => "bot.deny.human_inactive",
+            AdmissionDenialReason::HumanLacksPermission => "bot.deny.human_lacks_permission",
+            AdmissionDenialReason::BotLacksGrant => "bot.deny.bot_lacks_grant",
+            AdmissionDenialReason::GrantExplicitlyDenied => "bot.deny.grant_explicitly_denied",
+            AdmissionDenialReason::DigestMismatch => "bot.deny.digest_mismatch",
+            AdmissionDenialReason::OutcomeUnknownNoAutoRetry => "bot.deny.outcome_unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseOutcome {
+    pub term: i64,
+    pub state: String,
+    pub ttl_ms: i64,
+    pub expires_at: OffsetDateTime,
+}
+
+/// Claim a bot lease by compare-and-swap inside `tx`.
+/// Succeeds iff vacant, expired past `expires_at + ARBITER_GRACE_SECS`, or `offered` to `machine_id`
+/// at `expect_term`. Issues a narrow `bpe_b_...` credential on success.
+#[allow(clippy::too_many_arguments)]
+pub async fn claim_lease(
+    tx: &mut Tx,
+    tenant: TenantId,
+    bot_id: Uuid,
+    machine_id: Uuid,
+    machine_name: &str,
+    cert_serial: &str,
+    expect_term: i64,
+) -> Result<(LeaseOutcome, Secret<String>)> {
+    let bot_row = sqlx::query("SELECT name, status FROM org_bots WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant.0)
+        .bind(bot_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if bot_row.get::<String, _>("status") != "active" {
+        return Err(Error::Forbidden);
+    }
+    let bot_name: String = bot_row.get("name");
+
+    // Ensure a lease row exists, then lock it FOR UPDATE for linearizable CAS.
+    sqlx::query(
+        "INSERT INTO bot_leases (tenant_id, bot_id, term, state, cert_serial) \
+         VALUES ($1, $2, 0, 'vacant', '') \
+         ON CONFLICT (tenant_id, bot_id) DO NOTHING",
+    )
+    .bind(tenant.0)
+    .bind(bot_id)
+    .execute(&mut **tx)
+    .await?;
+
+    let row = sqlx::query(
+        "SELECT term, state, holder_machine, offered_to, \
+                (expires_at + make_interval(secs => $3) <= now()) AS grace_expired \
+         FROM bot_leases WHERE tenant_id = $1 AND bot_id = $2 FOR UPDATE",
+    )
+    .bind(tenant.0)
+    .bind(bot_id)
+    .bind(ARBITER_GRACE_SECS as f64)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let cur_term: i64 = row.get("term");
+    let state: String = row.get("state");
+    let offered_to: Option<Uuid> = row.get("offered_to");
+    let grace_expired: bool = row.get("grace_expired");
+
+    if state == "revoked" {
+        return Err(Error::Forbidden);
+    }
+    let may_claim = match state.as_str() {
+        "vacant" => cur_term == expect_term,
+        "offered" => cur_term == expect_term && offered_to == Some(machine_id),
+        "held" => cur_term == expect_term && grace_expired,
+        _ => false,
+    };
+    if !may_claim {
+        return Err(Error::Conflict(format!(
+            "lease cannot be claimed at term {expect_term} (current term {cur_term}, state {state})"
+        )));
+    }
+
+    let next_term = cur_term + 1;
+    let now = OffsetDateTime::now_utc();
+    let expires_at = now + Duration::seconds(LEASE_TTL_SECS);
+    sqlx::query(
+        "UPDATE bot_leases \
+         SET term = $3, state = 'held', holder_machine = $4, offered_to = NULL, \
+             granted_at = $5, expires_at = $6, cert_serial = $7 \
+         WHERE tenant_id = $1 AND bot_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(bot_id)
+    .bind(next_term)
+    .bind(machine_id)
+    .bind(now)
+    .bind(expires_at)
+    .bind(cert_serial)
+    .execute(&mut **tx)
+    .await?;
+
+    let token = bot_token::issue(tx, tenant, bot_id, machine_id, next_term, cert_serial, expires_at).await?;
+    let actor = BotAuditActor {
+        tenant_id: tenant,
+        bot_id,
+        bot_name,
+        machine_id,
+        machine_name: machine_name.to_string(),
+        term: next_term,
+        on_behalf_of: None,
+        on_behalf_of_name: None,
+    };
+    audit::append_bot(
+        tx,
+        &actor,
+        "bot.lease_claimed",
+        &format!("bot:{bot_id}"),
+        serde_json::json!({ "prevTerm": cur_term, "term": next_term }),
+    )
+    .await?;
+
+    Ok((
+        LeaseOutcome {
+            term: next_term,
+            state: "held".into(),
+            ttl_ms: LEASE_TTL_SECS * 1000,
+            expires_at,
+        },
+        token,
+    ))
+}
+
+/// Offer an active lease to `target_machine` (`Held(S, t) -> Offered(T, t+1)`),
+/// immediately revoking S's `bpe_b_...` credential.
+#[allow(clippy::too_many_arguments)]
+pub async fn offer_lease(
+    tx: &mut Tx,
+    tenant: TenantId,
+    bot_id: Uuid,
+    holder_machine: Uuid,
+    holder_name: &str,
+    target_machine: Uuid,
+    expect_term: i64,
+) -> Result<LeaseOutcome> {
+    let row = sqlx::query(
+        "SELECT l.term, l.state, l.holder_machine, b.name AS bot_name \
+         FROM bot_leases l JOIN org_bots b ON b.tenant_id = l.tenant_id AND b.id = l.bot_id \
+         WHERE l.tenant_id = $1 AND l.bot_id = $2 FOR UPDATE OF l",
+    )
+    .bind(tenant.0)
+    .bind(bot_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::NotFound)?;
+
+    let cur_term: i64 = row.get("term");
+    let state: String = row.get("state");
+    let cur_holder: Option<Uuid> = row.get("holder_machine");
+    let bot_name: String = row.get("bot_name");
+
+    if state != "held" || cur_holder != Some(holder_machine) || cur_term != expect_term {
+        return Err(Error::Conflict("caller does not hold current lease term".into()));
+    }
+
+    let next_term = cur_term + 1;
+    let now = OffsetDateTime::now_utc();
+    sqlx::query(
+        "UPDATE bot_leases \
+         SET term = $3, state = 'offered', holder_machine = NULL, offered_to = $4, granted_at = $5 \
+         WHERE tenant_id = $1 AND bot_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(bot_id)
+    .bind(next_term)
+    .bind(target_machine)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    bot_token::revoke_for_bot(tx, tenant, bot_id).await?;
+    let actor = BotAuditActor {
+        tenant_id: tenant,
+        bot_id,
+        bot_name,
+        machine_id: holder_machine,
+        machine_name: holder_name.to_string(),
+        term: next_term,
+        on_behalf_of: None,
+        on_behalf_of_name: None,
+    };
+    audit::append_bot(
+        tx,
+        &actor,
+        "bot.lease_offered",
+        &format!("bot:{bot_id}"),
+        serde_json::json!({ "offeredTo": target_machine, "term": next_term }),
+    )
+    .await?;
+
+    Ok(LeaseOutcome {
+        term: next_term,
+        state: "offered".into(),
+        ttl_ms: 0,
+        expires_at: now,
+    })
+}
+
+/// Request payload for an online authority admission claim.
+#[derive(Clone, Debug)]
+pub struct AdmitActionRequest {
+    pub action_id: String,
+    pub input_digest: [u8; 32],
+    pub capability: String,
+    pub resource_kind: String,
+    pub resource: String,
+    pub machine_name: String,
+    pub on_behalf_of: Option<UserId>,
+    pub summary: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdmitOutcome {
+    Admitted {
+        admission_id: Uuid,
+        term: i64,
+        expires_at: OffsetDateTime,
+    },
+    PendingApproval {
+        request_id: Uuid,
+    },
+    Denied {
+        reason: AdmissionDenialReason,
+        rule: String,
+    },
+}
+
+/// Map a bot capability string to the org user `Permission` required for `human ∩ bot` intersection.
+pub fn required_user_permission(capability: &str) -> Option<Permission> {
+    match capability {
+        "design.read" | "thread.read" | "project.list" | "projection.read" => {
+            Some(Permission::BoardsRead)
+        }
+        "design.write" | "thread.launch" | "thread.steer" | "build.run" | "board.write" => {
+            Some(Permission::BoardsWrite)
+        }
+        "order.place" => Some(Permission::OrdersWrite),
+        cap if cap.starts_with("secret.use") => Some(Permission::SecretsRead),
+        _ => Some(Permission::BotsOperate),
+    }
+}
+
+fn match_grant_specificity(
+    g_cap: &str,
+    g_kind: &str,
+    g_res: &str,
+    cap: &str,
+    kind: &str,
+    res: &str,
+) -> Option<u8> {
+    if g_cap != "*" && g_cap != cap {
+        return None;
+    }
+    if g_kind != "*" && g_kind != kind {
+        return None;
+    }
+    if g_res == res {
+        Some(3)
+    } else if let Some(prefix) = g_res.strip_suffix('*') {
+        if prefix.is_empty() {
+            Some(1)
+        } else if res.starts_with(prefix) {
+            Some(2)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Online authority admission claim executed inside the SAME serial transaction (`FOR UPDATE`)
+/// that verifies `(holder_machine, term, expires_at > now())` on `bot_leases`.
+pub async fn admit_action(
+    tx: &mut Tx,
+    bot: &BotPrincipal,
+    req: &AdmitActionRequest,
+) -> Result<AdmitOutcome> {
+    // 1. Lock bot_leases row FOR UPDATE and verify live (holder, term, expiry, cert_serial).
+    let lease = sqlx::query(
+        "SELECT l.state, l.holder_machine, l.term, l.cert_serial, (l.expires_at > now()) AS live, \
+                b.status AS bot_status, b.name AS bot_name \
+         FROM bot_leases l \
+         JOIN org_bots b ON b.tenant_id = l.tenant_id AND b.id = l.bot_id \
+         WHERE l.tenant_id = $1 AND l.bot_id = $2 FOR UPDATE OF l",
+    )
+    .bind(bot.tenant_id.0)
+    .bind(bot.bot_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let Some(lease) = lease else {
+        return Ok(AdmitOutcome::Denied {
+            reason: AdmissionDenialReason::StaleLease,
+            rule: "lease.missing".into(),
+        });
+    };
+
+    if lease.get::<String, _>("bot_status") != "active" {
+        return Ok(AdmitOutcome::Denied {
+            reason: AdmissionDenialReason::BotInactive,
+            rule: "bot.inactive".into(),
+        });
+    }
+    let state: String = lease.get("state");
+    let holder: Option<Uuid> = lease.get("holder_machine");
+    let term: i64 = lease.get("term");
+    let cert_serial: String = lease.get("cert_serial");
+    let live: bool = lease.get("live");
+    if state != "held" || holder != Some(bot.machine_id) || term != bot.term || cert_serial != bot.cert_serial || !live {
+        return Ok(AdmitOutcome::Denied {
+            reason: AdmissionDenialReason::StaleLease,
+            rule: "lease.not_current_holder".into(),
+        });
+    }
+
+    // 2. Human ∩ Bot permission intersection for interactive calls.
+    let mut on_behalf_of_name: Option<String> = None;
+    if let Some(uid) = req.on_behalf_of {
+        let urow = sqlx::query(
+            "SELECT role, status, display_name FROM users WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(bot.tenant_id.0)
+        .bind(uid.0)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(urow) = urow else {
+            return Ok(AdmitOutcome::Denied {
+                reason: AdmissionDenialReason::HumanInactive,
+                rule: "human.not_found".into(),
+            });
+        };
+        if urow.get::<String, _>("status") != "active" {
+            return Ok(AdmitOutcome::Denied {
+                reason: AdmissionDenialReason::HumanInactive,
+                rule: "human.inactive".into(),
+            });
+        }
+        on_behalf_of_name = Some(urow.get("display_name"));
+        let role = Role::parse(&urow.get::<String, _>("role"))?;
+        if let Some(perm) = required_user_permission(&req.capability) {
+            if !role.has(perm) {
+                return Ok(AdmitOutcome::Denied {
+                    reason: AdmissionDenialReason::HumanLacksPermission,
+                    rule: format!("human.lacks.{}", perm.scope()),
+                });
+            }
+        }
+    }
+
+    // 3. Evaluate active bot_grants (most specific resource first, deny > approve > allow, default deny).
+    let grant_rows = sqlx::query(
+        "SELECT id, capability, resource_kind, resource, effect \
+         FROM bot_grants \
+         WHERE tenant_id = $1 AND bot_id = $2 \
+           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
+    )
+    .bind(bot.tenant_id.0)
+    .bind(bot.bot_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut best_spec = 0u8;
+    let mut best_effect: Option<(String, Uuid)> = None;
+    for r in grant_rows {
+        let g_id: Uuid = r.get("id");
+        let g_cap: String = r.get("capability");
+        let g_kind: String = r.get("resource_kind");
+        let g_res: String = r.get("resource");
+        let g_eff: String = r.get("effect");
+        let Some(spec) = match_grant_specificity(
+            &g_cap,
+            &g_kind,
+            &g_res,
+            &req.capability,
+            &req.resource_kind,
+            &req.resource,
+        ) else {
+            continue;
+        };
+        let rank = |e: &str| match e {
+            "deny" => 3u8,
+            "approve" => 2,
+            "allow" => 1,
+            _ => 0,
+        };
+        if spec > best_spec
+            || (spec == best_spec && best_effect.as_ref().map_or(true, |(cur, _)| rank(&g_eff) > rank(cur)))
+        {
+            best_spec = spec;
+            best_effect = Some((g_eff, g_id));
+        }
+    }
+
+    let actor = BotAuditActor {
+        tenant_id: bot.tenant_id,
+        bot_id: bot.bot_id,
+        bot_name: lease.get("bot_name"),
+        machine_id: bot.machine_id,
+        machine_name: req.machine_name.clone(),
+        term: bot.term,
+        on_behalf_of: req.on_behalf_of,
+        on_behalf_of_name,
+    };
+
+    match best_effect {
+        None => {
+            audit::append_bot(
+                tx,
+                &actor,
+                "bot.act_denied",
+                &format!("{}:{}", req.resource_kind, req.resource),
+                serde_json::json!({ "cap": req.capability, "reason": AdmissionDenialReason::BotLacksGrant.as_str() }),
+            )
+            .await?;
+            return Ok(AdmitOutcome::Denied {
+                reason: AdmissionDenialReason::BotLacksGrant,
+                rule: "default.deny".into(),
+            });
+        }
+        Some((ref eff, gid)) if eff == "deny" => {
+            audit::append_bot(
+                tx,
+                &actor,
+                "bot.act_denied",
+                &format!("{}:{}", req.resource_kind, req.resource),
+                serde_json::json!({ "cap": req.capability, "grantId": gid, "reason": AdmissionDenialReason::GrantExplicitlyDenied.as_str() }),
+            )
+            .await?;
+            return Ok(AdmitOutcome::Denied {
+                reason: AdmissionDenialReason::GrantExplicitlyDenied,
+                rule: format!("grant:{gid}"),
+            });
+        }
+        Some((ref eff, _)) if eff == "approve" => {
+            let subject = format!("bot:{}:{}:{}:{}", bot.bot_id, req.capability, req.resource_kind, req.resource);
+            let approval = policy::require_approval_for_bot(
+                tx,
+                &actor,
+                GateKind::BotAction {
+                    capability: req.capability.clone(),
+                },
+                &subject,
+                req.summary.clone(),
+                true,
+            )
+            .await?;
+            match approval {
+                Approval::Approved { .. } | Approval::NotRequired => {}
+                Approval::Pending { request_id } => {
+                    return Ok(AdmitOutcome::PendingApproval { request_id });
+                }
+                Approval::Rejected { request_id, .. } => {
+                    return Ok(AdmitOutcome::Denied {
+                        reason: AdmissionDenialReason::GrantExplicitlyDenied,
+                        rule: format!("approval:{request_id}:rejected"),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 4. Transactional idempotency + `outcome_unknown` check in `bot_action_admissions`.
+    let existing = sqlx::query(
+        "SELECT admission_id, input_digest, status, term, expires_at \
+         FROM bot_action_admissions \
+         WHERE tenant_id = $1 AND bot_id = $2 AND action_id = $3 FOR UPDATE",
+    )
+    .bind(bot.tenant_id.0)
+    .bind(bot.bot_id)
+    .bind(&req.action_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    if let Some(ex) = existing {
+        let ex_dig: Vec<u8> = ex.get("input_digest");
+        if ex_dig.as_slice() != req.input_digest.as_slice() {
+            return Ok(AdmitOutcome::Denied {
+                reason: AdmissionDenialReason::DigestMismatch,
+                rule: "admission.digest_mismatch".into(),
+            });
+        }
+        let ex_status: String = ex.get("status");
+        if ex_status == "outcome_unknown" {
+            return Ok(AdmitOutcome::Denied {
+                reason: AdmissionDenialReason::OutcomeUnknownNoAutoRetry,
+                rule: "admission.outcome_unknown".into(),
+            });
+        }
+        return Ok(AdmitOutcome::Admitted {
+            admission_id: ex.get("admission_id"),
+            term: ex.get("term"),
+            expires_at: ex.get("expires_at"),
+        });
+    }
+
+    let admission_id = Uuid::new_v4();
+    let expires_at = OffsetDateTime::now_utc() + Duration::seconds(ADMISSION_TTL_SECS);
+    sqlx::query(
+        "INSERT INTO bot_action_admissions \
+         (tenant_id, bot_id, action_id, admission_id, machine_id, term, input_digest, capability, resource_kind, resource, on_behalf_of, status, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'reserved', $12)",
+    )
+    .bind(bot.tenant_id.0)
+    .bind(bot.bot_id)
+    .bind(&req.action_id)
+    .bind(admission_id)
+    .bind(bot.machine_id)
+    .bind(bot.term)
+    .bind(req.input_digest.as_slice())
+    .bind(&req.capability)
+    .bind(&req.resource_kind)
+    .bind(&req.resource)
+    .bind(req.on_behalf_of.map(|u| u.0))
+    .bind(expires_at)
+    .execute(&mut **tx)
+    .await?;
+
+    audit::append_bot(
+        tx,
+        &actor,
+        "bot.act_admitted",
+        &format!("{}:{}", req.resource_kind, req.resource),
+        serde_json::json!({
+            "admissionId": admission_id,
+            "actionId": req.action_id,
+            "cap": req.capability,
+        }),
+    )
+    .await?;
+
+    Ok(AdmitOutcome::Admitted {
+        admission_id,
+        term: bot.term,
+        expires_at,
+    })
+}
+
+/// Mount the remote-hub mTLS bot runtime routes (`POST /v1/relay/vm/bots/lease`,
+/// `POST /v1/relay/vm/bots/act`). Mount ONLY on the mTLS listener that injects
+/// `VerifiedBoatIdentity`.
+pub fn vm_mtls_router(ctx: AppCtx) -> Router {
+    Router::new()
+        .route("/v1/relay/vm/bots/lease", post(handle_vm_lease))
+        .route("/v1/relay/vm/bots/act", post(handle_vm_act))
+        .with_state(ctx)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VmLeaseReq {
+    bot_id: Uuid,
+    op: String,
+    expect_term: i64,
+    #[serde(default)]
+    to: Option<Uuid>,
+    #[serde(default)]
+    machine_name: Option<String>,
+}
+
+async fn handle_vm_lease(
+    State(ctx): State<AppCtx>,
+    ident: Option<Extension<VerifiedBoatIdentity>>,
+    Json(req): Json<VmLeaseReq>,
+) -> Result<Json<serde_json::Value>> {
+    let Extension(id) = ident.ok_or(Error::Unauthorized)?;
+    let machine_name = req.machine_name.as_deref().unwrap_or("remote-hub");
+    let mut tx = ctx.db.tenant_tx(id.tenant_id).await?;
+    let resp = match req.op.as_str() {
+        "claim" => {
+            let (out, tok) = claim_lease(
+                &mut tx,
+                id.tenant_id,
+                req.bot_id,
+                id.vm_id,
+                machine_name,
+                &id.serial_hex,
+                req.expect_term,
+            )
+            .await?;
+            serde_json::json!({
+                "term": out.term,
+                "state": out.state,
+                "ttlMs": out.ttl_ms,
+                "token": tok.expose(),
+            })
+        }
+        "offer" => {
+            let target = req.to.ok_or_else(|| Error::invalid("offer requires `to` machine id"))?;
+            let out = offer_lease(
+                &mut tx,
+                id.tenant_id,
+                req.bot_id,
+                id.vm_id,
+                machine_name,
+                target,
+                req.expect_term,
+            )
+            .await?;
+            serde_json::json!({
+                "term": out.term,
+                "state": out.state,
+            })
+        }
+        _ => return Err(Error::invalid("unsupported lease op")),
+    };
+    tx.commit().await?;
+    Ok(Json(resp))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VmActReq {
+    action_id: String,
+    input_digest_hex: String,
+    capability: String,
+    resource_kind: String,
+    resource: String,
+    #[serde(default)]
+    machine_name: Option<String>,
+    #[serde(default)]
+    on_behalf_of: Option<Uuid>,
+    #[serde(default)]
+    summary: serde_json::Value,
+}
+
+async fn handle_vm_act(
+    State(ctx): State<AppCtx>,
+    ident: Option<Extension<VerifiedBoatIdentity>>,
+    headers: HeaderMap,
+    Json(req): Json<VmActReq>,
+) -> Result<(StatusCode, Json<serde_json::Value>)> {
+    let Extension(id) = ident.ok_or(Error::Unauthorized)?;
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or(Error::Unauthorized)?;
+    if !bot_token::looks_like(bearer) {
+        return Err(Error::Unauthorized);
+    }
+    let bot = bot_token::verify(&ctx, bearer).await?;
+    if bot.tenant_id != id.tenant_id || bot.machine_id != id.vm_id || bot.cert_serial != id.serial_hex {
+        return Err(Error::Unauthorized);
+    }
+    let raw_dig = hex::decode(&req.input_digest_hex).map_err(|_| Error::invalid("invalid inputDigestHex"))?;
+    let input_digest: [u8; 32] = raw_dig
+        .try_into()
+        .map_err(|_| Error::invalid("inputDigestHex must be 32 bytes"))?;
+
+    let mut tx = ctx.db.tenant_tx(id.tenant_id).await?;
+    let out = admit_action(
+        &mut tx,
+        &bot,
+        &AdmitActionRequest {
+            action_id: req.action_id,
+            input_digest,
+            capability: req.capability,
+            resource_kind: req.resource_kind,
+            resource: req.resource,
+            machine_name: req.machine_name.unwrap_or_else(|| "remote-hub".into()),
+            on_behalf_of: req.on_behalf_of.map(UserId),
+            summary: req.summary,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok(match out {
+        AdmitOutcome::Admitted {
+            admission_id,
+            term,
+            expires_at,
+        } => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "decision": "admitted",
+                "admissionId": admission_id,
+                "term": term,
+                "expiresAtMs": (expires_at.unix_timestamp_nanos() / 1_000_000) as i64,
+            })),
+        ),
+        AdmitOutcome::PendingApproval { request_id } => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "decision": "pending_approval",
+                "requestId": request_id,
+            })),
+        ),
+        AdmitOutcome::Denied { reason, rule } => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "decision": "denied",
+                "reasonCode": reason.as_str(),
+                "rule": rule,
+            })),
+        ),
+    })
+}

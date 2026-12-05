@@ -100,6 +100,54 @@ pub async fn append_system(
     append_raw(tx, tenant, "system", component, action, target, details).await
 }
 
+/// Structured actor metadata for an org bot audit entry (`actor_kind = "bot"`).
+/// Stores both the bot and the human it acted on behalf of (when interactive),
+/// never a token prefix or secret value.
+#[derive(Clone, Debug)]
+pub struct BotAuditActor {
+    pub tenant_id: TenantId,
+    pub bot_id: uuid::Uuid,
+    pub bot_name: String,
+    pub machine_id: uuid::Uuid,
+    pub machine_name: String,
+    pub term: i64,
+    pub on_behalf_of: Option<crate::UserId>,
+    pub on_behalf_of_name: Option<String>,
+}
+
+/// Record an action by an org bot (`actor_kind = "bot"`), enriching `details`
+/// with structured bot/machine/term/onBehalfOf attribution.
+pub async fn append_bot(
+    tx: &mut Tx,
+    actor: &BotAuditActor,
+    action: &str,
+    target: &str,
+    mut details: serde_json::Value,
+) -> Result<i64> {
+    if let Some(obj) = details.as_object_mut() {
+        obj.insert("botName".into(), serde_json::json!(actor.bot_name));
+        obj.insert("machineId".into(), serde_json::json!(actor.machine_id));
+        obj.insert("machineName".into(), serde_json::json!(actor.machine_name));
+        obj.insert("term".into(), serde_json::json!(actor.term));
+        if let Some(uid) = actor.on_behalf_of {
+            obj.insert("onBehalfOf".into(), serde_json::json!(uid.0));
+        }
+        if let Some(name) = &actor.on_behalf_of_name {
+            obj.insert("onBehalfOfName".into(), serde_json::json!(name));
+        }
+    }
+    append_raw(
+        tx,
+        actor.tenant_id,
+        "bot",
+        &actor.bot_id.to_string(),
+        action,
+        target,
+        details,
+    )
+    .await
+}
+
 async fn append_raw(
     tx: &mut Tx,
     tenant: TenantId,

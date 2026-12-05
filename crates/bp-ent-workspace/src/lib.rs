@@ -22,6 +22,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bot_runtime;
+pub mod bot_token;
 pub mod bots;
 mod common;
 pub mod hub_sync;

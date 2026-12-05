@@ -161,6 +161,9 @@ pub enum GateKind {
     EnableExternalMcp,
     ApproveSkillScripts,
     SpendOverBudget { amount_cents: i64 },
+    BotAction { capability: String },
+    BotMigrate,
+    BotSecretAccess,
 }
 
 impl GateKind {
@@ -172,6 +175,9 @@ impl GateKind {
             GateKind::EnableExternalMcp => "enable_external_mcp",
             GateKind::ApproveSkillScripts => "approve_skill_scripts",
             GateKind::SpendOverBudget { .. } => "spend_over_budget",
+            GateKind::BotAction { .. } => "bot_action",
+            GateKind::BotMigrate => "bot_migrate",
+            GateKind::BotSecretAccess => "bot_secret_access",
         }
     }
 }
@@ -200,6 +206,12 @@ pub struct ApprovalGates {
     #[serde(default = "default_skill_scripts_gate")]
     pub approve_skill_scripts: GateRule,
     pub spend_over_budget: GateRule,
+    #[serde(default = "default_bot_gate")]
+    pub bot_action: GateRule,
+    #[serde(default = "default_bot_gate")]
+    pub bot_migrate: GateRule,
+    #[serde(default = "default_bot_gate")]
+    pub bot_secret_access: GateRule,
     /// Let the requester approve their own request (single-admin orgs).
     /// Off by default: approvals are four-eyes.
     #[serde(default)]
@@ -210,6 +222,10 @@ pub struct ApprovalGates {
 }
 
 fn default_skill_scripts_gate() -> GateRule {
+    GateRule { enabled: true, threshold_cents: None, approvers: vec![Role::OrgAdmin], agents_only: false }
+}
+
+fn default_bot_gate() -> GateRule {
     GateRule { enabled: true, threshold_cents: None, approvers: vec![Role::OrgAdmin], agents_only: false }
 }
 
@@ -228,6 +244,9 @@ impl Default for ApprovalGates {
             enable_external_mcp: rule(&[Role::OrgAdmin]),
             approve_skill_scripts: default_skill_scripts_gate(),
             spend_over_budget: rule(&[Role::OrgAdmin]),
+            bot_action: default_bot_gate(),
+            bot_migrate: default_bot_gate(),
+            bot_secret_access: default_bot_gate(),
             allow_self_approval: false,
             ttl_hours: default_ttl_hours(),
         }
@@ -235,13 +254,16 @@ impl Default for ApprovalGates {
 }
 
 impl ApprovalGates {
-    pub const GATES: [&'static str; 6] = [
+    pub const GATES: [&'static str; 9] = [
         "place_order",
         "modify_released_part",
         "modify_released_board",
         "enable_external_mcp",
         "approve_skill_scripts",
         "spend_over_budget",
+        "bot_action",
+        "bot_migrate",
+        "bot_secret_access",
     ];
 
     pub fn rule_mut(&mut self, gate: &str) -> Option<&mut GateRule> {
@@ -252,6 +274,9 @@ impl ApprovalGates {
             "enable_external_mcp" => &mut self.enable_external_mcp,
             "approve_skill_scripts" => &mut self.approve_skill_scripts,
             "spend_over_budget" => &mut self.spend_over_budget,
+            "bot_action" => &mut self.bot_action,
+            "bot_migrate" => &mut self.bot_migrate,
+            "bot_secret_access" => &mut self.bot_secret_access,
             _ => return None,
         })
     }
@@ -264,6 +289,9 @@ impl ApprovalGates {
             "enable_external_mcp" => &self.enable_external_mcp,
             "approve_skill_scripts" => &self.approve_skill_scripts,
             "spend_over_budget" => &self.spend_over_budget,
+            "bot_action" => &self.bot_action,
+            "bot_migrate" => &self.bot_migrate,
+            "bot_secret_access" => &self.bot_secret_access,
             _ => return None,
         })
     }
@@ -288,6 +316,9 @@ impl ApprovalGates {
             &self.enable_external_mcp,
             &self.approve_skill_scripts,
             &self.spend_over_budget,
+            &self.bot_action,
+            &self.bot_migrate,
+            &self.bot_secret_access,
         ] {
             if r.enabled && r.approvers.is_empty() {
                 return Err(Error::invalid("an enabled gate needs at least one approver role"));
@@ -671,6 +702,113 @@ pub async fn require_approval(
     .execute(&mut **tx)
     .await?;
     audit::append(tx, principal, "approval.requested", &format!("approval:{id}"), serde_json::json!({ "gate": name, "subject": subject })).await?;
+    Ok(Approval::Pending { request_id: id })
+}
+
+/// Dedicated approval gate for an org bot principal.
+///
+/// Bots are NEVER passed as a user `Principal` into [`require_approval`].
+/// This helper binds the approval to the payload hash of `(gate, subject, summary)`,
+/// enforces single-use consumption, enriches `summary` with structured bot/machine/human
+/// attribution for the Approvals portal, and writes `audit::append_bot`.
+pub async fn require_approval_for_bot(
+    tx: &mut Tx,
+    actor: &audit::BotAuditActor,
+    gate: GateKind,
+    subject: &str,
+    mut summary: serde_json::Value,
+    force_require: bool,
+) -> Result<Approval> {
+    let tenant = actor.tenant_id;
+    let (_, gates) = load(tx, tenant).await?;
+    // Bots always count as non-session agents (`UserToken` for `agents_only` evaluation).
+    if !force_require && !gates.needs_approval(&gate, AuthKind::UserToken) {
+        return Ok(Approval::NotRequired);
+    }
+    let name = gate.name();
+    if let Some(obj) = summary.as_object_mut() {
+        obj.entry("bot".to_string()).or_insert_with(|| {
+            serde_json::json!({ "id": actor.bot_id, "name": actor.bot_name })
+        });
+        obj.entry("machine".to_string()).or_insert_with(|| {
+            serde_json::json!({ "id": actor.machine_id, "name": actor.machine_name })
+        });
+        obj.entry("gateKind".to_string()).or_insert_with(|| serde_json::json!(name));
+        if let Some(uid) = actor.on_behalf_of {
+            obj.entry("onBehalfOf".to_string()).or_insert_with(|| {
+                serde_json::json!({ "id": uid.0, "name": actor.on_behalf_of_name })
+            });
+        }
+        obj.entry("offeredScopes".to_string())
+            .or_insert_with(|| serde_json::json!(["once", "until_time", "this_project"]));
+    }
+    let hash = payload_hash(name, subject, &summary);
+
+    sqlx::query("UPDATE approval_requests SET status = 'expired' WHERE tenant_id = $1 AND status IN ('pending', 'approved') AND expires_at < now()")
+        .bind(tenant.0)
+        .execute(&mut **tx)
+        .await?;
+
+    let existing = sqlx::query(
+        "SELECT id, status, reason FROM approval_requests \
+         WHERE tenant_id = $1 AND gate = $2 AND subject = $3 AND payload_hash = $4 \
+           AND status IN ('pending', 'approved', 'rejected') \
+         ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
+    )
+    .bind(tenant.0)
+    .bind(name)
+    .bind(subject)
+    .bind(&hash)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    if let Some(r) = existing {
+        let id: Uuid = r.get("id");
+        match r.get::<String, _>("status").as_str() {
+            "approved" => {
+                sqlx::query("UPDATE approval_requests SET status = 'consumed' WHERE tenant_id = $1 AND id = $2")
+                    .bind(tenant.0)
+                    .bind(id)
+                    .execute(&mut **tx)
+                    .await?;
+                audit::append_bot(
+                    tx,
+                    actor,
+                    "approval.consumed",
+                    &format!("approval:{id}"),
+                    serde_json::json!({ "gate": name, "subject": subject }),
+                )
+                .await?;
+                return Ok(Approval::Approved { request_id: id });
+            }
+            "pending" => return Ok(Approval::Pending { request_id: id }),
+            _ => return Ok(Approval::Rejected { request_id: id, reason: r.get("reason") }),
+        }
+    }
+
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO approval_requests (id, tenant_id, gate, subject, payload_hash, summary, requested_by, requested_via, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'bot', now() + make_interval(hours => $8))",
+    )
+    .bind(id)
+    .bind(tenant.0)
+    .bind(name)
+    .bind(subject)
+    .bind(&hash)
+    .bind(&summary)
+    .bind(actor.bot_id)
+    .bind(gates.ttl_hours as i32)
+    .execute(&mut **tx)
+    .await?;
+    audit::append_bot(
+        tx,
+        actor,
+        "approval.requested",
+        &format!("approval:{id}"),
+        serde_json::json!({ "gate": name, "subject": subject }),
+    )
+    .await?;
     Ok(Approval::Pending { request_id: id })
 }
 
