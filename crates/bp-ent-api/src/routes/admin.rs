@@ -792,35 +792,44 @@ struct DecideOut {
     grant: Option<CreatedGrantOut>,
 }
 
-async fn decide_approval(State(st): State<ApiState>, p: Principal, Path(id): Path<Uuid>, Json(req): Json<DecideReq>) -> Result<Json<DecideOut>> {
-    let approve = match req.decision.as_str() {
-        "approved" | "approve" => true,
-        "rejected" | "reject" => false,
-        _ => return Err(Error::invalid("decision must be approved or rejected")),
-    };
-    let parsed_scope = match req.scope.as_deref().unwrap_or("once") {
-        "once" => bp_ent_workspace::bot_runtime::ApprovalScope::Once,
+fn is_bot_approval_gate(gate: &str) -> bool {
+    matches!(gate, "bot_action" | "bot_migrate" | "bot_secret_access")
+}
+
+fn parse_decide_scope(
+    scope: Option<&str>,
+    until: Option<&str>,
+) -> Result<bp_ent_workspace::bot_runtime::ApprovalScope> {
+    match scope.unwrap_or("once") {
+        "once" => Ok(bp_ent_workspace::bot_runtime::ApprovalScope::Once),
         "until_time" => {
-            let raw = req
-                .until
-                .as_deref()
+            let raw = until
                 .ok_or_else(|| Error::invalid("until_time scope requires `until` RFC3339 timestamp"))?;
             let ts = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
                 .map_err(|_| Error::invalid("invalid `until` RFC3339 timestamp"))?;
-            bp_ent_workspace::bot_runtime::ApprovalScope::UntilTime { until: ts }
+            Ok(bp_ent_workspace::bot_runtime::ApprovalScope::UntilTime { until: ts })
         }
         "this_project" => {
-            let ts = match req.until.as_deref() {
+            let ts = match until {
                 Some(raw) => Some(
                     time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
                         .map_err(|_| Error::invalid("invalid `until` RFC3339 timestamp"))?,
                 ),
                 None => None,
             };
-            bp_ent_workspace::bot_runtime::ApprovalScope::ThisProject { until: ts }
+            Ok(bp_ent_workspace::bot_runtime::ApprovalScope::ThisProject { until: ts })
         }
-        _ => return Err(Error::invalid("scope must be once, until_time, or this_project")),
+        _ => Err(Error::invalid("scope must be once, until_time, or this_project")),
+    }
+}
+
+async fn decide_approval(State(st): State<ApiState>, p: Principal, Path(id): Path<Uuid>, Json(req): Json<DecideReq>) -> Result<Json<DecideOut>> {
+    let approve = match req.decision.as_str() {
+        "approved" | "approve" => true,
+        "rejected" | "reject" => false,
+        _ => return Err(Error::invalid("decision must be approved or rejected")),
     };
+    let parsed_scope = parse_decide_scope(req.scope.as_deref(), req.until.as_deref())?;
 
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
     // All the rules (session, approver role, four-eyes, still pending) live in core.
@@ -836,7 +845,7 @@ async fn decide_approval(State(st): State<ApiState>, p: Principal, Path(id): Pat
         .fetch_one(&mut *tx)
         .await?;
         let gate: String = row.get("gate");
-        if !matches!(gate.as_str(), "bot_action" | "bot_migrate" | "bot_secret_access") {
+        if !is_bot_approval_gate(&gate) {
             return Err(Error::invalid("scoped grants are only supported for bot approval gates"));
         }
         let subject: String = row.get("subject");
@@ -1026,4 +1035,38 @@ async fn rotate_key(State(st): State<ApiState>, p: Principal) -> Result<Json<Key
     audit::append(&mut tx, &p, "keys.dek_rotated", "tenant_keys", serde_json::json!({ "version": version })).await?;
     tx.commit().await?;
     Ok(Json(keys_out(&st, &p).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bp_ent_workspace::bot_runtime::ApprovalScope;
+
+    #[test]
+    fn decide_scope_parsing_and_bot_gate_check() {
+        assert_eq!(parse_decide_scope(None, None).unwrap(), ApprovalScope::Once);
+        assert_eq!(parse_decide_scope(Some("once"), None).unwrap(), ApprovalScope::Once);
+        // until_time without until -> 400 Invalid
+        assert!(parse_decide_scope(Some("until_time"), None).is_err());
+        assert!(parse_decide_scope(Some("until_time"), Some("not-a-date")).is_err());
+        // valid RFC3339 -> UntilTime
+        assert!(matches!(
+            parse_decide_scope(Some("until_time"), Some("2027-01-01T00:00:00Z")).unwrap(),
+            ApprovalScope::UntilTime { .. }
+        ));
+        // this_project without until -> until_revoked (None)
+        assert_eq!(
+            parse_decide_scope(Some("this_project"), None).unwrap(),
+            ApprovalScope::ThisProject { until: None }
+        );
+        // unknown scope -> 400 Invalid
+        assert!(parse_decide_scope(Some("forever"), None).is_err());
+
+        // Only bot gates accept scoped grants
+        assert!(is_bot_approval_gate("bot_action"));
+        assert!(is_bot_approval_gate("bot_migrate"));
+        assert!(is_bot_approval_gate("bot_secret_access"));
+        assert!(!is_bot_approval_gate("place_order"));
+        assert!(!is_bot_approval_gate("enable_external_mcp"));
+    }
 }

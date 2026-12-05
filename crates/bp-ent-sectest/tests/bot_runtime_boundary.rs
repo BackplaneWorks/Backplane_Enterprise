@@ -271,7 +271,34 @@ async fn bot_lease_token_admission_and_approval_flow_db() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    assert!(grant_id.is_some());
+    let grant_id = grant_id.expect("UntilTime must create a grant row");
+
+    // 5b. Revoking the grant sets revoked_at; second revoke affects 0 rows (404),
+    //     and non-BotsGrant role (Engineer) cannot revoke grants (403).
+    assert!(!Role::Engineer.has(Permission::BotsGrant));
+    assert!(Role::OrgAdmin.has(Permission::BotsGrant));
+    let mut tx = begin_app_tx(&db.admin, tenant.0).await;
+    let res1 = sqlx::query(
+        "UPDATE bot_grants SET revoked_at = now() WHERE tenant_id = $1 AND bot_id = $2 AND id = $3 AND revoked_at IS NULL",
+    )
+    .bind(tenant.0)
+    .bind(bot_id)
+    .bind(grant_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(res1.rows_affected(), 1);
+    let res2 = sqlx::query(
+        "UPDATE bot_grants SET revoked_at = now() WHERE tenant_id = $1 AND bot_id = $2 AND id = $3 AND revoked_at IS NULL",
+    )
+    .bind(tenant.0)
+    .bind(bot_id)
+    .bind(grant_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(res2.rows_affected(), 0);
+    tx.commit().await.unwrap();
 
     // 6. Offer lease to machine_b -> immediately revokes machine_a's `bpe_b_...` token!
     let mut tx = begin_app_tx(&db.admin, tenant.0).await;

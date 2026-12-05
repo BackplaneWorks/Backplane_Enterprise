@@ -752,14 +752,30 @@ pub(crate) fn router(ctx: AppCtx) -> Router {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct GrantedByOut {
+    id: Uuid,
+    name: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceRefOut {
+    kind: String,
+    id: String,
+    name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct BotGrantOut {
     id: Uuid,
     bot_id: Uuid,
     capability: String,
     resource_kind: String,
     resource: String,
+    resource_ref: ResourceRefOut,
     effect: String,
-    granted_by: Uuid,
+    granted_by: GrantedByOut,
     created_at: String,
     expires_at: Option<String>,
     until_revoked: bool,
@@ -774,8 +790,11 @@ async fn list_bot_grants(
     p.require(Permission::BotsOperate)?;
     let mut tx = ctx.db.tenant_tx(p.tenant_id).await?;
     let rows = sqlx::query(
-        "SELECT id, bot_id, capability, resource_kind, resource, effect, granted_by, created_at, expires_at, revoked_at \
-         FROM bot_grants WHERE tenant_id = $1 AND bot_id = $2 ORDER BY created_at DESC",
+        "SELECT g.id, g.bot_id, g.capability, g.resource_kind, g.resource, g.effect, \
+                g.granted_by, u.display_name AS granted_by_name, g.created_at, g.expires_at, g.revoked_at \
+         FROM bot_grants g \
+         LEFT JOIN users u ON u.tenant_id = g.tenant_id AND u.id = g.granted_by \
+         WHERE g.tenant_id = $1 AND g.bot_id = $2 ORDER BY g.created_at DESC",
     )
     .bind(p.tenant_id.0)
     .bind(bot_id)
@@ -787,14 +806,24 @@ async fn list_bot_grants(
         .map(|r| {
             let exp: Option<OffsetDateTime> = r.get("expires_at");
             let rev: Option<OffsetDateTime> = r.get("revoked_at");
+            let rk: String = r.get("resource_kind");
+            let res: String = r.get("resource");
             BotGrantOut {
                 id: r.get("id"),
                 bot_id: r.get("bot_id"),
                 capability: r.get("capability"),
-                resource_kind: r.get("resource_kind"),
-                resource: r.get("resource"),
+                resource_ref: ResourceRefOut {
+                    kind: rk.clone(),
+                    id: res.clone(),
+                    name: res.clone(),
+                },
+                resource_kind: rk,
+                resource: res,
                 effect: r.get("effect"),
-                granted_by: r.get("granted_by"),
+                granted_by: GrantedByOut {
+                    id: r.get("granted_by"),
+                    name: r.get("granted_by_name"),
+                },
                 created_at: crate::common::rfc3339(r.get("created_at")),
                 until_revoked: exp.is_none(),
                 expires_at: crate::common::rfc3339_opt(exp),
