@@ -1,0 +1,63 @@
+#!/usr/sbin/nft -f
+# Backplane Enterprise — Tier 1 Bot Home Firecracker MicroVM Host nftables Policy
+#
+# Hard Multi-Tenant Network Isolation Invariants:
+# 1. Each microVM attaches to an isolated TAP device on a per-VM /30 RFC 6598
+#    subnet (100.64.x.y/30).
+# 2. East-West TAP-to-TAP traffic is unconditionally DROPPED.
+# 3. All RFC1918 private networks (10/8, 172.16/12, 192.168/16) are DROPPED
+#    from guest TAPs (except an explicitly allowlisted relay PrivateLink IP
+#    injected by the host boot unit, if configured).
+# 4. AWS IMDSv2 IPv4 (169.254.169.254/32), IPv4 link-local (169.254.0.0/16),
+#    and IMDSv2 IPv6 (fd00:ec2::254/128) + fe80::/10 are unconditionally DROPPED
+#    from all guest TAPs on both input and forward chains.
+# 5. Host loopback and host management services are unreachable from guest TAPs.
+
+table inet bp_microvm_isolation {
+    # Optional operator-populated set for bp-ent-relay PrivateLink / VPC endpoint IPs.
+    set relay_endpoints_v4 {
+        type ipv4_addr
+    }
+
+    chain input {
+        type filter hook input priority 0; policy accept;
+
+        # Block all traffic from guest TAP devices destined to the L1 host itself
+        # (including host loopback, SSH, host agent mTLS port, and IMDSv2).
+        iifname "tap*" ip daddr 169.254.169.254/32 counter drop
+        iifname "tap*" ip daddr 169.254.0.0/16 counter drop
+        iifname "tap*" ip6 daddr fd00:ec2::254/128 counter drop
+        iifname "tap*" ip6 daddr fe80::/10 counter drop
+        iifname "tap*" ip daddr 127.0.0.0/8 counter drop
+        iifname "tap*" ip6 daddr ::1/128 counter drop
+        iifname "tap*" counter drop
+    }
+
+    chain forward {
+        type filter hook forward priority 0; policy drop;
+
+        # Allow return traffic for established outbound sessions.
+        ct state established,related accept
+
+        # 1. Hard East-West isolation: zero TAP-to-TAP lateral movement.
+        iifname "tap*" oifname "tap*" counter drop
+
+        # 2. Hard IMDSv2 & link-local DROP (IPv4 + IPv6).
+        iifname "tap*" ip daddr 169.254.169.254/32 counter drop
+        iifname "tap*" ip daddr 169.254.0.0/16 counter drop
+        iifname "tap*" ip6 daddr fd00:ec2::254/128 counter drop
+        iifname "tap*" ip6 daddr fe80::/10 counter drop
+
+        # 3. Allow explicit bp-ent-relay VPC / PrivateLink endpoint before RFC1918 DROP.
+        iifname "tap*" ip daddr @relay_endpoints_v4 tcp dport { 443, 8443 } counter accept
+
+        # 4. Hard RFC1918 & CGNAT lateral DROP from all guest TAPs.
+        iifname "tap*" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8 } counter drop
+        iifname "tap*" ip6 daddr { fc00::/7, ::1/128 } counter drop
+
+        # 5. Allow guest outbound HTTPS / mTLS / DNS to public internet via primary NIC.
+        iifname "tap*" oifname != "tap*" tcp dport { 443, 8443 } counter accept
+        iifname "tap*" oifname != "tap*" udp dport 53 counter accept
+        iifname "tap*" oifname != "tap*" tcp dport 53 counter accept
+    }
+}

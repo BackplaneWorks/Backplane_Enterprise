@@ -1,5 +1,8 @@
-//! Boat VM lifecycle management, idle auto-stop, wake-on-connect, and
-//! compute-hour metering (`UsageRecord` for Stripe billing).
+//! Cloud VM lifecycle management, tier-routed provisioning, idle auto-stop,
+//! wake-on-connect, and compute-hour metering (`UsageRecord` for Stripe billing).
+
+#[path = "firecracker_provisioner.rs"]
+pub mod firecracker_provisioner;
 
 use crate::registry::TunnelRegistry;
 use async_trait::async_trait;
@@ -7,10 +10,71 @@ use bp_ent_core::{audit, Db, Error, Result, TenantId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+pub use firecracker_provisioner::{
+    DbVmPlacementStore, FirecrackerHostAgent, FirecrackerHostProvisioner, FirecrackerVmSpec,
+    HttpsMtlsHostAgent, InMemoryHostInventory, InMemoryVmPlacementStore, MicroVmHost,
+    MicroVmHostInventory, MockFirecrackerHostAgent, PgSchedulerHostInventory, VmPlacementStore,
+    BOT_HOME_GUEST_RAM_MIB, BOT_HOME_HOST_RESERVATION_MIB,
+};
+
+/// Two-tier Cloud Hub / Workspace VM classification (`boat_vms.vm_tier`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmTier {
+    BotHome,
+    CloudWorkspace,
+    Desktop,
+}
+
+impl VmTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::BotHome => "bot_home",
+            Self::CloudWorkspace => "cloud_workspace",
+            Self::Desktop => "desktop",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "bot_home" => Ok(Self::BotHome),
+            "cloud_workspace" => Ok(Self::CloudWorkspace),
+            "desktop" => Ok(Self::Desktop),
+            _ => Err(Error::invalid("unknown VM tier")),
+        }
+    }
+}
+
+/// CPU architecture for Bot Home and Cloud Workspace VMs (`boat_vms.arch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmArch {
+    X86_64,
+    Arm64,
+}
+
+impl VmArch {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Arm64 => "arm64",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "x86_64" => Ok(Self::X86_64),
+            "arm64" => Ok(Self::Arm64),
+            _ => Err(Error::invalid("unknown VM architecture")),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -196,6 +260,227 @@ impl VmProvisioner for LocalMockProvisioner {
 
     async fn list_running_all(&self) -> Result<Option<Vec<(TenantId, Uuid)>>> {
         Ok(self.live.lock().await.as_ref().map(|l| l.iter().copied().collect()))
+    }
+}
+
+/// Resolves a VM's [`VmTier`] so [`TierRouterProvisioner`] can dispatch
+/// `bot_home` to Firecracker and `cloud_workspace` to dedicated EC2.
+#[async_trait]
+pub trait VmTierResolver: Send + Sync {
+    async fn resolve_tier(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<VmTier>;
+}
+
+/// Tenant-RLS-backed [`VmTierResolver`] reading `boat_vms.vm_tier`.
+pub struct DbVmTierResolver {
+    db: Db,
+}
+
+impl DbVmTierResolver {
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait]
+impl VmTierResolver for DbVmTierResolver {
+    async fn resolve_tier(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<VmTier> {
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+        let tier: String = sqlx::query_scalar(
+            "SELECT vm_tier FROM boat_vms WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+        tx.commit().await?;
+        VmTier::parse(&tier)
+    }
+}
+
+/// In-memory [`VmTierResolver`] for unit tests.
+#[derive(Default)]
+pub struct InMemoryVmTierResolver {
+    pub tiers: Mutex<HashMap<(TenantId, Uuid), VmTier>>,
+}
+
+#[async_trait]
+impl VmTierResolver for InMemoryVmTierResolver {
+    async fn resolve_tier(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<VmTier> {
+        self.tiers
+            .lock()
+            .await
+            .get(&(tenant_id, vm_id))
+            .copied()
+            .ok_or(Error::NotFound)
+    }
+}
+
+/// Dispatches [`VmProvisioner`] lifecycle calls based on `boat_vms.vm_tier`:
+/// - `bot_home` → [`FirecrackerHostProvisioner`] (Tier 1 Always-On Bot Home)
+/// - `cloud_workspace` → [`Ec2VmProvisioner`] (Tier 2 Credit-Metered Cloud Workspace)
+/// - `desktop` → rejected (user-managed local machine)
+pub struct TierRouterProvisioner {
+    resolver: Arc<dyn VmTierResolver>,
+    bot_home: Arc<dyn VmProvisioner>,
+    cloud_workspace: Arc<dyn VmProvisioner>,
+}
+
+impl TierRouterProvisioner {
+    pub fn new(
+        resolver: Arc<dyn VmTierResolver>,
+        bot_home: Arc<dyn VmProvisioner>,
+        cloud_workspace: Arc<dyn VmProvisioner>,
+    ) -> Self {
+        Self {
+            resolver,
+            bot_home,
+            cloud_workspace,
+        }
+    }
+
+    async fn target(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<&Arc<dyn VmProvisioner>> {
+        match self.resolver.resolve_tier(tenant_id, vm_id).await? {
+            VmTier::BotHome => Ok(&self.bot_home),
+            VmTier::CloudWorkspace => Ok(&self.cloud_workspace),
+            VmTier::Desktop => Err(Error::invalid(
+                "desktop machines are user-managed and cannot be cloud-provisioned",
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl VmProvisioner for TierRouterProvisioner {
+    async fn start_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+        self.target(tenant_id, vm_id)
+            .await?
+            .start_vm(tenant_id, vm_id)
+            .await
+    }
+
+    async fn stop_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+        self.target(tenant_id, vm_id)
+            .await?
+            .stop_vm(tenant_id, vm_id)
+            .await
+    }
+
+    async fn terminate_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+        self.target(tenant_id, vm_id)
+            .await?
+            .terminate_vm(tenant_id, vm_id)
+            .await
+    }
+
+    async fn list_running_all(&self) -> Result<Option<Vec<(TenantId, Uuid)>>> {
+        let mut seen = HashSet::new();
+        let mut merged = Vec::new();
+        let mut any_supported = false;
+        for prov in [&self.bot_home, &self.cloud_workspace] {
+            if let Some(list) = prov.list_running_all().await? {
+                any_supported = true;
+                for pair in list {
+                    if seen.insert(pair) {
+                        merged.push(pair);
+                    }
+                }
+            }
+        }
+        Ok(any_supported.then_some(merged))
+    }
+
+    fn launches_machines(&self) -> bool {
+        self.bot_home.launches_machines() || self.cloud_workspace.launches_machines()
+    }
+
+    fn region(&self) -> Option<String> {
+        self.cloud_workspace
+            .region()
+            .or_else(|| self.bot_home.region())
+    }
+
+    fn kicad_version(&self) -> Option<String> {
+        self.cloud_workspace.kicad_version()
+    }
+}
+
+/// Coordinates user-initiated Cloud Workspace wake and free-drain sleep commands
+/// through a shared [`crate::mtls_server::ReadinessGate`] and [`VmProvisioner`],
+/// enforcing an optimistic `expected_generation` guard so stale UI requests
+/// cannot wake/sleep across a generation boundary or bypass ready-second billing.
+pub struct WorkspaceLifecycleController {
+    provisioner: Arc<dyn VmProvisioner>,
+    readiness_gate: crate::mtls_server::ReadinessGate,
+}
+
+impl WorkspaceLifecycleController {
+    pub fn new(
+        provisioner: Arc<dyn VmProvisioner>,
+        readiness_gate: crate::mtls_server::ReadinessGate,
+    ) -> Self {
+        Self {
+            provisioner,
+            readiness_gate,
+        }
+    }
+
+    /// Return the server-confirmed readiness snapshot (never exposes `attempt_nonce`).
+    pub fn status(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+    ) -> crate::mtls_server::ReadinessSnapshot {
+        self.readiness_gate.snapshot(tenant_id, vm_id)
+    }
+
+    /// Wake a Cloud Workspace after the caller has verified/reserved credits in
+    /// the ledger. Checks `expected_generation`, advances the readiness gate to
+    /// `Hydrating` (`billing_active = false` until a valid readiness receipt is
+    /// accepted), and starts the VM via the provisioner.
+    pub async fn wake_cloud_workspace(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        expected_generation: i64,
+        expected_manifest_rev: i64,
+    ) -> Result<crate::mtls_server::ReadinessSnapshot> {
+        let cur = self.readiness_gate.snapshot(tenant_id, vm_id);
+        if cur.workspace_generation != expected_generation {
+            return Err(Error::conflict(format!(
+                "workspace generation changed (expected {}, current {})",
+                expected_generation, cur.workspace_generation
+            )));
+        }
+        let next_gen = expected_generation + 1;
+        self.readiness_gate
+            .begin_generation(tenant_id, vm_id, next_gen, expected_manifest_rev);
+        if let Err(err) = self.provisioner.start_vm(tenant_id, vm_id).await {
+            self.readiness_gate.begin_save_and_drain(tenant_id, vm_id);
+            return Err(err);
+        }
+        Ok(self.readiness_gate.snapshot(tenant_id, vm_id))
+    }
+
+    /// Put a Cloud Workspace to sleep via the platform-funded 60s save-and-drain
+    /// window (`0 credits`). Immediately pauses paid billing in the shared
+    /// [`crate::mtls_server::ReadinessGate`] before stopping the VM.
+    pub async fn sleep_cloud_workspace_free_drain(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        expected_generation: i64,
+    ) -> Result<crate::mtls_server::ReadinessSnapshot> {
+        let cur = self.readiness_gate.snapshot(tenant_id, vm_id);
+        if cur.workspace_generation != expected_generation {
+            return Err(Error::conflict(format!(
+                "workspace generation changed (expected {}, current {})",
+                expected_generation, cur.workspace_generation
+            )));
+        }
+        self.readiness_gate.begin_save_and_drain(tenant_id, vm_id);
+        self.provisioner.stop_vm(tenant_id, vm_id).await?;
+        Ok(self.readiness_gate.snapshot(tenant_id, vm_id))
     }
 }
 
@@ -480,5 +765,64 @@ mod tests {
         sink.record_usage(&u1).await.unwrap();
         sink.record_usage(&u2).await.unwrap();
         assert_eq!(sink.records.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tier_router_dispatches_bot_home_and_cloud_workspace_and_rejects_desktop() {
+        let resolver = Arc::new(InMemoryVmTierResolver::default());
+        let bot_home = Arc::new(LocalMockProvisioner::tracking());
+        let cloud_ws = Arc::new(LocalMockProvisioner::tracking());
+
+        let t = TenantId::new();
+        let home_id = Uuid::new_v4();
+        let ws_id = Uuid::new_v4();
+        let desktop_id = Uuid::new_v4();
+        {
+            let mut map = resolver.tiers.lock().await;
+            map.insert((t, home_id), VmTier::BotHome);
+            map.insert((t, ws_id), VmTier::CloudWorkspace);
+            map.insert((t, desktop_id), VmTier::Desktop);
+        }
+
+        let router = TierRouterProvisioner::new(resolver, bot_home.clone(), cloud_ws.clone());
+        router.start_vm(t, home_id).await.unwrap();
+        router.start_vm(t, ws_id).await.unwrap();
+        assert!(router.start_vm(t, desktop_id).await.is_err());
+
+        assert_eq!(bot_home.actions.lock().await.as_slice(), &[(t, home_id, "start")]);
+        assert_eq!(cloud_ws.actions.lock().await.as_slice(), &[(t, ws_id, "start")]);
+
+        let running = router.list_running_all().await.unwrap().unwrap();
+        assert_eq!(running.len(), 2);
+        assert!(running.contains(&(t, home_id)));
+        assert!(running.contains(&(t, ws_id)));
+
+        router.stop_vm(t, ws_id).await.unwrap();
+        router.terminate_vm(t, home_id).await.unwrap();
+        assert_eq!(router.list_running_all().await.unwrap().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn workspace_lifecycle_controller_enforces_generation_guard_and_free_drain() {
+        let prov = Arc::new(LocalMockProvisioner::tracking());
+        let gate = crate::mtls_server::ReadinessGate::new();
+        let ctrl = WorkspaceLifecycleController::new(prov.clone(), gate.clone());
+        let t = TenantId::new();
+        let vm = Uuid::new_v4();
+
+        // Stale generation guard must be rejected.
+        assert!(ctrl.wake_cloud_workspace(t, vm, 99, 41).await.is_err());
+
+        // Wake advances generation to 2 in Hydrating phase with billing_active = false.
+        let snap = ctrl.wake_cloud_workspace(t, vm, 1, 41).await.unwrap();
+        assert_eq!(snap.workspace_generation, 2);
+        assert_eq!(snap.phase, crate::mtls_server::ReadinessPhase::Hydrating);
+        assert!(!snap.billing_active);
+
+        // Sleep with stale generation 1 is rejected; generation 2 enters free SaveDrain.
+        assert!(ctrl.sleep_cloud_workspace_free_drain(t, vm, 1).await.is_err());
+        let drained = ctrl.sleep_cloud_workspace_free_drain(t, vm, 2).await.unwrap();
+        assert_eq!(drained.phase, crate::mtls_server::ReadinessPhase::SaveDrain);
+        assert!(!drained.billing_active);
     }
 }

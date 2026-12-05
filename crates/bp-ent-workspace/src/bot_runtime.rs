@@ -37,6 +37,7 @@ pub enum AdmissionDenialReason {
     GrantExplicitlyDenied,
     DigestMismatch,
     OutcomeUnknownNoAutoRetry,
+    InsufficientCredits,
 }
 
 impl AdmissionDenialReason {
@@ -50,11 +51,12 @@ impl AdmissionDenialReason {
             AdmissionDenialReason::GrantExplicitlyDenied => "bot.deny.grant_explicitly_denied",
             AdmissionDenialReason::DigestMismatch => "bot.deny.digest_mismatch",
             AdmissionDenialReason::OutcomeUnknownNoAutoRetry => "bot.deny.outcome_unknown",
+            AdmissionDenialReason::InsufficientCredits => "bot.deny.insufficient_credits",
         }
     }
 }
 
-/// Complete list of admission denial reason codes for catalog parity tests.
+/// Complete list of core admission denial reason codes for catalog parity tests.
 pub const ALL_DENIAL_CODES: &[&str] = &[
     "bot.deny.inactive",
     "bot.deny.stale_lease",
@@ -65,6 +67,107 @@ pub const ALL_DENIAL_CODES: &[&str] = &[
     "bot.deny.digest_mismatch",
     "bot.deny.outcome_unknown",
 ];
+
+/// Credit-metered Cloud Workspace wake denial codes checked when a Bot Home
+/// requests `workspace.wake`.
+pub const WORKSPACE_WAKE_DENIAL_CODES: &[&str] = &["bot.deny.insufficient_credits"];
+
+/// Credit reservation preflight checked atomically during `workspace.wake`
+/// admission before waking a Tier 2 Credit-Metered Cloud Workspace.
+///
+/// Security invariant: `sponsor_tenant_id`, `available_credits`,
+/// `spend_cap_credits`, and `spent_this_period_credits` MUST come from
+/// authoritative server-side state, never from an untrusted guest HTTP payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceWakeReservation {
+    pub workspace_vm_id: Uuid,
+    pub sponsor_tenant_id: TenantId,
+    pub sponsor_user_id: Option<UserId>,
+    pub reserve_credits: i64,
+    pub available_credits: i64,
+    pub spend_cap_credits: Option<i64>,
+    pub spent_this_period_credits: i64,
+}
+
+/// Authoritative server-side sponsor credit balance & spend cap snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SponsorCreditSnapshot {
+    pub available_credits: i64,
+    pub spend_cap_credits: Option<i64>,
+    pub spent_this_period_credits: i64,
+}
+
+/// Server-side lookup for authoritative sponsor credit balances & spend caps.
+/// Never trusts guest-supplied credit balances on the wire.
+pub trait CreditBalanceLookup: Send + Sync {
+    fn lookup_sponsor_credits<'a>(
+        &'a self,
+        tenant_id: TenantId,
+        sponsor_user_id: Option<UserId>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<SponsorCreditSnapshot>>> + Send + 'a>,
+    >;
+}
+
+/// Default fail-closed balance lookup used when no authoritative credit store
+/// is wired into `vm_mtls_router`. Always denies `workspace.wake`.
+pub struct FailClosedCreditLookup;
+
+impl CreditBalanceLookup for FailClosedCreditLookup {
+    fn lookup_sponsor_credits<'a>(
+        &'a self,
+        _tenant_id: TenantId,
+        _sponsor_user_id: Option<UserId>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<SponsorCreditSnapshot>>> + Send + 'a>,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// Pure validation of a Bot Home's credit reservation before waking a Cloud Workspace.
+/// Enforces tenant isolation (`sponsor_tenant_id == bot_tenant_id`), positive
+/// reservation, sufficient balance, and spend cap.
+pub fn check_workspace_wake_reservation_for_tenant(
+    bot_tenant_id: TenantId,
+    res: &WorkspaceWakeReservation,
+) -> std::result::Result<(), (AdmissionDenialReason, String)> {
+    if res.sponsor_tenant_id != bot_tenant_id {
+        return Err((
+            AdmissionDenialReason::InsufficientCredits,
+            "credits.cross_tenant_sponsor_forbidden".into(),
+        ));
+    }
+    check_workspace_wake_reservation(res)
+}
+
+/// Pure validation of credit balance and spend cap for a workspace wake reservation.
+pub fn check_workspace_wake_reservation(
+    res: &WorkspaceWakeReservation,
+) -> std::result::Result<(), (AdmissionDenialReason, String)> {
+    if res.reserve_credits <= 0 {
+        return Err((
+            AdmissionDenialReason::InsufficientCredits,
+            "credits.reservation_must_be_positive".into(),
+        ));
+    }
+    if res.available_credits < res.reserve_credits {
+        return Err((
+            AdmissionDenialReason::InsufficientCredits,
+            "credits.insufficient_balance".into(),
+        ));
+    }
+    if let Some(cap) = res.spend_cap_credits {
+        if res.spent_this_period_credits.saturating_add(res.reserve_credits) > cap {
+            return Err((
+                AdmissionDenialReason::InsufficientCredits,
+                "credits.spend_cap_exceeded".into(),
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseOutcome {
@@ -377,6 +480,7 @@ pub fn required_user_permission(capability: &str) -> Option<Permission> {
             Some(Permission::BoardsWrite)
         }
         "order.place" => Some(Permission::OrdersWrite),
+        "workspace.wake" => Some(Permission::BotsOperate),
         cap if cap.starts_with("secret.use") => Some(Permission::SecretsRead),
         _ => Some(Permission::BotsOperate),
     }
@@ -417,6 +521,34 @@ pub async fn admit_action(
     tx: &mut Tx,
     bot: &BotPrincipal,
     req: &AdmitActionRequest,
+) -> Result<AdmitOutcome> {
+    admit_action_inner(tx, bot, req, None).await
+}
+
+/// Admit a Bot Home's request to wake a Tier 2 Credit-Metered Cloud Workspace.
+/// In one serial transaction, verifies:
+/// 1. Bot Home holds the live `bot_leases` row (`FOR UPDATE`),
+/// 2. `human ∩ bot` permissions and active `bot_grants` allow `workspace.wake`,
+/// 3. The sponsor's credit balance and spend cap cover `reservation.reserve_credits`.
+pub async fn admit_workspace_wake(
+    tx: &mut Tx,
+    bot: &BotPrincipal,
+    req: &AdmitActionRequest,
+    reservation: &WorkspaceWakeReservation,
+) -> Result<AdmitOutcome> {
+    if req.capability != "workspace.wake" {
+        return Err(Error::invalid(
+            "admit_workspace_wake requires capability \"workspace.wake\"",
+        ));
+    }
+    admit_action_inner(tx, bot, req, Some(reservation)).await
+}
+
+async fn admit_action_inner(
+    tx: &mut Tx,
+    bot: &BotPrincipal,
+    req: &AdmitActionRequest,
+    wake_reservation: Option<&WorkspaceWakeReservation>,
 ) -> Result<AdmitOutcome> {
     // 1. Lock bot_leases row FOR UPDATE and verify live (holder, term, expiry, cert_serial).
     let lease = sqlx::query(
@@ -608,6 +740,50 @@ pub async fn admit_action(
             }
         }
         _ => {}
+    }
+
+    // 3b. For `workspace.wake` from a Bot Home, ALWAYS require and verify an
+    // authoritative server-side credit reservation (same tenant, balance, cap)
+    // BEFORE inserting `bot_action_admissions`. Never allow bare fallthrough.
+    if req.capability == "workspace.wake" {
+        let Some(res) = wake_reservation else {
+            audit::append_bot(
+                tx,
+                &actor,
+                "bot.act_denied",
+                &format!("{}:{}", req.resource_kind, req.resource),
+                serde_json::json!({
+                    "cap": req.capability,
+                    "reason": AdmissionDenialReason::InsufficientCredits.as_str(),
+                    "rule": "credits.reservation_required",
+                }),
+            )
+            .await?;
+            return Ok(AdmitOutcome::Denied {
+                reason: AdmissionDenialReason::InsufficientCredits,
+                rule: "credits.reservation_required".into(),
+            });
+        };
+        if let Err((reason, rule)) =
+            check_workspace_wake_reservation_for_tenant(bot.tenant_id, res)
+        {
+            audit::append_bot(
+                tx,
+                &actor,
+                "bot.act_denied",
+                &format!("{}:{}", req.resource_kind, req.resource),
+                serde_json::json!({
+                    "cap": req.capability,
+                    "workspaceVmId": res.workspace_vm_id,
+                    "reserveCredits": res.reserve_credits,
+                    "availableCredits": res.available_credits,
+                    "reason": reason.as_str(),
+                    "rule": rule,
+                }),
+            )
+            .await?;
+            return Ok(AdmitOutcome::Denied { reason, rule });
+        }
     }
 
     // 4. Transactional idempotency + `outcome_unknown` check in `bot_action_admissions`.
@@ -866,14 +1042,31 @@ async fn revoke_bot_grant(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Clone)]
+struct VmMtlsState {
+    ctx: AppCtx,
+    credits: std::sync::Arc<dyn CreditBalanceLookup>,
+}
+
 /// Mount the remote-hub mTLS bot runtime routes (`POST /v1/relay/vm/bots/lease`,
 /// `POST /v1/relay/vm/bots/act`). Mount ONLY on the mTLS listener that injects
-/// `VerifiedBoatIdentity`.
+/// `VerifiedBoatIdentity`. Uses [`FailClosedCreditLookup`] by default so
+/// `workspace.wake` fails closed unless wired via [`vm_mtls_router_with_credits`].
 pub fn vm_mtls_router(ctx: AppCtx) -> Router {
+    vm_mtls_router_with_credits(ctx, std::sync::Arc::new(FailClosedCreditLookup))
+}
+
+/// Mount the remote-hub mTLS bot runtime routes with an authoritative
+/// server-side [`CreditBalanceLookup`] for `workspace.wake` reservations.
+pub fn vm_mtls_router_with_credits(
+    ctx: AppCtx,
+    credits: std::sync::Arc<dyn CreditBalanceLookup>,
+) -> Router {
+    let state = VmMtlsState { ctx, credits };
     Router::new()
         .route("/v1/relay/vm/bots/lease", post(handle_vm_lease))
         .route("/v1/relay/vm/bots/act", post(handle_vm_act))
-        .with_state(ctx)
+        .with_state(state)
 }
 
 #[derive(Deserialize)]
@@ -889,13 +1082,13 @@ struct VmLeaseReq {
 }
 
 async fn handle_vm_lease(
-    State(ctx): State<AppCtx>,
+    State(state): State<VmMtlsState>,
     ident: Option<Extension<VerifiedBoatIdentity>>,
     Json(req): Json<VmLeaseReq>,
 ) -> Result<Json<serde_json::Value>> {
     let Extension(id) = ident.ok_or(Error::Unauthorized)?;
     let machine_name = req.machine_name.as_deref().unwrap_or("remote-hub");
-    let mut tx = ctx.db.tenant_tx(id.tenant_id).await?;
+    let mut tx = state.ctx.db.tenant_tx(id.tenant_id).await?;
     let resp = match req.op.as_str() {
         "claim" => {
             let (out, tok) = claim_lease(
@@ -954,6 +1147,19 @@ async fn handle_vm_lease(
     Ok(Json(resp))
 }
 
+/// Untrusted wire payload for `workspace.wake`. Intentionally contains ONLY
+/// intent (`workspace_vm_id`, `reserve_credits`, `sponsor_user_id`) — never
+/// `sponsor_tenant_id`, `available_credits`, or `spend_cap_credits`, which are
+/// resolved strictly server-side from the authenticated tenant and credit store.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmWorkspaceWakeReq {
+    pub workspace_vm_id: Uuid,
+    pub reserve_credits: i64,
+    #[serde(default)]
+    pub sponsor_user_id: Option<Uuid>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VmActReq {
@@ -968,10 +1174,48 @@ struct VmActReq {
     on_behalf_of: Option<Uuid>,
     #[serde(default)]
     summary: serde_json::Value,
+    #[serde(default)]
+    workspace_wake: Option<VmWorkspaceWakeReq>,
+}
+
+/// Resolve an untrusted wire `VmWorkspaceWakeReq` into an authoritative
+/// [`WorkspaceWakeReservation`] using the authenticated `bot_tenant_id` and
+/// server-side [`CreditBalanceLookup`]. Fails closed if the request is missing
+/// or no authoritative balance snapshot is available.
+pub async fn resolve_workspace_wake_reservation(
+    credits: &dyn CreditBalanceLookup,
+    bot_tenant_id: TenantId,
+    wake_req: Option<&VmWorkspaceWakeReq>,
+) -> Result<std::result::Result<WorkspaceWakeReservation, (AdmissionDenialReason, String)>> {
+    let Some(wake) = wake_req else {
+        return Ok(Err((
+            AdmissionDenialReason::InsufficientCredits,
+            "credits.reservation_required".into(),
+        )));
+    };
+    let sponsor_user = wake.sponsor_user_id.map(UserId);
+    let Some(snap) = credits
+        .lookup_sponsor_credits(bot_tenant_id, sponsor_user)
+        .await?
+    else {
+        return Ok(Err((
+            AdmissionDenialReason::InsufficientCredits,
+            "credits.balance_lookup_unavailable".into(),
+        )));
+    };
+    Ok(Ok(WorkspaceWakeReservation {
+        workspace_vm_id: wake.workspace_vm_id,
+        sponsor_tenant_id: bot_tenant_id,
+        sponsor_user_id: sponsor_user,
+        reserve_credits: wake.reserve_credits,
+        available_credits: snap.available_credits,
+        spend_cap_credits: snap.spend_cap_credits,
+        spent_this_period_credits: snap.spent_this_period_credits,
+    }))
 }
 
 async fn handle_vm_act(
-    State(ctx): State<AppCtx>,
+    State(state): State<VmMtlsState>,
     ident: Option<Extension<VerifiedBoatIdentity>>,
     headers: HeaderMap,
     Json(req): Json<VmActReq>,
@@ -990,28 +1234,53 @@ async fn handle_vm_act(
         .try_into()
         .map_err(|_| Error::invalid("inputDigestHex must be 32 bytes"))?;
 
+    // For `workspace.wake`, resolve authoritative credit balance server-side
+    // BEFORE entering the serial DB transaction (fail-closed if missing/unavailable).
+    let resolved_wake = if req.capability == "workspace.wake" {
+        match resolve_workspace_wake_reservation(
+            state.credits.as_ref(),
+            id.tenant_id,
+            req.workspace_wake.as_ref(),
+        )
+        .await?
+        {
+            Ok(res) => Some(res),
+            Err((reason, rule)) => {
+                return Ok((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "decision": "denied",
+                        "reasonCode": reason.as_str(),
+                        "rule": rule,
+                    })),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     // Single serial transaction: verify `bpe_b_...` credential AND lock `bot_leases ... FOR UPDATE`
     // AND evaluate `human ∩ bot` / `bot_grants` / `bot_action_admissions` atomically!
-    let mut tx = ctx.db.tenant_tx(id.tenant_id).await?;
+    let mut tx = state.ctx.db.tenant_tx(id.tenant_id).await?;
     let bot = bot_token::verify_in_tx(&mut tx, id.tenant_id, bearer).await?;
     if bot.tenant_id != id.tenant_id || bot.machine_id != id.vm_id || bot.cert_serial != id.serial_hex {
         return Err(Error::Unauthorized);
     }
-    let out = admit_action(
-        &mut tx,
-        &bot,
-        &AdmitActionRequest {
-            action_id: req.action_id,
-            input_digest,
-            capability: req.capability,
-            resource_kind: req.resource_kind,
-            resource: req.resource,
-            machine_name: req.machine_name.unwrap_or_else(|| "remote-hub".into()),
-            on_behalf_of: req.on_behalf_of.map(UserId),
-            summary: req.summary,
-        },
-    )
-    .await?;
+    let admit_req = AdmitActionRequest {
+        action_id: req.action_id,
+        input_digest,
+        capability: req.capability,
+        resource_kind: req.resource_kind,
+        resource: req.resource,
+        machine_name: req.machine_name.unwrap_or_else(|| "remote-hub".into()),
+        on_behalf_of: req.on_behalf_of.map(UserId),
+        summary: req.summary,
+    };
+    let out = match resolved_wake.as_ref() {
+        Some(res) => admit_workspace_wake(&mut tx, &bot, &admit_req, res).await?,
+        None => admit_action(&mut tx, &bot, &admit_req).await?,
+    };
     tx.commit().await?;
 
     Ok(match out {
@@ -1044,4 +1313,108 @@ async fn handle_vm_act(
             })),
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_wake_reservation_enforces_balance_and_spend_cap() {
+        let base = WorkspaceWakeReservation {
+            workspace_vm_id: Uuid::new_v4(),
+            sponsor_tenant_id: TenantId::new(),
+            sponsor_user_id: Some(UserId::new()),
+            reserve_credits: 20,
+            available_credits: 450,
+            spend_cap_credits: Some(500),
+            spent_this_period_credits: 100,
+        };
+        assert!(check_workspace_wake_reservation(&base).is_ok());
+        assert_eq!(
+            required_user_permission("workspace.wake"),
+            Some(Permission::BotsOperate)
+        );
+
+        let low_balance = WorkspaceWakeReservation {
+            available_credits: 10,
+            ..base.clone()
+        };
+        assert_eq!(
+            check_workspace_wake_reservation(&low_balance),
+            Err((
+                AdmissionDenialReason::InsufficientCredits,
+                "credits.insufficient_balance".into()
+            ))
+        );
+
+        let over_cap = WorkspaceWakeReservation {
+            spent_this_period_credits: 490,
+            ..base.clone()
+        };
+        assert_eq!(
+            check_workspace_wake_reservation(&over_cap),
+            Err((
+                AdmissionDenialReason::InsufficientCredits,
+                "credits.spend_cap_exceeded".into()
+            ))
+        );
+
+        let zero_reserve = WorkspaceWakeReservation {
+            reserve_credits: 0,
+            ..base.clone()
+        };
+        assert_eq!(
+            check_workspace_wake_reservation(&zero_reserve),
+            Err((
+                AdmissionDenialReason::InsufficientCredits,
+                "credits.reservation_must_be_positive".into()
+            ))
+        );
+
+        // Cross-tenant sponsor_tenant_id MUST be rejected.
+        let other_tenant = TenantId::new();
+        assert_eq!(
+            check_workspace_wake_reservation_for_tenant(other_tenant, &base),
+            Err((
+                AdmissionDenialReason::InsufficientCredits,
+                "credits.cross_tenant_sponsor_forbidden".into()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_wake_resolution_fails_closed_when_missing_or_unconfigured() {
+        let tenant = TenantId::new();
+        let lookup = FailClosedCreditLookup;
+
+        // Missing workspace_wake payload must be denied (never fall through).
+        let missing = resolve_workspace_wake_reservation(&lookup, tenant, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            missing,
+            Err((
+                AdmissionDenialReason::InsufficientCredits,
+                "credits.reservation_required".into()
+            ))
+        );
+
+        // Unconfigured balance lookup must fail closed even with a valid wire payload.
+        let req = VmWorkspaceWakeReq {
+            workspace_vm_id: Uuid::new_v4(),
+            reserve_credits: 20,
+            sponsor_user_id: Some(Uuid::new_v4()),
+        };
+        let unconfigured = resolve_workspace_wake_reservation(&lookup, tenant, Some(&req))
+            .await
+            .unwrap();
+        assert_eq!(
+            unconfigured,
+            Err((
+                AdmissionDenialReason::InsufficientCredits,
+                "credits.balance_lookup_unavailable".into()
+            ))
+        );
+    }
 }

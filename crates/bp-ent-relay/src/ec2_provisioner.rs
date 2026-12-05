@@ -63,7 +63,69 @@ pub struct Ec2Config {
 /// The KiCad of the image when the server is not told another.
 pub const DEFAULT_VM_KICAD_VERSION: &str = "10.99.0-bp.13.5";
 
+/// Default fixed-rate x86_64 EC2 instance type for Tier 2 Cloud Workspaces (4 vCPU / 16 GiB).
+pub const DEFAULT_CLOUD_WORKSPACE_INSTANCE_TYPE_X86: &str = "m8i.xlarge";
+/// Default fixed-rate Arm64 (Graviton4) EC2 instance type for Tier 2 Cloud Workspaces (4 vCPU / 16 GiB).
+pub const DEFAULT_CLOUD_WORKSPACE_INSTANCE_TYPE_ARM64: &str = "m8g.xlarge";
+/// Default ephemeral encrypted gp3 scratch volume size (GiB) for Tier 2 Cloud Workspaces.
+pub const DEFAULT_CLOUD_WORKSPACE_VOLUME_GB: u32 = 40;
+/// Maximum TTL for guest-driven S3 delta sync pre-signed URLs (15 minutes).
+pub const S3_PRESIGN_MAX_TTL_SECS: u64 = 15 * 60;
+
 impl Ec2Config {
+    /// Construct a hardened Tier 2 Cloud Workspace EC2 configuration with:
+    /// - Fixed-rate `m8i.xlarge` (x86_64) or `m8g.xlarge` (arm64)
+    /// - `instance_profile = None` (zero AWS IAM credentials in guest)
+    /// - Ephemeral 40 GB encrypted gp3 scratch (`DeleteOnTermination=true`)
+    /// - Direct public IPv4 with zero-inbound SG (zero NAT Gateway leak)
+    #[allow(clippy::too_many_arguments)]
+    pub fn cloud_workspace(
+        aws_region: impl Into<String>,
+        ami_id: impl Into<String>,
+        arch: crate::lifecycle::VmArch,
+        subnet_id: impl Into<String>,
+        security_group_id: impl Into<String>,
+        relay_mtls_url: impl Into<String>,
+        relay_api_url: impl Into<String>,
+    ) -> anyhow::Result<Self> {
+        let relay_mtls_url = relay_mtls_url.into();
+        let relay_mtls_api_url = derive_https_from_wss(&relay_mtls_url)?;
+        let instance_type = match arch {
+            crate::lifecycle::VmArch::X86_64 => DEFAULT_CLOUD_WORKSPACE_INSTANCE_TYPE_X86,
+            crate::lifecycle::VmArch::Arm64 => DEFAULT_CLOUD_WORKSPACE_INSTANCE_TYPE_ARM64,
+        }
+        .to_string();
+        let cfg = Self {
+            aws_region: aws_region.into(),
+            ami_id: ami_id.into(),
+            instance_type,
+            subnet_id: subnet_id.into(),
+            security_group_id: security_group_id.into(),
+            relay_mtls_url,
+            relay_mtls_api_url,
+            relay_api_url: relay_api_url.into(),
+            volume_gb: DEFAULT_CLOUD_WORKSPACE_VOLUME_GB,
+            instance_profile: None,
+            assign_public_ip: true,
+            kicad_version: DEFAULT_VM_KICAD_VERSION.to_string(),
+        };
+        cfg.validate()?;
+        cfg.validate_cloud_workspace_posture()?;
+        Ok(cfg)
+    }
+
+    /// Enforce Tier 2 Cloud Workspace isolation posture: zero IAM instance profile
+    /// attached to the tenant VM (guest uses short-lived S3 pre-signed URLs instead).
+    pub fn validate_cloud_workspace_posture(&self) -> anyhow::Result<()> {
+        if self.instance_profile.is_some() {
+            anyhow::bail!(
+                "Cloud Workspace EC2 instances must not attach an IAM instance_profile; \
+                 use guest-driven S3 pre-signed URLs instead"
+            );
+        }
+        Ok(())
+    }
+
     /// Load EC2 VM provisioning config from environment variables.
     ///
     /// Primary variable names (`BP_VM_*`) fall back to legacy `BP_BOAT_*`
@@ -73,8 +135,12 @@ impl Ec2Config {
             .ok_or_else(|| anyhow::anyhow!("BP_VM_AWS_REGION (or AWS_REGION) is required for BP_VM_PROVISIONER=ec2"))?;
         let ami_id = env_any(&["BP_VM_AMI_ID", "BP_BOAT_AMI_ID"])
             .ok_or_else(|| anyhow::anyhow!("BP_VM_AMI_ID is required for BP_VM_PROVISIONER=ec2"))?;
+        let default_instance_type = match env_any(&["BP_VM_ARCH"]).as_deref() {
+            Some("arm64") => DEFAULT_CLOUD_WORKSPACE_INSTANCE_TYPE_ARM64,
+            _ => DEFAULT_CLOUD_WORKSPACE_INSTANCE_TYPE_X86,
+        };
         let instance_type = env_any(&["BP_VM_INSTANCE_TYPE", "BP_BOAT_INSTANCE_TYPE"])
-            .unwrap_or_else(|| "c7g.xlarge".to_string());
+            .unwrap_or_else(|| default_instance_type.to_string());
         let subnet_id = env_any(&["BP_VM_SUBNET_ID", "BP_BOAT_SUBNET_ID"])
             .ok_or_else(|| anyhow::anyhow!("BP_VM_SUBNET_ID is required for BP_VM_PROVISIONER=ec2"))?;
         let security_group_id = env_any(&["BP_VM_SECURITY_GROUP_ID", "BP_BOAT_SECURITY_GROUP_ID"])
@@ -96,7 +162,7 @@ impl Ec2Config {
             Some(v) => v
                 .parse::<u32>()
                 .map_err(|_| anyhow::anyhow!("BP_VM_VOLUME_GB must be an integer"))?,
-            None => 60,
+            None => DEFAULT_CLOUD_WORKSPACE_VOLUME_GB,
         };
         let instance_profile = env_any(&["BP_VM_INSTANCE_PROFILE", "BP_BOAT_INSTANCE_PROFILE"]);
         let assign_public_ip = match env_any(&["BP_VM_ASSIGN_PUBLIC_IP"]).as_deref() {
@@ -125,6 +191,7 @@ impl Ec2Config {
             kicad_version,
         };
         cfg.validate()?;
+        cfg.validate_cloud_workspace_posture()?;
         Ok(cfg)
     }
 
@@ -719,13 +786,21 @@ pub struct Ec2VmProvisioner {
     cipher: EnvelopeCipher,
     cfg: Ec2Config,
     transport: Arc<dyn Ec2Transport>,
+    enforce_zero_iam: bool,
 }
 
 impl Ec2VmProvisioner {
     pub fn new(db: Db, cipher: EnvelopeCipher, cfg: Ec2Config) -> anyhow::Result<Self> {
         cfg.validate()?;
+        cfg.validate_cloud_workspace_posture()?;
         let transport = Arc::new(HttpsEc2Transport::new(cfg.aws_region.clone())?);
-        Ok(Self { db, cipher, cfg, transport })
+        Ok(Self {
+            db,
+            cipher,
+            cfg,
+            transport,
+            enforce_zero_iam: true,
+        })
     }
 
     pub fn with_transport(
@@ -735,7 +810,32 @@ impl Ec2VmProvisioner {
         transport: Arc<dyn Ec2Transport>,
     ) -> anyhow::Result<Self> {
         cfg.validate()?;
-        Ok(Self { db, cipher, cfg, transport })
+        Ok(Self {
+            db,
+            cipher,
+            cfg,
+            transport,
+            enforce_zero_iam: false,
+        })
+    }
+
+    /// Construct a hardened Tier 2 Cloud Workspace `Ec2VmProvisioner` with a custom
+    /// transport (for tests), strictly enforcing `instance_profile = None`.
+    pub fn with_transport_cloud_workspace(
+        db: Db,
+        cipher: EnvelopeCipher,
+        cfg: Ec2Config,
+        transport: Arc<dyn Ec2Transport>,
+    ) -> anyhow::Result<Self> {
+        cfg.validate()?;
+        cfg.validate_cloud_workspace_posture()?;
+        Ok(Self {
+            db,
+            cipher,
+            cfg,
+            transport,
+            enforce_zero_iam: true,
+        })
     }
 
     async fn describe_vm_instances(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<Vec<Ec2InstanceInfo>> {
@@ -1196,6 +1296,11 @@ impl Ec2VmProvisioner {
         ];
 
         if let Some(profile) = &self.cfg.instance_profile {
+            if self.enforce_zero_iam {
+                return Err(Error::invalid(
+                    "Cloud Workspace EC2 instances must not attach an IAM instance_profile",
+                ));
+            }
             if profile.starts_with("arn:") {
                 params.push(("IamInstanceProfile.Arn".into(), profile.clone()));
             } else {
@@ -1367,5 +1472,252 @@ pub fn provisioner_from_env(db: Db, cipher: EnvelopeCipher) -> anyhow::Result<Ar
             Ok(Arc::new(Ec2VmProvisioner::new(db, cipher, cfg)?))
         }
         other => anyhow::bail!("unknown BP_VM_PROVISIONER {other:?} (expected mock or ec2)"),
+    }
+}
+
+/// HTTP method for guest-driven S3 workspace delta sync pre-signed URLs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum S3SyncMethod {
+    GetObject,
+    PutObject,
+}
+
+impl S3SyncMethod {
+    fn as_http(self) -> &'static str {
+        match self {
+            Self::GetObject => "GET",
+            Self::PutObject => "PUT",
+        }
+    }
+}
+
+/// Configuration for guest-driven S3 durable workspace delta sync.
+/// Guests hold zero AWS IAM credentials; the control plane mints short-lived
+/// (<= 15m) pre-signed URLs strictly scoped to `s3://{bucket}/{tenant_id}/{workspace_id}/`.
+#[derive(Clone, Debug)]
+pub struct S3WorkspaceSyncConfig {
+    pub bucket: String,
+    pub region: String,
+    pub ttl_secs: u64,
+}
+
+fn uri_encode_s3(input: &str, encode_slash: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved || (!encode_slash && b == b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Mint a SigV4 pre-signed S3 URL strictly scoped to
+/// `s3://{cfg.bucket}/{tenant_id}/{workspace_id}/{relative_key}`.
+///
+/// Rejects path traversal (`..`), leading slashes, empty keys, control chars,
+/// and TTLs exceeding [`S3_PRESIGN_MAX_TTL_SECS`] (15 minutes).
+pub fn presign_workspace_s3_url(
+    cfg: &S3WorkspaceSyncConfig,
+    creds: &AwsCredentials,
+    tenant_id: TenantId,
+    workspace_id: Uuid,
+    relative_key: &str,
+    method: S3SyncMethod,
+    now: OffsetDateTime,
+) -> Result<String> {
+    if cfg.bucket.is_empty()
+        || cfg.bucket.len() > 63
+        || !cfg
+            .bucket
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+    {
+        return Err(Error::invalid("invalid S3 workspace sync bucket"));
+    }
+    if cfg.region.is_empty()
+        || cfg.region.len() > 32
+        || !cfg
+            .region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(Error::invalid("invalid S3 workspace sync region"));
+    }
+    if cfg.ttl_secs == 0 || cfg.ttl_secs > S3_PRESIGN_MAX_TTL_SECS {
+        return Err(Error::invalid(
+            "S3 pre-signed URL TTL must be between 1 and 900 seconds",
+        ));
+    }
+    if relative_key.is_empty()
+        || relative_key.starts_with('/')
+        || relative_key.contains('\\')
+        || relative_key.chars().any(|c| c.is_control() || c.is_whitespace())
+        || relative_key.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(Error::invalid(
+            "S3 workspace sync key must be a normalized relative path without traversal",
+        ));
+    }
+
+    let object_key = format!("{tenant_id}/{workspace_id}/{relative_key}");
+    let canonical_uri = format!("/{}", uri_encode_s3(&object_key, false));
+    let host = format!("{}.s3.{}.amazonaws.com", cfg.bucket, cfg.region);
+    let amz_date = format_amz_date(now);
+    let date = &amz_date[..8];
+    let scope = format!("{date}/{}/s3/aws4_request", cfg.region);
+    let credential = format!("{}/{scope}", creds.access_key_id);
+
+    let mut qparams: Vec<(&str, String)> = vec![
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".into()),
+        ("X-Amz-Credential", credential),
+        ("X-Amz-Date", amz_date.clone()),
+        ("X-Amz-Expires", cfg.ttl_secs.to_string()),
+        ("X-Amz-SignedHeaders", "host".into()),
+    ];
+    if let Some(tok) = creds.session_token.as_ref() {
+        qparams.push(("X-Amz-Security-Token", tok.expose().clone()));
+    }
+    qparams.sort_by(|a, b| a.0.cmp(b.0));
+
+    let canonical_query: String = qparams
+        .iter()
+        .map(|(k, v)| format!("{}={}", uri_encode_s3(k, true), uri_encode_s3(v, true)))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let canonical_request = format!(
+        "{}\n{canonical_uri}\n{canonical_query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD",
+        method.as_http()
+    );
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex::encode(Sha256::digest(canonical_request.as_bytes()))
+    );
+    let k_date = hmac_sha256(
+        format!("AWS4{}", creds.secret_access_key.expose()).as_bytes(),
+        date.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, cfg.region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, to_sign.as_bytes()));
+
+    Ok(format!(
+        "https://{host}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::VmArch;
+
+    #[test]
+    fn cloud_workspace_defaults_enforce_zero_iam_and_fixed_rate_instance_types() {
+        let x86 = Ec2Config::cloud_workspace(
+            "us-east-2",
+            "ami-0123456789abcdef0",
+            VmArch::X86_64,
+            "subnet-0123456789abcdef0",
+            "sg-0123456789abcdef0",
+            "wss://relay.example.com:8443/v1/relay/boat/connect",
+            "https://enterprise.example.com",
+        )
+        .unwrap();
+        assert_eq!(x86.instance_type, "m8i.xlarge");
+        assert_eq!(x86.volume_gb, 40);
+        assert!(x86.instance_profile.is_none());
+        assert!(x86.assign_public_ip);
+
+        let arm = Ec2Config::cloud_workspace(
+            "us-east-2",
+            "ami-0123456789abcdef0",
+            VmArch::Arm64,
+            "subnet-0123456789abcdef0",
+            "sg-0123456789abcdef0",
+            "wss://relay.example.com:8443/v1/relay/boat/connect",
+            "https://enterprise.example.com",
+        )
+        .unwrap();
+        assert_eq!(arm.instance_type, "m8g.xlarge");
+        assert!(arm.instance_profile.is_none());
+
+        let mut bad = x86.clone();
+        bad.instance_profile = Some("arn:aws:iam::123456789012:instance-profile/bad".into());
+        assert!(bad.validate_cloud_workspace_posture().is_err());
+    }
+
+    #[test]
+    fn presign_workspace_s3_url_enforces_tenant_prefix_and_rejects_traversal() {
+        let cfg = S3WorkspaceSyncConfig {
+            bucket: "bp-ws-prod".into(),
+            region: "us-east-2".into(),
+            ttl_secs: 900,
+        };
+        let creds = AwsCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: Secret::new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into()),
+            session_token: None,
+        };
+        let tenant = TenantId::new();
+        let ws = Uuid::new_v4();
+        let now = OffsetDateTime::from_unix_timestamp(1_765_000_000).unwrap();
+
+        let url = presign_workspace_s3_url(
+            &cfg,
+            &creds,
+            tenant,
+            ws,
+            "manifests/rev-42.json",
+            S3SyncMethod::GetObject,
+            now,
+        )
+        .unwrap();
+        assert!(url.starts_with(&format!(
+            "https://bp-ws-prod.s3.us-east-2.amazonaws.com/{tenant}/{ws}/manifests/rev-42.json?"
+        )));
+        assert!(url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assert!(url.contains("X-Amz-Expires=900"));
+        assert!(url.contains("X-Amz-Signature="));
+
+        // Traversal and oversized TTL must be rejected.
+        assert!(presign_workspace_s3_url(
+            &cfg,
+            &creds,
+            tenant,
+            ws,
+            "../other-ws/manifest.json",
+            S3SyncMethod::GetObject,
+            now
+        )
+        .is_err());
+        assert!(presign_workspace_s3_url(
+            &cfg,
+            &creds,
+            tenant,
+            ws,
+            "/etc/passwd",
+            S3SyncMethod::PutObject,
+            now
+        )
+        .is_err());
+
+        let bad_ttl = S3WorkspaceSyncConfig {
+            ttl_secs: 901,
+            ..cfg
+        };
+        assert!(presign_workspace_s3_url(
+            &bad_ttl,
+            &creds,
+            tenant,
+            ws,
+            "manifests/rev-42.json",
+            S3SyncMethod::PutObject,
+            now
+        )
+        .is_err());
     }
 }
