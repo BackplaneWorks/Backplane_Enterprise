@@ -830,6 +830,7 @@ pub struct WorkspaceMeterRuntime {
     db: Db,
     readiness_gate: crate::mtls_server::ReadinessGate,
     controller: Arc<WorkspaceLifecycleController>,
+    workspace_locks: Mutex<HashMap<(TenantId, Uuid), Arc<Mutex<()>>>>,
 }
 
 impl WorkspaceMeterRuntime {
@@ -842,7 +843,93 @@ impl WorkspaceMeterRuntime {
             db,
             readiness_gate,
             controller,
+            workspace_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    async fn workspace_lock(&self, tenant_id: TenantId, vm_id: Uuid) -> Arc<Mutex<()>> {
+        let mut guard = self.workspace_locks.lock().await;
+        guard
+            .entry((tenant_id, vm_id))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Serialized command entry point for launching a workspace whose generation
+    /// and credit reservation were atomically persisted via `wake_reserve_generation`.
+    pub async fn start_reserved_generation(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        persisted_generation: i64,
+        expected_manifest_rev: i64,
+    ) -> Result<crate::mtls_server::ReadinessSnapshot> {
+        let lock = self.workspace_lock(tenant_id, vm_id).await;
+        let _guard = lock.lock().await;
+        self.controller
+            .start_reserved_generation(tenant_id, vm_id, persisted_generation, expected_manifest_rev)
+            .await
+    }
+
+    /// Serialized command entry point for user-initiated Sleep or Retry Save-and-Drain:
+    /// closes any open paid interval in `WorkspaceCreditLedger`, opens a free 60s
+    /// `save_drain` window, and initiates the guest checkpoint before stopping.
+    pub async fn sleep_or_retry_drain(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        expected_generation: i64,
+        sponsor_user_id: Option<Uuid>,
+    ) -> Result<SleepDrainResult> {
+        let lock = self.workspace_lock(tenant_id, vm_id).await;
+        let _guard = lock.lock().await;
+        let snap = self.readiness_gate.snapshot(tenant_id, vm_id);
+        if snap.workspace_generation != expected_generation {
+            return Err(Error::conflict(format!(
+                "workspace generation changed (expected {}, current {})",
+                expected_generation, snap.workspace_generation
+            )));
+        }
+        let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(self.db.clone());
+        let _ = ledger
+            .trigger_save_and_drain(
+                tenant_id,
+                vm_id,
+                expected_generation,
+                tenant_id,
+                sponsor_user_id,
+                snap.cursor_ready_secs.max(1),
+            )
+            .await;
+        let result = self
+            .controller
+            .sleep_cloud_workspace_free_drain(tenant_id, vm_id, expected_generation)
+            .await?;
+        if result.stopped {
+            let _ = ledger
+                .release_generation_reservation(tenant_id, vm_id, expected_generation)
+                .await;
+        }
+        Ok(result)
+    }
+
+    /// Serialized command entry point for atomic sponsor handoff (self-takeover)
+    /// synchronized against periodic ticks and disconnects for the same workspace.
+    pub async fn handoff_sponsor_with_reservation(
+        &self,
+        req: &crate::credit_ledger::SponsorHandoffWithReservationRequest,
+    ) -> Result<crate::credit_ledger::SponsorHandoffWithReservationOutcome> {
+        let lock = self.workspace_lock(req.tenant_id, req.vm_id).await;
+        let _guard = lock.lock().await;
+        let snap = self.readiness_gate.snapshot(req.tenant_id, req.vm_id);
+        if snap.workspace_generation != req.generation {
+            return Err(Error::conflict(format!(
+                "workspace generation changed (expected {}, current {})",
+                req.generation, snap.workspace_generation
+            )));
+        }
+        let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(self.db.clone());
+        ledger.handoff_sponsor_with_reservation(req).await
     }
 
     /// Execute one periodic metering tick (`delta_secs` > 0) across all active
@@ -853,6 +940,8 @@ impl WorkspaceMeterRuntime {
         let mut report = MeterTickReport::default();
 
         for (tenant_id, vm_id, snap) in active {
+            let lock = self.workspace_lock(tenant_id, vm_id).await;
+            let _guard = lock.lock().await;
             let Ok(new_cursor) =
                 self.readiness_gate
                     .advance_ready_cursor(tenant_id, vm_id, delta_secs)
