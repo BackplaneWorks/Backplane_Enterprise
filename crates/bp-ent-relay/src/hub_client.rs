@@ -773,6 +773,77 @@ pub async fn request_guest_checkpoint(
     }
 }
 
+/// Request a manual export archive of unsaved workspace files from a reachable
+/// Cloud Workspace over the authenticated mTLS `HubClient` tunnel
+/// (`POST /workspace/export`) during failed-save recovery while billing is paused.
+pub async fn request_guest_export(
+    registry: &crate::registry::TunnelRegistry,
+    tenant_id: bp_ent_core::TenantId,
+    vm_id: Uuid,
+    generation: i64,
+) -> bp_ent_core::Result<crate::lifecycle::WorkspaceExportBundle> {
+    let Some((to_vm, mux)) = registry.hub_client(tenant_id, vm_id).await else {
+        return Err(Error::conflict(
+            "workspace is unreachable for manual export; retry once connected",
+        ));
+    };
+    let Ok(permit) = mux.http_sem.clone().try_acquire_owned() else {
+        return Err(Error::conflict(
+            "workspace tunnel is busy; retry manual export shortly",
+        ));
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let body = Bytes::from(serde_json::json!({ "generation": generation }).to_string());
+
+    let call = async {
+        let resp = forward_http(
+            to_vm,
+            mux,
+            permit,
+            Method::POST,
+            "/workspace/export".to_string(),
+            &headers,
+            body,
+        )
+        .await;
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/gzip")
+            .to_string();
+        let raw = axum::body::to_bytes(resp.into_body(), MAX_REQUEST_BYTES)
+            .await
+            .map_err(|e| Error::upstream(anyhow::anyhow!("export stream read failed: {e}")))?;
+        Ok::<_, Error>((status, content_type, raw))
+    };
+
+    let (status, content_type, raw) = tokio::time::timeout(Duration::from_secs(30), call)
+        .await
+        .map_err(|_| Error::upstream(anyhow::anyhow!("guest workspace export timed out")))??;
+
+    if status != StatusCode::OK {
+        let detail = serde_json::from_slice::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string))
+            .unwrap_or_else(|| format!("guest workspace export failed with HTTP {status}"));
+        return Err(Error::upstream(anyhow::anyhow!(detail)));
+    }
+
+    Ok(crate::lifecycle::WorkspaceExportBundle {
+        filename: format!("workspace-{vm_id}-gen-{generation}-unsaved.tar.gz"),
+        content_type,
+        data: raw.to_vec(),
+        generation,
+    })
+}
+
 async fn forward_http(to_vm: mpsc::Sender<TunnelPacket>, mux: HubMux, permit: tokio::sync::OwnedSemaphorePermit, method: Method, target: String, headers: &HeaderMap, body: Bytes) -> Response {
     let id = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel::<HttpEvent>(32);

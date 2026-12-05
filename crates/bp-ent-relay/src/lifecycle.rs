@@ -548,8 +548,19 @@ pub enum CheckpointOutcome {
     },
 }
 
+/// Archive of unsaved workspace files exported from a reachable guest during
+/// failed-save recovery while paid billing is paused (`0 credits`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceExportBundle {
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+    pub generation: i64,
+}
+
 /// Initiates a guest-driven S3 autosave + manifest commit during the free 60s
-/// save-and-drain window before stopping the VM.
+/// save-and-drain window before stopping the VM, and optionally exports unsaved
+/// files while reachable after a failed save.
 #[async_trait]
 pub trait GuestCheckpointCoordinator: Send + Sync {
     async fn initiate_checkpoint(
@@ -559,6 +570,17 @@ pub trait GuestCheckpointCoordinator: Send + Sync {
         generation: i64,
         budget_secs: i64,
     ) -> Result<CheckpointOutcome>;
+
+    async fn export_unsaved_files(
+        &self,
+        _tenant_id: TenantId,
+        _vm_id: Uuid,
+        _generation: i64,
+    ) -> Result<WorkspaceExportBundle> {
+        Err(Error::conflict(
+            "manual workspace export is not supported by this checkpoint coordinator",
+        ))
+    }
 }
 
 /// Production [`GuestCheckpointCoordinator`] that sends `POST /workspace/checkpoint`
@@ -603,6 +625,15 @@ impl GuestCheckpointCoordinator for RelayTunnelCheckpointCoordinator {
             budget_secs,
         )
         .await)
+    }
+
+    async fn export_unsaved_files(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        generation: i64,
+    ) -> Result<WorkspaceExportBundle> {
+        crate::hub_client::request_guest_export(&self.registry, tenant_id, vm_id, generation).await
     }
 }
 
@@ -838,6 +869,31 @@ impl WorkspaceLifecycleController {
             .insert((tenant_id, vm_id, expected_generation), result.clone());
         Ok(result)
     }
+
+    /// Export unsaved workspace files from a reachable guest while paid billing
+    /// is paused (`SaveDrain` after a failed checkpoint).
+    pub async fn export_unsaved_files(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        expected_generation: i64,
+    ) -> Result<WorkspaceExportBundle> {
+        let cur = self.readiness_gate.snapshot(tenant_id, vm_id);
+        if cur.workspace_generation != expected_generation {
+            return Err(Error::conflict(format!(
+                "workspace generation changed (expected {}, current {})",
+                expected_generation, cur.workspace_generation
+            )));
+        }
+        if cur.billing_active {
+            return Err(Error::conflict(
+                "pause billing via Sleep before exporting unsaved recovery files",
+            ));
+        }
+        self.checkpoint
+            .export_unsaved_files(tenant_id, vm_id, expected_generation)
+            .await
+    }
 }
 
 /// Compute the exact ready-second cursor at which the current active reservation
@@ -1049,6 +1105,21 @@ impl WorkspaceMeterRuntime {
                 .await;
         }
         Ok(result)
+    }
+
+    /// Serialized command entry point for exporting unsaved workspace files
+    /// from a reachable guest after a failed save-and-drain checkpoint.
+    pub async fn export_unsaved_files(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        expected_generation: i64,
+    ) -> Result<WorkspaceExportBundle> {
+        let lock = self.workspace_lock(tenant_id, vm_id).await;
+        let _guard = lock.lock().await;
+        self.controller
+            .export_unsaved_files(tenant_id, vm_id, expected_generation)
+            .await
     }
 
     /// Serialized command entry point for atomic sponsor handoff (self-takeover)
