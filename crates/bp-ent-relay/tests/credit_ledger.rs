@@ -768,6 +768,117 @@ fn migration_0207_and_0208_static_rls_and_schema_contract() {
             "{table} missing bp_app grant"
         );
     }
+
+    let m0209 = include_str!("../migrations/0209_workspace_generation_reservations.sql");
+    assert!(m0209.contains("CHECK (sponsor_tenant_id = tenant_id)"));
+    assert!(m0209.contains("CREATE UNIQUE INDEX workspace_gen_res_one_active"));
+    assert!(m0209.contains("ALTER TABLE workspace_generation_reservations ENABLE ROW LEVEL SECURITY"));
+    assert!(m0209.contains("ALTER TABLE workspace_generation_reservations FORCE ROW LEVEL SECURITY"));
+    assert!(m0209.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON workspace_generation_reservations TO bp_app"));
+}
+
+#[tokio::test]
+async fn unit_atomic_wake_generation_reservation_and_sponsor_handoff_transfer() {
+    use bp_ent_relay::credit_ledger::{
+        ReservationStatus, SponsorHandoffWithReservationRequest,
+    };
+
+    let ledger = InMemoryCreditLedger::default();
+    let tenant = TenantId(Uuid::new_v4());
+    let vm = Uuid::new_v4();
+    let sponsor_a = Uuid::new_v4();
+    let sponsor_b = Uuid::new_v4();
+    let cr = bp_ent_relay::MICROCREDITS_PER_CREDIT;
+
+    ledger.seed_vm_generation(tenant, vm, 1, 41).await;
+    ledger
+        .upsert_credit_account(tenant, sponsor_a, 100 * cr, Some(100 * cr), 0)
+        .await
+        .unwrap();
+    ledger
+        .upsert_credit_account(tenant, sponsor_b, 200 * cr, Some(150 * cr), 0)
+        .await
+        .unwrap();
+
+    // Stale expected_generation=99 must be rejected without touching balance.
+    assert!(matches!(
+        ledger
+            .wake_reserve_generation(tenant, vm, 99, sponsor_a, 20 * cr)
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(ledger.get_credit_account(tenant, sponsor_a).await.reserved_microcredits, 0);
+
+    // Valid wake advances generation 1 -> 2 and reserves 20 credits atomically.
+    let wake = ledger
+        .wake_reserve_generation(tenant, vm, 1, sponsor_a, 20 * cr)
+        .await
+        .unwrap();
+    assert_eq!(wake.generation, 2);
+    assert_eq!(wake.s3_manifest_rev, 41);
+    assert_eq!(wake.reservation.status, ReservationStatus::Active);
+    assert_eq!(wake.account.reserved_microcredits, 20 * cr);
+
+    // Accept readiness receipt on generation=2 and open paid interval [0, NULL).
+    let attempt = ledger.mint_attempt_nonce(tenant, vm, 2, 41).await.unwrap();
+    ledger
+        .accept_readiness_receipt(&ReadinessReceiptSubmission {
+            tenant_id: tenant,
+            vm_id: vm,
+            generation: 2,
+            attempt_nonce: attempt.attempt_nonce,
+            expected_manifest_rev: 41,
+            tool_name: "kicad".into(),
+            tool_ready_ok: true,
+            cert_serial: "0123456789abcdef".into(),
+        })
+        .await
+        .unwrap();
+    ledger
+        .open_paid_interval(
+            tenant,
+            vm,
+            2,
+            tenant,
+            Some(sponsor_a),
+            0,
+            STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
+        )
+        .await
+        .unwrap();
+
+    // Atomic sponsor handoff with reservation transfer at cursor=300s:
+    // consumes sponsor B's 30 cr reservation, releases sponsor A's 20 cr reservation,
+    // closes [0, 300) for A, opens [300, NULL) for B.
+    let xfer = ledger
+        .handoff_sponsor_with_reservation(&SponsorHandoffWithReservationRequest {
+            tenant_id: tenant,
+            vm_id: vm,
+            generation: 2,
+            cursor_handoff_sec: 300,
+            new_sponsor_tenant_id: tenant,
+            new_sponsor_user_id: sponsor_b,
+            reserve_microcredits: 30 * cr,
+            rate_microcredits_per_sec: STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
+        })
+        .await
+        .unwrap();
+    assert_eq!(xfer.handoff.closed_interval.cursor_end_sec, Some(300));
+    assert_eq!(xfer.handoff.opened_interval.cursor_start_sec, Some(300));
+    assert_eq!(xfer.handoff.opened_interval.sponsor_user_id, Some(sponsor_b));
+    assert_eq!(xfer.released_reservation.unwrap().status, ReservationStatus::Released);
+    assert_eq!(xfer.active_reservation.sponsor_user_id, sponsor_b);
+    assert_eq!(xfer.new_sponsor_account.reserved_microcredits, 30 * cr);
+    assert_eq!(ledger.get_credit_account(tenant, sponsor_a).await.reserved_microcredits, 0);
+
+    // Releasing generation reservation on sleep restores sponsor B's reserved credits to 0.
+    let rel = ledger
+        .release_generation_reservation(tenant, vm, 2)
+        .await
+        .unwrap()
+        .expect("active reservation released");
+    assert_eq!(rel.status, ReservationStatus::Released);
+    assert_eq!(ledger.get_credit_account(tenant, sponsor_b).await.reserved_microcredits, 0);
 }
 
 // ============================================================================

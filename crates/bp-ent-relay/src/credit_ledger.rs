@@ -173,6 +173,85 @@ impl MeterInterval {
     }
 }
 
+/// Delivery state of a `workspace_generation_reservations` row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReservationStatus {
+    Active,
+    Released,
+    Settled,
+}
+
+impl ReservationStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Released => "released",
+            Self::Settled => "settled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "active" => Ok(Self::Active),
+            "released" => Ok(Self::Released),
+            "settled" => Ok(Self::Settled),
+            _ => Err(Error::invalid("unknown generation reservation status")),
+        }
+    }
+}
+
+/// Persisted credit reservation bound to a specific `(vm_id, generation)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationReservation {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub vm_id: Uuid,
+    pub generation: i64,
+    pub sponsor_tenant_id: TenantId,
+    pub sponsor_user_id: Uuid,
+    pub reserved_microcredits: i64,
+    pub status: ReservationStatus,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub released_at: Option<OffsetDateTime>,
+}
+
+/// Outcome of atomically advancing `boat_vms.workspace_generation` and
+/// reserving sponsor credits in a single transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationWakeReservation {
+    pub generation: i64,
+    pub s3_manifest_rev: i64,
+    pub reservation: GenerationReservation,
+    pub account: CreditAccountSnapshot,
+}
+
+/// Request to atomically consume an incoming sponsor's preauthorized credit
+/// reservation, release the prior sponsor's active reservation, close `[t0, t1)`,
+/// enqueue settlement, and open `[t1, NULL)` in one transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SponsorHandoffWithReservationRequest {
+    pub tenant_id: TenantId,
+    pub vm_id: Uuid,
+    pub generation: i64,
+    pub cursor_handoff_sec: i64,
+    pub new_sponsor_tenant_id: TenantId,
+    pub new_sponsor_user_id: Uuid,
+    pub reserve_microcredits: i64,
+    pub rate_microcredits_per_sec: i64,
+}
+
+/// Outcome of an atomic sponsor handoff with reservation transfer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SponsorHandoffWithReservationOutcome {
+    pub handoff: SponsorHandoffOutcome,
+    pub released_reservation: Option<GenerationReservation>,
+    pub active_reservation: GenerationReservation,
+    pub new_sponsor_account: CreditAccountSnapshot,
+}
+
 /// Request to atomically hand off billing sponsorship at an exact ready-second cursor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SponsorHandoffRequest {
@@ -1442,6 +1521,423 @@ impl WorkspaceCreditLedger {
         }
         Ok(snap)
     }
+
+    /// Atomically verify `expected_generation` on `boat_vms`, advance
+    /// `boat_vms.workspace_generation` by 1, reserve `reserve_microcredits`
+    /// from the sponsor's credit account, and persist the active
+    /// `workspace_generation_reservations` row in ONE Postgres transaction.
+    pub async fn wake_reserve_generation(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        expected_generation: i64,
+        sponsor_user_id: Uuid,
+        reserve_microcredits: i64,
+    ) -> Result<GenerationWakeReservation> {
+        if expected_generation < 1 || reserve_microcredits <= 0 {
+            return Err(Error::invalid(
+                "expected_generation must be >= 1 and reserve_microcredits must be > 0",
+            ));
+        }
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+
+        let vm_row = sqlx::query(
+            "SELECT workspace_generation, s3_manifest_rev
+               FROM boat_vms
+              WHERE tenant_id = $1 AND id = $2
+              FOR UPDATE",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+
+        let current_gen: i64 = vm_row.try_get("workspace_generation")?;
+        let s3_manifest_rev: i64 = vm_row.try_get("s3_manifest_rev")?;
+        if current_gen != expected_generation {
+            return Err(Error::conflict(format!(
+                "stale workspace generation: expected {expected_generation}, current {current_gen}"
+            )));
+        }
+        let new_generation = current_gen + 1;
+
+        let acct_row = sqlx::query(
+            "SELECT balance_microcredits, monthly_cap_microcredits,
+                    spent_this_period_microcredits, reserved_microcredits
+               FROM workspace_credit_accounts
+              WHERE tenant_id = $1 AND user_id = $2
+              FOR UPDATE",
+        )
+        .bind(tenant_id.0)
+        .bind(sponsor_user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::conflict("insufficient credits: no credit account"))?;
+
+        let snap = CreditAccountSnapshot::new(
+            tenant_id,
+            sponsor_user_id,
+            acct_row.try_get("balance_microcredits")?,
+            acct_row.try_get("monthly_cap_microcredits")?,
+            acct_row.try_get("spent_this_period_microcredits")?,
+            acct_row.try_get("reserved_microcredits")?,
+        );
+        if snap.available_microcredits < reserve_microcredits {
+            return Err(Error::conflict("insufficient credit balance for wake reservation"));
+        }
+        if snap
+            .cap_remaining_microcredits
+            .is_some_and(|rem| rem < reserve_microcredits)
+        {
+            return Err(Error::conflict("monthly spend cap exceeded for wake reservation"));
+        }
+
+        let updated_acct = sqlx::query(
+            "UPDATE workspace_credit_accounts
+                SET reserved_microcredits = reserved_microcredits + $3,
+                    updated_at = now()
+              WHERE tenant_id = $1 AND user_id = $2
+              RETURNING balance_microcredits, monthly_cap_microcredits,
+                        spent_this_period_microcredits, reserved_microcredits",
+        )
+        .bind(tenant_id.0)
+        .bind(sponsor_user_id)
+        .bind(reserve_microcredits)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE boat_vms
+                SET workspace_generation = $3
+              WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .bind(new_generation)
+        .execute(&mut *tx)
+        .await?;
+
+        let res_id = Uuid::new_v4();
+        let res_row = sqlx::query(
+            "INSERT INTO workspace_generation_reservations
+               (id, tenant_id, vm_id, generation, sponsor_tenant_id, sponsor_user_id, reserved_microcredits)
+             VALUES ($1, $2, $3, $4, $2, $5, $6)
+             RETURNING id, tenant_id, vm_id, generation, sponsor_tenant_id, sponsor_user_id,
+                       reserved_microcredits, status, created_at, released_at",
+        )
+        .bind(res_id)
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .bind(new_generation)
+        .bind(sponsor_user_id)
+        .bind(reserve_microcredits)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let status_str: String = res_row.try_get("status")?;
+        let reservation = GenerationReservation {
+            id: res_row.try_get("id")?,
+            tenant_id: TenantId(res_row.try_get("tenant_id")?),
+            vm_id: res_row.try_get("vm_id")?,
+            generation: res_row.try_get("generation")?,
+            sponsor_tenant_id: TenantId(res_row.try_get("sponsor_tenant_id")?),
+            sponsor_user_id: res_row.try_get("sponsor_user_id")?,
+            reserved_microcredits: res_row.try_get("reserved_microcredits")?,
+            status: ReservationStatus::parse(&status_str)?,
+            created_at: res_row.try_get("created_at")?,
+            released_at: res_row.try_get("released_at")?,
+        };
+        let account = CreditAccountSnapshot::new(
+            tenant_id,
+            sponsor_user_id,
+            updated_acct.try_get("balance_microcredits")?,
+            updated_acct.try_get("monthly_cap_microcredits")?,
+            updated_acct.try_get("spent_this_period_microcredits")?,
+            updated_acct.try_get("reserved_microcredits")?,
+        );
+        Ok(GenerationWakeReservation {
+            generation: new_generation,
+            s3_manifest_rev,
+            reservation,
+            account,
+        })
+    }
+
+    /// Atomically consume the incoming sponsor's preauthorized credit
+    /// reservation, release the prior sponsor's active reservation for this
+    /// generation, close `[t0, t1)`, enqueue settlement, and open `[t1, NULL)`
+    /// in ONE Postgres transaction.
+    pub async fn handoff_sponsor_with_reservation(
+        &self,
+        req: &SponsorHandoffWithReservationRequest,
+    ) -> Result<SponsorHandoffWithReservationOutcome> {
+        if req.new_sponsor_tenant_id != req.tenant_id {
+            return Err(Error::Forbidden);
+        }
+        if req.reserve_microcredits <= 0 || req.rate_microcredits_per_sec <= 0 {
+            return Err(Error::invalid(
+                "reserve_microcredits and rate_microcredits_per_sec must be positive",
+            ));
+        }
+
+        let mut tx = self.db.tenant_tx(req.tenant_id).await?;
+
+        let open_row = sqlx::query(
+            "SELECT transition_id, cursor_start_sec
+               FROM workspace_meter_intervals
+              WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3
+                AND kind = 'paid' AND cursor_end_sec IS NULL
+              FOR UPDATE",
+        )
+        .bind(req.tenant_id.0)
+        .bind(req.vm_id)
+        .bind(req.generation)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::conflict("no open paid interval to hand off"))?;
+        let old_transition_id: Uuid = open_row.try_get("transition_id")?;
+        let old_start: i64 = open_row.try_get("cursor_start_sec")?;
+        if req.cursor_handoff_sec <= old_start {
+            return Err(Error::invalid(
+                "cursor_handoff_sec must be strictly greater than current cursor_start_sec",
+            ));
+        }
+
+        let incoming_acct = sqlx::query(
+            "SELECT balance_microcredits, monthly_cap_microcredits,
+                    spent_this_period_microcredits, reserved_microcredits
+               FROM workspace_credit_accounts
+              WHERE tenant_id = $1 AND user_id = $2
+              FOR UPDATE",
+        )
+        .bind(req.tenant_id.0)
+        .bind(req.new_sponsor_user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::conflict("incoming sponsor has no credit account"))?;
+        let incoming_snap = CreditAccountSnapshot::new(
+            req.tenant_id,
+            req.new_sponsor_user_id,
+            incoming_acct.try_get("balance_microcredits")?,
+            incoming_acct.try_get("monthly_cap_microcredits")?,
+            incoming_acct.try_get("spent_this_period_microcredits")?,
+            incoming_acct.try_get("reserved_microcredits")?,
+        );
+        if incoming_snap.available_microcredits < req.reserve_microcredits {
+            return Err(Error::conflict(
+                "incoming sponsor has insufficient available credits",
+            ));
+        }
+        if incoming_snap
+            .cap_remaining_microcredits
+            .is_some_and(|rem| rem < req.reserve_microcredits)
+        {
+            return Err(Error::conflict(
+                "incoming sponsor has insufficient monthly spend cap remaining",
+            ));
+        }
+
+        let prev_res_row = sqlx::query(
+            "UPDATE workspace_generation_reservations
+                SET status = 'released',
+                    released_at = now()
+              WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 AND status = 'active'
+              RETURNING id, tenant_id, vm_id, generation, sponsor_tenant_id, sponsor_user_id,
+                        reserved_microcredits, status, created_at, released_at",
+        )
+        .bind(req.tenant_id.0)
+        .bind(req.vm_id)
+        .bind(req.generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let released_reservation = match prev_res_row {
+            Some(r) => {
+                let prev_user: Uuid = r.try_get("sponsor_user_id")?;
+                let prev_amt: i64 = r.try_get("reserved_microcredits")?;
+                sqlx::query(
+                    "UPDATE workspace_credit_accounts
+                        SET reserved_microcredits = GREATEST(0, reserved_microcredits - $3),
+                            updated_at = now()
+                      WHERE tenant_id = $1 AND user_id = $2",
+                )
+                .bind(req.tenant_id.0)
+                .bind(prev_user)
+                .bind(prev_amt)
+                .execute(&mut *tx)
+                .await?;
+                let st: String = r.try_get("status")?;
+                Some(GenerationReservation {
+                    id: r.try_get("id")?,
+                    tenant_id: TenantId(r.try_get("tenant_id")?),
+                    vm_id: r.try_get("vm_id")?,
+                    generation: r.try_get("generation")?,
+                    sponsor_tenant_id: TenantId(r.try_get("sponsor_tenant_id")?),
+                    sponsor_user_id: prev_user,
+                    reserved_microcredits: prev_amt,
+                    status: ReservationStatus::parse(&st)?,
+                    created_at: r.try_get("created_at")?,
+                    released_at: r.try_get("released_at")?,
+                })
+            }
+            None => None,
+        };
+
+        let updated_incoming = sqlx::query(
+            "UPDATE workspace_credit_accounts
+                SET reserved_microcredits = reserved_microcredits + $3,
+                    updated_at = now()
+              WHERE tenant_id = $1 AND user_id = $2
+              RETURNING balance_microcredits, monthly_cap_microcredits,
+                        spent_this_period_microcredits, reserved_microcredits",
+        )
+        .bind(req.tenant_id.0)
+        .bind(req.new_sponsor_user_id)
+        .bind(req.reserve_microcredits)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let new_res_row = sqlx::query(
+            "INSERT INTO workspace_generation_reservations
+               (id, tenant_id, vm_id, generation, sponsor_tenant_id, sponsor_user_id, reserved_microcredits)
+             VALUES ($1, $2, $3, $4, $2, $5, $6)
+             RETURNING id, tenant_id, vm_id, generation, sponsor_tenant_id, sponsor_user_id,
+                       reserved_microcredits, status, created_at, released_at",
+        )
+        .bind(Uuid::new_v4())
+        .bind(req.tenant_id.0)
+        .bind(req.vm_id)
+        .bind(req.generation)
+        .bind(req.new_sponsor_user_id)
+        .bind(req.reserve_microcredits)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let closed_interval = Self::close_paid_interval_tx(
+            &mut tx,
+            req.tenant_id,
+            req.vm_id,
+            req.generation,
+            old_transition_id,
+            req.cursor_handoff_sec,
+        )
+        .await?;
+        let settlement_outbox = Self::enqueue_settlement_tx(&mut tx, &closed_interval).await?;
+
+        let opened_row = sqlx::query(
+            "INSERT INTO workspace_meter_intervals
+               (tenant_id, vm_id, generation, transition_id, sponsor_tenant_id,
+                sponsor_user_id, kind, rate_microcredits_per_sec, cursor_start_sec, cursor_end_sec)
+             VALUES ($1, $2, $3, $4, $5, $6, 'paid', $7, $8, NULL)
+             RETURNING tenant_id, vm_id, generation, transition_id, sponsor_tenant_id,
+                       sponsor_user_id, kind, rate_microcredits_per_sec, cursor_start_sec,
+                       cursor_end_sec, wall_started_at, wall_ended_at, wall_duration_sec",
+        )
+        .bind(req.tenant_id.0)
+        .bind(req.vm_id)
+        .bind(req.generation)
+        .bind(Uuid::new_v4())
+        .bind(req.new_sponsor_tenant_id.0)
+        .bind(Some(req.new_sponsor_user_id))
+        .bind(req.rate_microcredits_per_sec)
+        .bind(req.cursor_handoff_sec)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_ledger_sqlx_err)?;
+
+        let opened_interval = row_to_interval(&opened_row)?;
+        tx.commit().await?;
+
+        let new_st: String = new_res_row.try_get("status")?;
+        let active_reservation = GenerationReservation {
+            id: new_res_row.try_get("id")?,
+            tenant_id: TenantId(new_res_row.try_get("tenant_id")?),
+            vm_id: new_res_row.try_get("vm_id")?,
+            generation: new_res_row.try_get("generation")?,
+            sponsor_tenant_id: TenantId(new_res_row.try_get("sponsor_tenant_id")?),
+            sponsor_user_id: new_res_row.try_get("sponsor_user_id")?,
+            reserved_microcredits: new_res_row.try_get("reserved_microcredits")?,
+            status: ReservationStatus::parse(&new_st)?,
+            created_at: new_res_row.try_get("created_at")?,
+            released_at: new_res_row.try_get("released_at")?,
+        };
+        let new_sponsor_account = CreditAccountSnapshot::new(
+            req.tenant_id,
+            req.new_sponsor_user_id,
+            updated_incoming.try_get("balance_microcredits")?,
+            updated_incoming.try_get("monthly_cap_microcredits")?,
+            updated_incoming.try_get("spent_this_period_microcredits")?,
+            updated_incoming.try_get("reserved_microcredits")?,
+        );
+        Ok(SponsorHandoffWithReservationOutcome {
+            handoff: SponsorHandoffOutcome {
+                closed_interval,
+                opened_interval,
+                settlement_outbox,
+            },
+            released_reservation,
+            active_reservation,
+            new_sponsor_account,
+        })
+    }
+
+    /// Release the active generation reservation on sleep completion or wake rollback.
+    pub async fn release_generation_reservation(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        generation: i64,
+    ) -> Result<Option<GenerationReservation>> {
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+        let row = sqlx::query(
+            "UPDATE workspace_generation_reservations
+                SET status = 'released',
+                    released_at = now()
+              WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 AND status = 'active'
+              RETURNING id, tenant_id, vm_id, generation, sponsor_tenant_id, sponsor_user_id,
+                        reserved_microcredits, status, created_at, released_at",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .bind(generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(r) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let sponsor_user_id: Uuid = r.try_get("sponsor_user_id")?;
+        let amt: i64 = r.try_get("reserved_microcredits")?;
+        sqlx::query(
+            "UPDATE workspace_credit_accounts
+                SET reserved_microcredits = GREATEST(0, reserved_microcredits - $3),
+                    updated_at = now()
+              WHERE tenant_id = $1 AND user_id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(sponsor_user_id)
+        .bind(amt)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let st: String = r.try_get("status")?;
+        Ok(Some(GenerationReservation {
+            id: r.try_get("id")?,
+            tenant_id: TenantId(r.try_get("tenant_id")?),
+            vm_id: r.try_get("vm_id")?,
+            generation: r.try_get("generation")?,
+            sponsor_tenant_id: TenantId(r.try_get("sponsor_tenant_id")?),
+            sponsor_user_id,
+            reserved_microcredits: amt,
+            status: ReservationStatus::parse(&st)?,
+            created_at: r.try_get("created_at")?,
+            released_at: r.try_get("released_at")?,
+        }))
+    }
 }
 
 /// Pure-Rust in-memory credit ledger mirroring every SQL constraint and
@@ -1456,6 +1952,8 @@ pub struct InMemoryCreditLedger {
     intervals: Mutex<Vec<MeterInterval>>,
     outbox: Mutex<Vec<SettlementOutboxEntry>>,
     accounts: Mutex<HashMap<(TenantId, Uuid), CreditAccountSnapshot>>,
+    vm_generations: Mutex<HashMap<(TenantId, Uuid), (i64, i64)>>,
+    reservations: Mutex<Vec<GenerationReservation>>,
 }
 
 impl InMemoryCreditLedger {
@@ -2215,5 +2713,163 @@ impl InMemoryCreditLedger {
             return Err(Error::conflict("sponsor has insufficient monthly spend cap remaining"));
         }
         Ok(snap)
+    }
+
+    pub async fn seed_vm_generation(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        generation: i64,
+        s3_manifest_rev: i64,
+    ) {
+        self.vm_generations
+            .lock()
+            .await
+            .insert((tenant_id, vm_id), (generation, s3_manifest_rev));
+    }
+
+    pub async fn wake_reserve_generation(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        expected_generation: i64,
+        sponsor_user_id: Uuid,
+        reserve_microcredits: i64,
+    ) -> Result<GenerationWakeReservation> {
+        if expected_generation < 1 || reserve_microcredits <= 0 {
+            return Err(Error::invalid(
+                "expected_generation must be >= 1 and reserve_microcredits must be > 0",
+            ));
+        }
+        let mut gens = self.vm_generations.lock().await;
+        let (cur_gen, manifest_rev) = gens
+            .get(&(tenant_id, vm_id))
+            .copied()
+            .unwrap_or((1, 0));
+        if cur_gen != expected_generation {
+            return Err(Error::conflict(format!(
+                "stale workspace generation: expected {expected_generation}, current {cur_gen}"
+            )));
+        }
+        let account = self
+            .reserve_credits(tenant_id, sponsor_user_id, reserve_microcredits)
+            .await?;
+        let new_generation = cur_gen + 1;
+        gens.insert((tenant_id, vm_id), (new_generation, manifest_rev));
+        drop(gens);
+
+        let reservation = GenerationReservation {
+            id: Uuid::new_v4(),
+            tenant_id,
+            vm_id,
+            generation: new_generation,
+            sponsor_tenant_id: tenant_id,
+            sponsor_user_id,
+            reserved_microcredits: reserve_microcredits,
+            status: ReservationStatus::Active,
+            created_at: OffsetDateTime::now_utc(),
+            released_at: None,
+        };
+        self.reservations.lock().await.push(reservation.clone());
+        Ok(GenerationWakeReservation {
+            generation: new_generation,
+            s3_manifest_rev: manifest_rev,
+            reservation,
+            account,
+        })
+    }
+
+    pub async fn handoff_sponsor_with_reservation(
+        &self,
+        req: &SponsorHandoffWithReservationRequest,
+    ) -> Result<SponsorHandoffWithReservationOutcome> {
+        if req.new_sponsor_tenant_id != req.tenant_id {
+            return Err(Error::Forbidden);
+        }
+        if req.reserve_microcredits <= 0 || req.rate_microcredits_per_sec <= 0 {
+            return Err(Error::invalid(
+                "reserve_microcredits and rate_microcredits_per_sec must be positive",
+            ));
+        }
+        self.authorize_sponsor(
+            req.tenant_id,
+            req.new_sponsor_tenant_id,
+            req.new_sponsor_user_id,
+            req.reserve_microcredits,
+        )
+        .await?;
+
+        let handoff = self
+            .handoff_sponsor(&SponsorHandoffRequest {
+                tenant_id: req.tenant_id,
+                vm_id: req.vm_id,
+                generation: req.generation,
+                cursor_handoff_sec: req.cursor_handoff_sec,
+                new_sponsor_tenant_id: req.new_sponsor_tenant_id,
+                new_sponsor_user_id: Some(req.new_sponsor_user_id),
+                rate_microcredits_per_sec: req.rate_microcredits_per_sec,
+            })
+            .await?;
+
+        let released_reservation = self
+            .release_generation_reservation(req.tenant_id, req.vm_id, req.generation)
+            .await?;
+        let new_sponsor_account = self
+            .reserve_credits(
+                req.tenant_id,
+                req.new_sponsor_user_id,
+                req.reserve_microcredits,
+            )
+            .await?;
+        let active_reservation = GenerationReservation {
+            id: Uuid::new_v4(),
+            tenant_id: req.tenant_id,
+            vm_id: req.vm_id,
+            generation: req.generation,
+            sponsor_tenant_id: req.tenant_id,
+            sponsor_user_id: req.new_sponsor_user_id,
+            reserved_microcredits: req.reserve_microcredits,
+            status: ReservationStatus::Active,
+            created_at: OffsetDateTime::now_utc(),
+            released_at: None,
+        };
+        self.reservations
+            .lock()
+            .await
+            .push(active_reservation.clone());
+        Ok(SponsorHandoffWithReservationOutcome {
+            handoff,
+            released_reservation,
+            active_reservation,
+            new_sponsor_account,
+        })
+    }
+
+    pub async fn release_generation_reservation(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        generation: i64,
+    ) -> Result<Option<GenerationReservation>> {
+        let mut reservations = self.reservations.lock().await;
+        let Some(res) = reservations.iter_mut().find(|r| {
+            r.tenant_id == tenant_id
+                && r.vm_id == vm_id
+                && r.generation == generation
+                && r.status == ReservationStatus::Active
+        }) else {
+            return Ok(None);
+        };
+        res.status = ReservationStatus::Released;
+        res.released_at = Some(OffsetDateTime::now_utc());
+        let released = res.clone();
+        drop(reservations);
+        self.release_reservation(
+            tenant_id,
+            released.sponsor_user_id,
+            released.reserved_microcredits,
+        )
+        .await?;
+        Ok(Some(released))
     }
 }
