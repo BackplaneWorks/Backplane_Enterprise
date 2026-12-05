@@ -761,17 +761,34 @@ async fn list_approvals(State(st): State<ApiState>, p: Principal, Query(q): Quer
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DecideReq {
     /// `approved` or `rejected`
     decision: String,
     #[serde(default)]
     reason: Option<String>,
+    /// Optional grant scope for bot approval gates: `once` (default), `until_time`, `this_project`.
+    #[serde(default)]
+    scope: Option<String>,
+    /// RFC 3339 expiry timestamp (required for `until_time`, optional for `this_project`, max 90 days).
+    #[serde(default)]
+    until: Option<String>,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatedGrantOut {
+    id: Uuid,
+    expires_at: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct DecideOut {
     id: Uuid,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grant: Option<CreatedGrantOut>,
 }
 
 async fn decide_approval(State(st): State<ApiState>, p: Principal, Path(id): Path<Uuid>, Json(req): Json<DecideReq>) -> Result<Json<DecideOut>> {
@@ -780,11 +797,86 @@ async fn decide_approval(State(st): State<ApiState>, p: Principal, Path(id): Pat
         "rejected" | "reject" => false,
         _ => return Err(Error::invalid("decision must be approved or rejected")),
     };
+    let parsed_scope = match req.scope.as_deref().unwrap_or("once") {
+        "once" => bp_ent_workspace::bot_runtime::ApprovalScope::Once,
+        "until_time" => {
+            let raw = req
+                .until
+                .as_deref()
+                .ok_or_else(|| Error::invalid("until_time scope requires `until` RFC3339 timestamp"))?;
+            let ts = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| Error::invalid("invalid `until` RFC3339 timestamp"))?;
+            bp_ent_workspace::bot_runtime::ApprovalScope::UntilTime { until: ts }
+        }
+        "this_project" => {
+            let ts = match req.until.as_deref() {
+                Some(raw) => Some(
+                    time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+                        .map_err(|_| Error::invalid("invalid `until` RFC3339 timestamp"))?,
+                ),
+                None => None,
+            };
+            bp_ent_workspace::bot_runtime::ApprovalScope::ThisProject { until: ts }
+        }
+        _ => return Err(Error::invalid("scope must be once, until_time, or this_project")),
+    };
+
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
     // All the rules (session, approver role, four-eyes, still pending) live in core.
     policy::decide(&mut tx, &p, id, approve, req.reason.as_deref()).await?;
+
+    let mut created_grant = None;
+    if approve && !matches!(parsed_scope, bp_ent_workspace::bot_runtime::ApprovalScope::Once) {
+        let row = sqlx::query(
+            "SELECT gate, subject, requested_by FROM approval_requests WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(p.tenant_id.0)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let gate: String = row.get("gate");
+        if !matches!(gate.as_str(), "bot_action" | "bot_migrate" | "bot_secret_access") {
+            return Err(Error::invalid("scoped grants are only supported for bot approval gates"));
+        }
+        let subject: String = row.get("subject");
+        let bot_id: Uuid = row.get("requested_by");
+        // Subject format from `admit_action`: "bot:<bot_id>:<capability>:<resource_kind>:<resource>"
+        let parts: Vec<&str> = subject.splitn(5, ':').collect();
+        let (capability, resource_kind, resource) = if parts.len() == 5 && parts[0] == "bot" {
+            (parts[2], parts[3], parts[4])
+        } else {
+            (gate.as_str(), "*", subject.as_str())
+        };
+        if let Some(grant_id) = bp_ent_workspace::bot_runtime::apply_scoped_approval_grant(
+            &mut tx,
+            p.tenant_id,
+            bot_id,
+            p.user_id,
+            capability,
+            resource_kind,
+            resource,
+            &parsed_scope,
+        )
+        .await?
+        {
+            let expires_at = match &parsed_scope {
+                bp_ent_workspace::bot_runtime::ApprovalScope::UntilTime { until } => Some(rfc3339(*until)),
+                bp_ent_workspace::bot_runtime::ApprovalScope::ThisProject { until } => until.map(rfc3339),
+                bp_ent_workspace::bot_runtime::ApprovalScope::Once => None,
+            };
+            created_grant = Some(CreatedGrantOut {
+                id: grant_id,
+                expires_at,
+            });
+        }
+    }
+
     tx.commit().await?;
-    Ok(Json(DecideOut { id, status: if approve { "approved".into() } else { "rejected".into() } }))
+    Ok(Json(DecideOut {
+        id,
+        status: if approve { "approved".into() } else { "rejected".into() },
+        grant: created_grant,
+    }))
 }
 
 // ------------------------------------------------------------------ audit

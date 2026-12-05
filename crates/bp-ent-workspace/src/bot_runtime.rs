@@ -715,8 +715,12 @@ pub async fn apply_scoped_approval_grant(
         ApprovalScope::ThisProject { until } => *until,
     };
     if let Some(exp) = expires_at {
-        if exp <= OffsetDateTime::now_utc() {
+        let now = OffsetDateTime::now_utc();
+        if exp <= now {
             return Err(Error::invalid("approval grant expiry must be in the future"));
+        }
+        if exp > now + Duration::days(90) {
+            return Err(Error::invalid("approval grant expiry cannot exceed 90 days"));
         }
     }
     let grant_id = Uuid::new_v4();
