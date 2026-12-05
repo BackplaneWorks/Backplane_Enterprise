@@ -2422,27 +2422,38 @@ async fn handle_boat_socket(
     handle_workspace_tunnel_disconnect(&state, identity.tenant_id, identity.vm_id).await;
 }
 
-/// Server-issued readiness attempt nonce request over authenticated mTLS.
-/// Binds `tenant_id`, `vm_id`, and `cert_serial` strictly from `VerifiedBoatIdentity`.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReadinessAttemptReq {
-    generation: i64,
-    expected_manifest_rev: i64,
-}
-
+/// Mint a server-issued readiness `attempt_nonce` over authenticated mTLS.
+/// Reads authoritative `(workspace_generation, s3_manifest_rev)` strictly from
+/// `boat_vms` (never trusting guest-supplied generation or manifest revision).
 async fn workspace_readiness_attempt(
     State(state): State<RelayState>,
     Extension(identity): Extension<VerifiedBoatIdentity>,
-    Json(req): Json<ReadinessAttemptReq>,
 ) -> Result<Json<serde_json::Value>> {
+    let (generation, expected_manifest_rev): (i64, i64) = {
+        let mut tx = state.ctx.db.tenant_tx(identity.tenant_id).await?;
+        let row = sqlx::query(
+            "SELECT workspace_generation, s3_manifest_rev \
+             FROM boat_vms WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(identity.tenant_id.0)
+        .bind(identity.vm_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+        tx.commit().await?;
+        (
+            row.get::<i64, _>("workspace_generation"),
+            row.get::<i64, _>("s3_manifest_rev"),
+        )
+    };
+
     let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(state.ctx.db.clone());
     let attempt = ledger
         .mint_attempt_nonce(
             identity.tenant_id,
             identity.vm_id,
-            req.generation,
-            req.expected_manifest_rev,
+            generation,
+            expected_manifest_rev,
         )
         .await?;
     state.readiness_gate.register_minted_attempt_nonce(
@@ -2479,43 +2490,14 @@ async fn workspace_readiness_receipt(
     conn_nonce: Option<Extension<crate::mtls_server::ConnectionAttemptNonce>>,
     Json(req): Json<GuestReadinessReceiptReq>,
 ) -> Result<Json<serde_json::Value>> {
-    // 1. Validate against in-memory ReadinessGate (enforces nonce, generation,
-    //    manifest rev, tool_ready_ok, and mTLS cert_serial).
     let effective_nonce = match conn_nonce {
         Some(Extension(c)) if c.attempt_nonce == req.attempt_nonce => c.attempt_nonce,
         _ => req.attempt_nonce,
     };
-    let gate_snap = state
-        .readiness_gate
-        .accept_receipt(&crate::mtls_server::ReadinessReceiptSubmission {
-            tenant_id: identity.tenant_id,
-            vm_id: identity.vm_id,
-            generation: req.generation,
-            attempt_nonce: effective_nonce,
-            hydrated_manifest_rev: req.hydrated_manifest_rev,
-            tool_name: req.tool_name.clone(),
-            tool_ready_ok: req.tool_ready_ok,
-            cert_serial: identity.serial_hex.clone(),
-        })
-        .map_err(|reason| Error::conflict(format!("readiness receipt rejected: {reason}")))?;
 
-    // 2. Persist receipt in WorkspaceCreditLedger and open the paid interval so
-    //    the in-memory gate and DB ledger stay in lockstep.
-    let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(state.ctx.db.clone());
-    let accepted = ledger
-        .accept_readiness_receipt(&crate::credit_ledger::ReadinessReceiptSubmission {
-            tenant_id: identity.tenant_id,
-            vm_id: identity.vm_id,
-            generation: req.generation,
-            attempt_nonce: effective_nonce,
-            expected_manifest_rev: req.hydrated_manifest_rev,
-            tool_name: req.tool_name,
-            tool_ready_ok: req.tool_ready_ok,
-            cert_serial: identity.serial_hex,
-        })
-        .await?;
-
-    let sponsor_user_id: Option<Uuid> = {
+    // 1. Require an active credit reservation for (tenant_id, vm_id, generation)
+    //    before accepting a receipt or opening any paid interval.
+    let sponsor_user_id: Uuid = {
         let mut tx = state.ctx.db.tenant_tx(identity.tenant_id).await?;
         let uid: Option<Uuid> = sqlx::query_scalar(
             "SELECT sponsor_user_id FROM workspace_generation_reservations \
@@ -2525,12 +2507,36 @@ async fn workspace_readiness_receipt(
         .bind(identity.vm_id)
         .bind(req.generation)
         .fetch_optional(&mut *tx)
-        .await
-        .ok()
-        .flatten();
-        let _ = tx.commit().await;
-        uid
+        .await?;
+        tx.commit().await?;
+        uid.ok_or_else(|| {
+            Error::conflict(
+                "cannot open paid metering without an active credit reservation for this generation",
+            )
+        })?
     };
+
+    let current_cursor = state
+        .readiness_gate
+        .snapshot(identity.tenant_id, identity.vm_id)
+        .cursor_ready_secs;
+
+    // 2. DB-first ordering: persist readiness receipt AND open paid interval in
+    //    Postgres FIRST so the in-memory gate never drifts to billing_active = true
+    //    if any DB write fails.
+    let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(state.ctx.db.clone());
+    let accepted = ledger
+        .accept_readiness_receipt(&crate::credit_ledger::ReadinessReceiptSubmission {
+            tenant_id: identity.tenant_id,
+            vm_id: identity.vm_id,
+            generation: req.generation,
+            attempt_nonce: effective_nonce,
+            expected_manifest_rev: req.hydrated_manifest_rev,
+            tool_name: req.tool_name.clone(),
+            tool_ready_ok: req.tool_ready_ok,
+            cert_serial: identity.serial_hex.clone(),
+        })
+        .await?;
 
     let interval = ledger
         .open_paid_interval(
@@ -2538,11 +2544,26 @@ async fn workspace_readiness_receipt(
             identity.vm_id,
             req.generation,
             identity.tenant_id,
-            sponsor_user_id,
-            gate_snap.cursor_ready_secs,
+            Some(sponsor_user_id),
+            current_cursor,
             crate::credit_ledger::STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
         )
         .await?;
+
+    // 3. Commit to the in-memory ReadinessGate only after Postgres succeeded.
+    let gate_snap = state
+        .readiness_gate
+        .accept_receipt(&crate::mtls_server::ReadinessReceiptSubmission {
+            tenant_id: identity.tenant_id,
+            vm_id: identity.vm_id,
+            generation: req.generation,
+            attempt_nonce: effective_nonce,
+            hydrated_manifest_rev: req.hydrated_manifest_rev,
+            tool_name: req.tool_name,
+            tool_ready_ok: req.tool_ready_ok,
+            cert_serial: identity.serial_hex,
+        })
+        .map_err(|reason| Error::conflict(format!("readiness receipt rejected: {reason}")))?;
 
     Ok(Json(serde_json::json!({
         "accepted": true,

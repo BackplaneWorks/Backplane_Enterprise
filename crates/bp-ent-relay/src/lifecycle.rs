@@ -942,61 +942,104 @@ impl WorkspaceMeterRuntime {
         for (tenant_id, vm_id, snap) in active {
             let lock = self.workspace_lock(tenant_id, vm_id).await;
             let _guard = lock.lock().await;
-            let Ok(new_cursor) =
-                self.readiness_gate
-                    .advance_ready_cursor(tenant_id, vm_id, delta_secs)
-            else {
+
+            // Load the active reservation AND the open paid interval's cursor_start_sec
+            // so we meter ONLY seconds within the current sponsor's reservation (never
+            // draining a post-handoff sponsor early) and clamp before advancing so a
+            // multi-second tick never bills beyond the sponsor's cap.
+            let budget: Option<(i64, Option<Uuid>, i64)> =
+                match self.db.tenant_tx(tenant_id).await {
+                    Ok(mut tx) => {
+                        let row = sqlx::query(
+                            "SELECT r.reserved_microcredits, r.sponsor_user_id, i.cursor_start_sec \
+                             FROM workspace_generation_reservations r \
+                             JOIN workspace_meter_intervals i \
+                               ON i.tenant_id = r.tenant_id \
+                              AND i.vm_id = r.vm_id \
+                              AND i.generation = r.generation \
+                              AND i.kind = 'paid' \
+                              AND i.cursor_end_sec IS NULL \
+                             WHERE r.tenant_id = $1 AND r.vm_id = $2 AND r.generation = $3 \
+                               AND r.status = 'active'",
+                        )
+                        .bind(tenant_id.0)
+                        .bind(vm_id)
+                        .bind(snap.workspace_generation)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .ok()
+                        .flatten();
+                        let _ = tx.commit().await;
+                        row.map(|r| {
+                            (
+                                r.get::<i64, _>("reserved_microcredits"),
+                                r.get::<Option<Uuid>, _>("sponsor_user_id"),
+                                r.get::<i64, _>("cursor_start_sec"),
+                            )
+                        })
+                    }
+                    Err(_) => None,
+                };
+
+            let Some((reserved_microcredits, sponsor_user_id, interval_start_sec)) = budget else {
+                // No active reservation + open paid interval: do not advance paid cursor.
                 continue;
             };
-            report.advanced_workspaces += 1;
 
-            // Check active reservation cap in Postgres.
-            let budget: Option<(i64, Option<Uuid>)> = match self.db.tenant_tx(tenant_id).await {
-                Ok(mut tx) => {
-                    let row = sqlx::query(
-                        "SELECT reserved_microcredits, sponsor_user_id \
-                         FROM workspace_generation_reservations \
-                         WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 \
-                           AND status = 'active'",
-                    )
-                    .bind(tenant_id.0)
-                    .bind(vm_id)
-                    .bind(snap.workspace_generation)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .ok()
-                    .flatten();
-                    let _ = tx.commit().await;
-                    row.map(|r| (r.get("reserved_microcredits"), r.get("sponsor_user_id")))
+            let cur_cursor = self
+                .readiness_gate
+                .snapshot(tenant_id, vm_id)
+                .cursor_ready_secs;
+            let max_secs_for_reservation = reserved_microcredits
+                / crate::credit_ledger::STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC;
+            let cap_cursor = interval_start_sec.saturating_add(max_secs_for_reservation);
+            let remaining_secs = (cap_cursor - cur_cursor).max(0);
+            let clamped_delta = delta_secs.min(remaining_secs);
+
+            let new_cursor = if clamped_delta > 0 {
+                match self
+                    .readiness_gate
+                    .advance_ready_cursor(tenant_id, vm_id, clamped_delta)
+                {
+                    Ok(c) => {
+                        report.advanced_workspaces += 1;
+                        c
+                    }
+                    Err(_) => continue,
                 }
-                Err(_) => None,
+            } else {
+                cur_cursor
             };
 
-            if let Some((reserved_microcredits, sponsor_user_id)) = budget {
-                let consumed_microcredits = new_cursor.saturating_mul(
-                    crate::credit_ledger::STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
-                );
-                if consumed_microcredits >= reserved_microcredits {
+            if new_cursor >= cap_cursor {
+                let _ = ledger
+                    .trigger_save_and_drain(
+                        tenant_id,
+                        vm_id,
+                        snap.workspace_generation,
+                        tenant_id,
+                        sponsor_user_id,
+                        cap_cursor,
+                    )
+                    .await;
+                let drain = self
+                    .controller
+                    .sleep_cloud_workspace_free_drain(
+                        tenant_id,
+                        vm_id,
+                        snap.workspace_generation,
+                    )
+                    .await;
+                if matches!(drain, Ok(ref d) if d.stopped) {
                     let _ = ledger
-                        .trigger_save_and_drain(
-                            tenant_id,
-                            vm_id,
-                            snap.workspace_generation,
-                            tenant_id,
-                            sponsor_user_id,
-                            new_cursor,
-                        )
-                        .await;
-                    let _ = self
-                        .controller
-                        .sleep_cloud_workspace_free_drain(
+                        .release_generation_reservation(
                             tenant_id,
                             vm_id,
                             snap.workspace_generation,
                         )
                         .await;
-                    report.cap_drained_workspaces += 1;
                 }
+                report.cap_drained_workspaces += 1;
             }
         }
         Ok(report)
