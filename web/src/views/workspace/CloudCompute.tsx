@@ -110,6 +110,25 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
     }
   }
 
+  async function exportFiles() {
+    if (!workspace?.canExport || busy || updating) return;
+    setBusy(true);
+    setError('');
+    try {
+      const archive = await cloudComputeApi.exportFiles(workspace.revision);
+      const url = URL.createObjectURL(archive);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'cloud-workspace-unsaved-files.tar.gz';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'The export failed. Try again.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function open(action: NonNullable<typeof confirm>) {
     setCap('20');
     setSponsorId('');
@@ -156,6 +175,7 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
           <div className="compute-actions">
             {!updating && workspace.canWake && <button className="btn btn-primary" disabled={busy || updating} onClick={() => open('wake')}>Wake workspace</button>}
             {!updating && workspace.canSleep && <button className="btn" disabled={busy || updating} onClick={() => open('sleep')}>{workspace.checkpointFailed ? 'Retry save' : 'Sleep workspace'}</button>}
+            {!updating && workspace.canExport && <button className="btn" disabled={busy} onClick={() => void exportFiles()}>Export unsaved files</button>}
             {!updating && workspace.canHandoff && <button className="btn" disabled={busy || updating} onClick={() => open('handoff')}>Change sponsor</button>}
           </div>
           {error && <p role="alert">{error}</p>}
@@ -203,7 +223,8 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
               {workspace.receipt.free.map((entry) => <div key={entry.kind}>
                 <dt>{intervalLabels[entry.kind]}</dt><dd>{duration(entry.seconds)} · 0 credits</dd>
               </div>)}
-              <div><dt>Total charged</dt><dd>{formatCredits(workspace.receipt.charges)} credits ({dollarsFormat.format(workspace.receipt.charges / 100)})</dd></div>
+              <div><dt>Session total</dt><dd>{formatCredits(workspace.receipt.charges)} credits ({dollarsFormat.format(workspace.receipt.charges / 100)})</dd></div>
+              {workspace.receipt.viewerCharges !== undefined && <div><dt>Your charge</dt><dd>{formatCredits(workspace.receipt.viewerCharges)} credits ({dollarsFormat.format(workspace.receipt.viewerCharges / 100)})</dd></div>}
             </dl>
           </div>}
         </>}

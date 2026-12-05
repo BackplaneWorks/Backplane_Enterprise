@@ -29,11 +29,13 @@ export interface CloudComputeStatus {
     checkpointFailed: boolean;
     canWake: boolean;
     canSleep: boolean;
+    canExport?: boolean;
     canHandoff: boolean;
     receipt: {
       generation: number;
       readySeconds: number;
       charges: number;
+      viewerCharges?: number;
       free: { kind: 'idle_grace' | 'outage' | 'save_drain'; seconds: number }[];
     } | null;
   } | null;
@@ -41,6 +43,16 @@ export interface CloudComputeStatus {
 
 const endpoint = '/v1/cloud-compute';
 export const cloudComputeApi = {
+  exportFiles: async (revision: string) => {
+    const response = await fetch(`${endpoint}/export`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', 'X-BP-CSRF': '1' },
+      body: JSON.stringify({ revision }),
+    });
+    if (!response.ok) throw new Error('The export failed. Check that the workspace is still reachable and try again.');
+    return response.blob();
+  },
   status: (signal: AbortSignal) => apiRequest<CloudComputeStatus>(endpoint, { signal }),
   act: (action: ComputeAction, revision: string) =>
     apiRequest<CloudComputeStatus>(endpoint, { method: 'POST', body: { ...action, revision } }),

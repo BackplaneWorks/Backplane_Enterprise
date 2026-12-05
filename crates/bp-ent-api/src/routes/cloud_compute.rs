@@ -1,7 +1,12 @@
 //! User-scoped compute status. The portal only reports active billing when the
 //! connected guest and the persistent ledger agree on the current generation.
 
-use axum::{extract::State, http::header::CACHE_CONTROL, routing::get, Json, Router};
+use axum::{
+    extract::State,
+    http::header::CACHE_CONTROL,
+    routing::{get, post},
+    Json, Router,
+};
 use bp_ent_core::{http::with_auth, Error, Permission, Principal, Result};
 use bp_ent_relay::{
     credit_ledger::{
@@ -41,6 +46,7 @@ pub fn router(relay: RelayState, readiness: ReadinessGate) -> Router {
     with_auth(
         Router::new()
             .route("/v1/cloud-compute", get(status).post(command))
+            .route("/v1/cloud-compute/export", post(export_files))
             .with_state(ComputeState {
                 relay,
                 readiness,
@@ -98,6 +104,7 @@ struct WorkspaceStatus {
     checkpoint_failed: bool,
     can_wake: bool,
     can_sleep: bool,
+    can_export: bool,
     can_handoff: bool,
     receipt: Option<Receipt>,
 }
@@ -118,6 +125,7 @@ struct Receipt {
     generation: i64,
     ready_seconds: i64,
     charges: f64,
+    viewer_charges: f64,
     free: Vec<FreeInterval>,
 }
 
@@ -299,6 +307,49 @@ async fn command(
     ))
 }
 
+#[derive(Deserialize)]
+struct ExportRequest {
+    revision: String,
+}
+
+async fn export_files(
+    State(state): State<ComputeState>,
+    principal: Principal,
+    Json(request): Json<ExportRequest>,
+) -> Result<impl axum::response::IntoResponse> {
+    use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
+
+    principal.require(Permission::VmUse)?;
+    let status = read_status(&state, &principal).await?;
+    let workspace = status.workspace.ok_or(Error::NotFound)?;
+    if !workspace.can_export || workspace.revision != request.revision {
+        return Err(Error::conflict(
+            "Export is available while a failed save is still reachable.",
+        ));
+    }
+    let archive = state
+        .meter
+        .export_unsaved_files(principal.tenant_id, workspace.vm_id, workspace.generation)
+        .await?;
+    if archive.generation != workspace.generation {
+        return Err(Error::conflict(
+            "The workspace changed during export. Try again.",
+        ));
+    }
+    Ok((
+        [
+            (CACHE_CONTROL, "no-store"),
+            (CONTENT_TYPE, "application/octet-stream"),
+            (
+                CONTENT_DISPOSITION,
+                "attachment; filename=cloud-workspace-unsaved-files.tar.gz",
+            ),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        archive.data,
+    ))
+}
+
 async fn read_status(state: &ComputeState, principal: &Principal) -> Result<ComputeStatus> {
     if !principal.can(Permission::VmManage) {
         principal.require(Permission::VmUse)?;
@@ -473,6 +524,13 @@ async fn read_status(state: &ComputeState, principal: &Principal) -> Result<Comp
                 generation: vm.generation,
                 ready_seconds: summary.ready_seconds_total,
                 charges: summary.microcredits_charged_total as f64 / MICROCREDITS_PER_CREDIT,
+                viewer_charges: summary
+                    .intervals
+                    .iter()
+                    .filter(|interval| interval.sponsor_user_id == Some(user))
+                    .map(|interval| interval.microcredits_charged())
+                    .fold(0_i64, i64::saturating_add) as f64
+                    / MICROCREDITS_PER_CREDIT,
                 free: [
                     ("idle_grace", summary.free_idle_grace_sec),
                     ("outage", summary.free_outage_sec),
@@ -535,6 +593,7 @@ async fn read_status(state: &ComputeState, principal: &Principal) -> Result<Comp
             checkpoint_failed,
             can_wake,
             can_sleep,
+            can_export: can_act && phase == "save_drain" && checkpoint_failed && can_retry,
             can_handoff,
             receipt,
         })
@@ -553,6 +612,20 @@ mod tests {
 
     #[async_trait::async_trait]
     impl bp_ent_relay::lifecycle::GuestCheckpointCoordinator for RecoveringGuest {
+        async fn export_unsaved_files(
+            &self,
+            _tenant: bp_ent_core::TenantId,
+            _vm: Uuid,
+            generation: i64,
+        ) -> Result<bp_ent_relay::lifecycle::WorkspaceExportBundle> {
+            Ok(bp_ent_relay::lifecycle::WorkspaceExportBundle {
+                filename: "ignored".into(),
+                content_type: "text/html".into(),
+                data: b"guest archive".to_vec(),
+                generation,
+            })
+        }
+
         async fn initiate_checkpoint(
             &self,
             _tenant: bp_ent_core::TenantId,
@@ -788,10 +861,38 @@ mod tests {
             .unwrap();
         assert_eq!((retry.phase, retry.billing), ("save_drain", "free"));
         assert!(retry.checkpoint_failed && retry.can_sleep);
+        use axum::response::IntoResponse;
+        assert!(retry.can_export);
+        let request = || {
+            Json(ExportRequest {
+                revision: retry.revision.clone(),
+            })
+        };
+        assert!(matches!(
+            export_files(State(state.clone()), other, request()).await,
+            Err(Error::NotFound)
+        ));
+        let archive = export_files(State(state.clone()), owner.clone(), request())
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(
+            archive.headers()[axum::http::header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+        assert_eq!(
+            axum::body::to_bytes(archive.into_body(), 1024)
+                .await
+                .unwrap(),
+            b"guest archive".as_slice()
+        );
         let (_, Json(stopped)) = command(State(state), owner, Json(stop())).await.unwrap();
         let stopped = stopped.workspace.unwrap();
         assert_eq!(stopped.phase, "asleep");
-        assert_eq!(stopped.receipt.unwrap().ready_seconds, 270);
+        let receipt = stopped.receipt.unwrap();
+        assert_eq!(receipt.ready_seconds, 270);
+        assert_eq!(receipt.viewer_charges, 1.99998);
+        assert_eq!(receipt.charges, 2.99997);
         assert!(
             !ledger
                 .summarize_generation(tenant, vm, generation)

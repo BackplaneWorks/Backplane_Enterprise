@@ -53,7 +53,7 @@ export function sandboxAdvance(status: CloudComputeStatus): CloudComputeStatus {
       return { ...status, workspace: {
         ...workspace, phase: 'asleep', currentSponsor: null, canWake: true,
         capCredits: null, remainingCredits: null, freeUntil: null,
-        receipt: { generation: 7, readySeconds: 0, charges: 0, free: [{ kind: 'save_drain', seconds: 4 }] },
+        receipt: { generation: 7, readySeconds: 0, charges: 0, viewerCharges: 0, free: [{ kind: 'save_drain', seconds: 4 }] },
       } };
     default:
       return status;
