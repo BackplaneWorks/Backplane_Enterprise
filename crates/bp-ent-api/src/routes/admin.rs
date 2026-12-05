@@ -780,6 +780,7 @@ struct DecideReq {
 struct CreatedGrantOut {
     id: Uuid,
     expires_at: Option<String>,
+    until_revoked: bool,
 }
 
 #[derive(Serialize)]
@@ -866,6 +867,7 @@ async fn decide_approval(State(st): State<ApiState>, p: Principal, Path(id): Pat
             };
             created_grant = Some(CreatedGrantOut {
                 id: grant_id,
+                until_revoked: expires_at.is_none(),
                 expires_at,
             });
         }

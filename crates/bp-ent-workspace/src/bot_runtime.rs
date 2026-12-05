@@ -7,13 +7,13 @@
 //! and inserts the `bot_action_admissions` row.
 
 use crate::bot_token::{self, BotPrincipal};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::post;
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use bp_ent_core::audit::{self, BotAuditActor};
 use bp_ent_core::policy::{self, Approval, GateKind};
-use bp_ent_core::{AppCtx, Error, Permission, Result, Role, Secret, TenantId, Tx, UserId};
+use bp_ent_core::{AppCtx, Error, Permission, Principal, Result, Role, Secret, TenantId, Tx, UserId};
 use bp_ent_relay::VerifiedBoatIdentity;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -739,6 +739,102 @@ pub async fn apply_scoped_approval_grant(
     .execute(&mut **tx)
     .await?;
     Ok(Some(grant_id))
+}
+
+/// Admin/member routes for listing and revoking per-bot capability grants
+/// (`GET /v1/bots/{id}/grants`, `DELETE /v1/bots/{id}/grants/{grant_id}`).
+pub(crate) fn router(ctx: AppCtx) -> Router {
+    Router::new()
+        .route("/v1/bots/{id}/grants", get(list_bot_grants))
+        .route("/v1/bots/{id}/grants/{grant_id}", delete(revoke_bot_grant))
+        .with_state(ctx)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BotGrantOut {
+    id: Uuid,
+    bot_id: Uuid,
+    capability: String,
+    resource_kind: String,
+    resource: String,
+    effect: String,
+    granted_by: Uuid,
+    created_at: String,
+    expires_at: Option<String>,
+    until_revoked: bool,
+    revoked_at: Option<String>,
+}
+
+async fn list_bot_grants(
+    State(ctx): State<AppCtx>,
+    p: Principal,
+    Path(bot_id): Path<Uuid>,
+) -> Result<Json<Vec<BotGrantOut>>> {
+    p.require(Permission::BotsOperate)?;
+    let mut tx = ctx.db.tenant_tx(p.tenant_id).await?;
+    let rows = sqlx::query(
+        "SELECT id, bot_id, capability, resource_kind, resource, effect, granted_by, created_at, expires_at, revoked_at \
+         FROM bot_grants WHERE tenant_id = $1 AND bot_id = $2 ORDER BY created_at DESC",
+    )
+    .bind(p.tenant_id.0)
+    .bind(bot_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let out = rows
+        .into_iter()
+        .map(|r| {
+            let exp: Option<OffsetDateTime> = r.get("expires_at");
+            let rev: Option<OffsetDateTime> = r.get("revoked_at");
+            BotGrantOut {
+                id: r.get("id"),
+                bot_id: r.get("bot_id"),
+                capability: r.get("capability"),
+                resource_kind: r.get("resource_kind"),
+                resource: r.get("resource"),
+                effect: r.get("effect"),
+                granted_by: r.get("granted_by"),
+                created_at: crate::common::rfc3339(r.get("created_at")),
+                until_revoked: exp.is_none(),
+                expires_at: crate::common::rfc3339_opt(exp),
+                revoked_at: crate::common::rfc3339_opt(rev),
+            }
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+async fn revoke_bot_grant(
+    State(ctx): State<AppCtx>,
+    p: Principal,
+    Path((bot_id, grant_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode> {
+    p.require(Permission::BotsGrant)?;
+    p.require_interactive()?;
+    let mut tx = ctx.db.tenant_tx(p.tenant_id).await?;
+    let res = sqlx::query(
+        "UPDATE bot_grants SET revoked_at = now() \
+         WHERE tenant_id = $1 AND bot_id = $2 AND id = $3 AND revoked_at IS NULL",
+    )
+    .bind(p.tenant_id.0)
+    .bind(bot_id)
+    .bind(grant_id)
+    .execute(&mut *tx)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(Error::NotFound);
+    }
+    audit::append(
+        &mut tx,
+        &p,
+        "bot.grant_revoked",
+        &format!("bot:{bot_id}:grant:{grant_id}"),
+        serde_json::json!({ "botId": bot_id, "grantId": grant_id }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Mount the remote-hub mTLS bot runtime routes (`POST /v1/relay/vm/bots/lease`,

@@ -53,6 +53,7 @@ pub fn router_with_limits(ctx: AppCtx, reveal_rate_per_min: u32) -> Router {
         .merge(settings::router(ctx.clone()))
         .merge(vault::router(ctx.clone(), reveal_rate_per_min))
         .merge(bots::router(ctx.clone()))
+        .merge(bot_runtime::router(ctx.clone()))
         .merge(mcp::router(ctx.clone()))
         .merge(skills::router(ctx.clone()))
         .merge(hub_sync::router(ctx.clone()))
