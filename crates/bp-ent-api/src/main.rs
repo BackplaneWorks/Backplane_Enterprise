@@ -454,6 +454,11 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
             .collect();
         let mtls_hosts = if mtls_hosts.is_empty() { vec!["localhost"] } else { mtls_hosts };
         let server = MtlsRelayServer::new(&state.ca, &mtls_hosts, mtls_relay_router)?;
+        #[cfg(feature = "workspace")]
+        m.routers.push(bp_ent_api::routes::cloud_compute::router(
+            state.clone(),
+            server.readiness_gate().clone(),
+        ));
         let listener = tokio::net::TcpListener::bind(mtls_addr).await.with_context(|| format!("cannot bind relay mTLS port {mtls_addr}"))?;
         tracing::info!(%mtls_addr, "Boat VM mTLS relay listening");
         tokio::spawn(async move {
