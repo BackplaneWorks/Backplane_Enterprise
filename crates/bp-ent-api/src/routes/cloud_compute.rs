@@ -1,7 +1,7 @@
 //! User-scoped compute status. The portal only reports active billing when the
 //! connected guest and the persistent ledger agree on the current generation.
 
-use axum::{extract::State, routing::get, Json, Router};
+use axum::{extract::State, http::header::CACHE_CONTROL, routing::get, Json, Router};
 use bp_ent_core::{http::with_auth, Permission, Principal, Result};
 use bp_ent_relay::{
     credit_ledger::{GenerationBillingSnapshot, WorkspaceCreditLedger},
@@ -131,7 +131,10 @@ fn portal_phase(
 async fn status(
     State(state): State<ComputeState>,
     principal: Principal,
-) -> Result<Json<ComputeStatus>> {
+) -> Result<(
+    [(axum::http::HeaderName, &'static str); 1],
+    Json<ComputeStatus>,
+)> {
     if !principal.can(Permission::VmManage) {
         principal.require(Permission::VmUse)?;
     }
@@ -250,5 +253,80 @@ async fn status(
     } else {
         None
     };
-    Ok(Json(ComputeStatus { home, workspace }))
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(ComputeStatus { home, workspace }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bp_ent_core::TenantId;
+
+    #[test]
+    fn billing_requires_a_stable_matching_generation_and_receipt() {
+        let vm = ComputeVm {
+            id: Uuid::nil(),
+            arch: "arm64".into(),
+            state: "running".into(),
+            generation: 4,
+            manifest_rev: 42,
+            lease_active: false,
+        };
+        let ready = ReadinessSnapshot {
+            workspace_generation: 4,
+            phase: ReadinessPhase::Ready,
+            connected: true,
+            billing_active: true,
+            expected_manifest_rev: 42,
+            confirmed_manifest_rev: 42,
+            cursor_ready_secs: 0,
+            tool_name: None,
+        };
+        let mut ledger = GenerationBillingSnapshot {
+            tenant_id: TenantId(Uuid::nil()),
+            vm_id: vm.id,
+            generation: 4,
+            billing_active: true,
+            current_sponsor_tenant_id: None,
+            current_sponsor_user_id: None,
+            ready_seconds_total: 0,
+            microcredits_charged_total: 0,
+            credits_charged_hundredths: 0,
+            free_idle_grace_sec: 0,
+            free_outage_sec: 0,
+            free_save_drain_sec: 0,
+            latest_receipt_manifest_rev: Some(42),
+            latest_receipt_tool: None,
+            intervals: vec![],
+        };
+        assert_eq!(
+            portal_phase(&vm, &ready, &ready, &ledger),
+            ("ready", "charging")
+        );
+
+        let outage = ReadinessSnapshot {
+            phase: ReadinessPhase::OutagePaused,
+            connected: false,
+            billing_active: false,
+            ..ready.clone()
+        };
+        assert_eq!(
+            portal_phase(&vm, &ready, &outage, &ledger),
+            ("reconnecting", "updating")
+        );
+        ledger.billing_active = false;
+        assert_eq!(
+            portal_phase(&vm, &outage, &outage, &ledger),
+            ("reconnecting", "free")
+        );
+
+        ledger.billing_active = true;
+        ledger.latest_receipt_manifest_rev = Some(41);
+        assert_eq!(
+            portal_phase(&vm, &ready, &ready, &ledger),
+            ("ready", "updating")
+        );
+    }
 }
