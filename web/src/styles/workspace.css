@@ -186,10 +186,6 @@
   }
 }
 
-/* The connect commands wrap on a phone instead of running off the panel. */
-@media (max-width: 860px) {
-}
-
 /* A command wraps instead of scrolling sideways in its box, at any width. */
 .ws-connect .code {
   white-space: pre-wrap;
@@ -253,3 +249,57 @@
 .inset-form .input {
   min-width: 180px;
 }
+
+.compute-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.compute-card {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  border: 1px solid var(--line, #5556);
+  border-radius: 12px;
+  padding: 20px;
+}
+
+.compute-card header, .compute-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.compute-card header { justify-content: space-between; }
+.compute-card h2, .compute-card h3 { margin: 0; }
+.compute-card h2 { font-size: 1.125rem; }
+.compute-card h3 { font-size: 1rem; }
+.compute-status { font-weight: 600; font-size: 0.8125rem; }
+.compute-facts { display: grid; gap: 8px; margin: 16px 0; }
+.compute-facts > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.compute-facts dd { margin: 0; font-weight: 600; }
+.compute-form, .compute-receipt { border-top: 1px solid var(--line, #5556); margin-top: 16px; padding-top: 16px; }
+.compute-form label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; margin: 12px 0; min-width: 0; }
+.compute-form .input { min-width: 0; max-width: 100%; width: 100%; }
+.compute-actions:empty { display: none; }
+.compute-notice { border-inline-start: 3px solid currentColor; padding-inline-start: 12px; }
+
+@media (max-width: 780px) {
+  .compute-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.compute-field { display: grid; gap: 5px; margin: 12px 0; }
+.compute-field label { margin: 0; }
+
+.compute-sponsors { min-width: 0; margin: 16px 0; padding: 0; border: 0; }
+.compute-sponsors legend { padding: 0; font-weight: 600; }
+.compute-sponsors label {
+  grid-template-columns: auto minmax(0, 1fr);
+  padding: 10px;
+  border: 1px solid var(--line);
+  align-items: start;
+  gap: 8px;
+}
+.compute-sponsors input { margin: 3px 0 0; }
+.compute-sponsors small { display: block; margin-top: 4px; }

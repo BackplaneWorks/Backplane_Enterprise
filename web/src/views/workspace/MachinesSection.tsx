@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { CloudCompute } from './CloudCompute';
 import { api } from '../../api/endpoints';
 import type { PushDevice, VaultSecret, VmCredential } from '../../api/workspace';
 import { Empty, Panel, Status, Tag, type Tone } from '../../components/ui';
@@ -550,6 +551,7 @@ export const MachinesSection: React.FC = () => {
 
   return (
     <div className="stack lg-gap">
+      <CloudCompute sandbox={sandboxMode} />
       <Panel
         title="Cloud Hubs"
         meta={hubMeta}
