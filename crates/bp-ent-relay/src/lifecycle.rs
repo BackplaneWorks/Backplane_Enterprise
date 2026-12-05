@@ -814,6 +814,26 @@ impl WorkspaceLifecycleController {
     }
 }
 
+/// Compute the exact ready-second cursor at which the current active reservation
+/// exhausts its `reserved_microcredits`, accounting for both:
+/// - `prior_billed_secs_in_reservation`: closed paid intervals already billed
+///   against the SAME active reservation across reconnects, and
+/// - `open_interval_start_sec`: the start cursor of the currently open paid interval
+///   (so prior sponsors' pre-handoff seconds are excluded).
+pub fn compute_reservation_cap_cursor(
+    reserved_microcredits: i64,
+    rate_microcredits_per_sec: i64,
+    open_interval_start_sec: i64,
+    prior_billed_secs_in_reservation: i64,
+) -> i64 {
+    if rate_microcredits_per_sec <= 0 || reserved_microcredits <= 0 {
+        return open_interval_start_sec;
+    }
+    let total_budget_secs = reserved_microcredits / rate_microcredits_per_sec;
+    let remaining_for_open = (total_budget_secs - prior_billed_secs_in_reservation.max(0)).max(0);
+    open_interval_start_sec.saturating_add(remaining_for_open)
+}
+
 /// Summary of one periodic metering tick executed by [`WorkspaceMeterRuntime`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MeterTickReport {
@@ -1017,15 +1037,27 @@ impl WorkspaceMeterRuntime {
             let lock = self.workspace_lock(tenant_id, vm_id).await;
             let _guard = lock.lock().await;
 
-            // Load the active reservation AND the open paid interval's cursor_start_sec
-            // so we meter ONLY seconds within the current sponsor's reservation (never
-            // draining a post-handoff sponsor early) and clamp before advancing so a
-            // multi-second tick never bills beyond the sponsor's cap.
-            let budget: Option<(i64, Option<Uuid>, i64)> =
+            // Load the active reservation, the open paid interval's cursor_start_sec,
+            // AND any closed paid seconds already billed under this SAME active
+            // reservation (across reconnects, excluding prior sponsors before handoff).
+            let budget: Option<(i64, Option<Uuid>, i64, i64)> =
                 match self.db.tenant_tx(tenant_id).await {
                     Ok(mut tx) => {
                         let row = sqlx::query(
-                            "SELECT r.reserved_microcredits, r.sponsor_user_id, i.cursor_start_sec \
+                            "SELECT r.reserved_microcredits, \
+                                    r.sponsor_user_id, \
+                                    i.cursor_start_sec, \
+                                    COALESCE(( \
+                                      SELECT SUM(c.cursor_end_sec - c.cursor_start_sec) \
+                                        FROM workspace_meter_intervals c \
+                                       WHERE c.tenant_id = r.tenant_id \
+                                         AND c.vm_id = r.vm_id \
+                                         AND c.generation = r.generation \
+                                         AND c.kind = 'paid' \
+                                         AND c.cursor_end_sec IS NOT NULL \
+                                         AND c.sponsor_user_id IS NOT DISTINCT FROM r.sponsor_user_id \
+                                         AND c.wall_started_at >= r.created_at \
+                                    ), 0)::bigint AS prior_billed_secs \
                              FROM workspace_generation_reservations r \
                              JOIN workspace_meter_intervals i \
                                ON i.tenant_id = r.tenant_id \
@@ -1049,13 +1081,20 @@ impl WorkspaceMeterRuntime {
                                 r.get::<i64, _>("reserved_microcredits"),
                                 r.get::<Option<Uuid>, _>("sponsor_user_id"),
                                 r.get::<i64, _>("cursor_start_sec"),
+                                r.get::<i64, _>("prior_billed_secs"),
                             )
                         })
                     }
                     Err(_) => None,
                 };
 
-            let Some((reserved_microcredits, sponsor_user_id, interval_start_sec)) = budget else {
+            let Some((
+                reserved_microcredits,
+                sponsor_user_id,
+                interval_start_sec,
+                prior_billed_secs,
+            )) = budget
+            else {
                 // No active reservation + open paid interval: do not advance paid cursor.
                 continue;
             };
@@ -1064,9 +1103,12 @@ impl WorkspaceMeterRuntime {
                 .readiness_gate
                 .snapshot(tenant_id, vm_id)
                 .cursor_ready_secs;
-            let max_secs_for_reservation = reserved_microcredits
-                / crate::credit_ledger::STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC;
-            let cap_cursor = interval_start_sec.saturating_add(max_secs_for_reservation);
+            let cap_cursor = compute_reservation_cap_cursor(
+                reserved_microcredits,
+                crate::credit_ledger::STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
+                interval_start_sec,
+                prior_billed_secs,
+            );
             let remaining_secs = (cap_cursor - cur_cursor).max(0);
             let clamped_delta = delta_secs.min(remaining_secs);
 
@@ -1569,5 +1611,22 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn compute_reservation_cap_cursor_handles_reconnect_and_handoff() {
+        let rate = crate::credit_ledger::STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC; // 11,111 µcr/s (~40 cr/hr)
+        let reserve_20_cr = 1800 * rate; // 30 ready minutes
+
+        // Reconnect regression: reserve 20 cr (1800s), use 10 ready min [0, 600),
+        // disconnect + reconnect opens [600, NULL) under the SAME reservation.
+        // Remaining must be 20 ready min (1200s) -> cap_cursor = 1800s.
+        let cap_after_reconnect = compute_reservation_cap_cursor(reserve_20_cr, rate, 600, 600);
+        assert_eq!(cap_after_reconnect, 1800);
+
+        // Post-handoff: new sponsor reserves 20 cr (1800s) starting at handoff cursor 600s
+        // with 0 prior billed seconds under the new reservation -> cap_cursor = 2400s.
+        let cap_after_handoff = compute_reservation_cap_cursor(reserve_20_cr, rate, 600, 0);
+        assert_eq!(cap_after_handoff, 2400);
     }
 }
