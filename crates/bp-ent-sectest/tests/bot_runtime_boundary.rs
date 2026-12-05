@@ -6,8 +6,9 @@ use bp_ent_core::policy::{self, Approval, GateKind};
 use bp_ent_core::{Permission, Role, TenantId, Tx, UserId};
 use bp_ent_sectest::{SecDb, APP_ROLE};
 use bp_ent_workspace::bot_runtime::{
-    admit_action, claim_lease, offer_lease, renew_lease, required_user_permission,
-    AdmitActionRequest, AdmitOutcome, AdmissionDenialReason, ALL_DENIAL_CODES,
+    admit_action, apply_scoped_approval_grant, claim_lease, offer_lease, renew_lease,
+    required_user_permission, AdmitActionRequest, AdmitOutcome, AdmissionDenialReason,
+    ApprovalScope, ALL_DENIAL_CODES,
 };
 use bp_ent_workspace::bot_token;
 use sqlx::{Executor, PgPool};
@@ -233,7 +234,8 @@ async fn bot_lease_token_admission_and_approval_flow_db() {
     tx.commit().await.unwrap();
     assert!(matches!(ok, AdmitOutcome::Admitted { term: 1, .. }));
 
-    // 5. Approval-gated capability -> PendingApproval via `require_approval_for_bot`.
+    // 5. Approval-gated capability -> PendingApproval via `require_approval_for_bot`,
+    //    then scoped time-boxed `UntilTime` grant allows subsequent calls inside window.
     let mut tx = begin_app_tx(&db.admin, tenant.0).await;
     let pending = admit_action(
         &mut tx,
@@ -253,6 +255,23 @@ async fn bot_lease_token_admission_and_approval_flow_db() {
     .unwrap();
     tx.commit().await.unwrap();
     assert!(matches!(pending, AdmitOutcome::PendingApproval { .. }));
+
+    let until = time::OffsetDateTime::now_utc() + time::Duration::hours(24);
+    let mut tx = begin_app_tx(&db.admin, tenant.0).await;
+    let grant_id = apply_scoped_approval_grant(
+        &mut tx,
+        tenant,
+        bot_id,
+        UserId(admin_id),
+        "order.place",
+        "project",
+        "acme/psu",
+        &ApprovalScope::UntilTime { until },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(grant_id.is_some());
 
     // 6. Offer lease to machine_b -> immediately revokes machine_a's `bpe_b_...` token!
     let mut tx = begin_app_tx(&db.admin, tenant.0).await;

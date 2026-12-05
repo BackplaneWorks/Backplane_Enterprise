@@ -686,6 +686,57 @@ pub async fn admit_action(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum ApprovalScope {
+    Once,
+    UntilTime { until: OffsetDateTime },
+    ThisProject { until: Option<OffsetDateTime> },
+}
+
+/// Convert an approved bot request with a chosen time-boxed/project scope into an
+/// active `bot_grants` row (with `granted_by` and `expires_at`), so subsequent matching
+/// requests inside the window succeed without re-asking and requests after `expires_at`
+/// automatically require approval again.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_scoped_approval_grant(
+    tx: &mut Tx,
+    tenant: TenantId,
+    bot_id: Uuid,
+    approver_id: UserId,
+    capability: &str,
+    resource_kind: &str,
+    resource: &str,
+    scope: &ApprovalScope,
+) -> Result<Option<Uuid>> {
+    let expires_at = match scope {
+        ApprovalScope::Once => return Ok(None),
+        ApprovalScope::UntilTime { until } => Some(*until),
+        ApprovalScope::ThisProject { until } => *until,
+    };
+    if let Some(exp) = expires_at {
+        if exp <= OffsetDateTime::now_utc() {
+            return Err(Error::invalid("approval grant expiry must be in the future"));
+        }
+    }
+    let grant_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO bot_grants (id, tenant_id, bot_id, capability, resource_kind, resource, effect, granted_by, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'allow', $7, $8)",
+    )
+    .bind(grant_id)
+    .bind(tenant.0)
+    .bind(bot_id)
+    .bind(capability)
+    .bind(resource_kind)
+    .bind(resource)
+    .bind(approver_id.0)
+    .bind(expires_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(Some(grant_id))
+}
+
 /// Mount the remote-hub mTLS bot runtime routes (`POST /v1/relay/vm/bots/lease`,
 /// `POST /v1/relay/vm/bots/act`). Mount ONLY on the mTLS listener that injects
 /// `VerifiedBoatIdentity`.
