@@ -217,7 +217,20 @@ pub async fn verify_isolation(admin: &PgPool) -> anyhow::Result<()> {
     let mut bad = Vec::new();
     for r in rows {
         let name: String = r.get("name");
-        let ok_tenant = r.get::<bool, _>("has_tenant") || name == "tenants";
+        let operator_only_ok = if name == "microvm_hosts" {
+            let app_has_any: bool = sqlx::query_scalar(
+                "SELECT has_table_privilege('bp_app', 'public.microvm_hosts', 'SELECT')
+                     OR has_table_privilege('bp_app', 'public.microvm_hosts', 'INSERT')
+                     OR has_table_privilege('bp_app', 'public.microvm_hosts', 'UPDATE')
+                     OR has_table_privilege('bp_app', 'public.microvm_hosts', 'DELETE')",
+            )
+            .fetch_one(admin)
+            .await?;
+            !app_has_any
+        } else {
+            false
+        };
+        let ok_tenant = r.get::<bool, _>("has_tenant") || name == "tenants" || operator_only_ok;
         if !(r.get::<bool, _>("rls") && r.get::<bool, _>("forced") && ok_tenant && r.get::<i64, _>("policies") > 0) {
             bad.push(name);
         }
