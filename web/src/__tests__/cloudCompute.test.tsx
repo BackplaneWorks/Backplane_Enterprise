@@ -60,9 +60,27 @@ describe('Live workspace status', () => {
       expect(await screen.findByText(/Updating billing status/)).toBeVisible();
       expect(screen.queryByText(/AdvancedElectronicsAndPrototypeValidationLaboratory/)).not.toBeInTheDocument();
       expect(screen.queryByText('Session cap')).not.toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'Wake workspace' })).toBeDisabled();
+      expect(screen.queryByRole('button', { name: 'Wake workspace' })).not.toBeInTheDocument();
     } finally {
       request.mockRestore();
     }
   });
+});
+
+it('shows the free idle window using the server deadline', async () => {
+  const status = sandboxCompute();
+  if (!status.workspace) throw new Error('Missing workspace fixture');
+  const now = Date.now();
+  status.workspace.phase = 'idle_grace';
+  status.workspace.freeUntil = new Date(now + 600_000).toISOString();
+  const time = vi.spyOn(Date, 'now').mockReturnValue(now);
+  const request = vi.spyOn(cloudComputeApi, 'status').mockResolvedValue(status);
+  try {
+    render(<CloudCompute sandbox={false} />);
+    expect(await screen.findByText('10m 00s left')).toBeVisible();
+    expect(screen.getByText(/0 credits during the 10-minute idle grace/)).toBeVisible();
+  } finally {
+    request.mockRestore();
+    time.mockRestore();
+  }
 });

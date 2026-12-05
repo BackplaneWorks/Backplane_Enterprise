@@ -6,6 +6,7 @@ import { sandboxAction, sandboxAdvance, sandboxCompute } from '../../data/cloudC
 const phaseCopy: Record<WorkspacePhase, [string, string]> = {
   asleep: ['Asleep', 'Compute is off. Your confirmed files are available on the next wake.'],
   restoring: ['Restoring', 'Loading confirmed files and checking tools. 0 credits while restoring.'],
+  resume_fallback: ['Restoring from checkpoint', 'The previous session couldn’t resume. We’re restoring your last confirmed files at 0 credits. Open windows and processes from the previous session were cleared.'],
   reconnecting: ['Reconnecting', 'Meter paused. 0 credits until your tools are ready again.'],
   ready: ['Ready', 'One meter covers you and your bots when you work together.'],
   idle_grace: ['Idle grace', '0 credits during the 10-minute idle grace. The workspace sleeps when grace ends.'],
@@ -137,15 +138,16 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
           </dl>
           {workspace.saveReason === 'cap_reached' && phase === 'save_drain' && <p className="compute-notice">Spend cap reached. Paid time has ended.</p>}
           {workspace.saveReason === 'access_revoked' && phase === 'save_drain' && <p className="compute-notice">Access ended. Paid time has ended.</p>}
-          {workspace.checkpointFailed && <p className="compute-notice" role="alert">
-            The latest save failed. Changes made after the last confirmed checkpoint may be missing on the next wake.
-          </p>}
+          {workspace.checkpointFailed && <div className="compute-notice" role="alert">
+            <strong>{workspace.manifestRev === null ? 'Latest save failed' : `Latest save failed · checkpoint #${workspace.manifestRev} confirmed`}</strong>
+            <p>Changes made after the last confirmed save may be missing on the next wake.</p>
+          </div>}
           <div className="compute-actions">
-            {workspace.canWake && <button className="btn btn-primary" disabled={busy || updating} onClick={() => open('wake')}>Wake workspace</button>}
-            {workspace.canSleep && <button className="btn" disabled={busy || updating} onClick={() => open('sleep')}>Sleep workspace</button>}
-            {workspace.canHandoff && <button className="btn" disabled={busy || updating} onClick={() => open('handoff')}>Change sponsor</button>}
+            {!updating && workspace.canWake && <button className="btn btn-primary" disabled={busy || updating} onClick={() => open('wake')}>Wake workspace</button>}
+            {!updating && workspace.canSleep && <button className="btn" disabled={busy || updating} onClick={() => open('sleep')}>{workspace.checkpointFailed ? 'Retry save' : 'Sleep workspace'}</button>}
+            {!updating && workspace.canHandoff && <button className="btn" disabled={busy || updating} onClick={() => open('handoff')}>Change sponsor</button>}
           </div>
-          {confirm && <form className="compute-form" aria-label="Confirm workspace action" onSubmit={(event) => {
+          {confirm && !updating && <form className="compute-form" aria-label="Confirm workspace action" onSubmit={(event) => {
             event.preventDefault();
             if (confirm === 'wake') void apply({ action: 'wake', capCredits: Number(cap) });
             if (confirm === 'sleep') void apply({ action: 'sleep' });

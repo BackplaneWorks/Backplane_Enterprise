@@ -1,6 +1,6 @@
 import { apiRequest } from './client';
 
-export type WorkspacePhase = 'asleep' | 'restoring' | 'reconnecting' | 'ready' | 'idle_grace' | 'save_drain';
+export type WorkspacePhase = 'asleep' | 'restoring' | 'resume_fallback' | 'reconnecting' | 'ready' | 'idle_grace' | 'save_drain';
 export type ComputeAction =
   | { action: 'wake'; capCredits: number }
   | { action: 'sleep' }

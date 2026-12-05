@@ -4,7 +4,7 @@
 use axum::{extract::State, http::header::CACHE_CONTROL, routing::get, Json, Router};
 use bp_ent_core::{http::with_auth, Permission, Principal, Result};
 use bp_ent_relay::{
-    credit_ledger::{GenerationBillingSnapshot, WorkspaceCreditLedger},
+    credit_ledger::{GenerationBillingSnapshot, IntervalKind, WorkspaceCreditLedger},
     mtls_server::{ReadinessGate, ReadinessPhase, ReadinessSnapshot},
     RelayState,
 };
@@ -107,7 +107,8 @@ fn portal_phase(
     let phase = match after.phase {
         ReadinessPhase::Asleep if vm.state == "running" => "reconnecting",
         ReadinessPhase::Asleep => "asleep",
-        ReadinessPhase::Hydrating | ReadinessPhase::ResumeFallback => "restoring",
+        ReadinessPhase::Hydrating => "restoring",
+        ReadinessPhase::ResumeFallback => "resume_fallback",
         ReadinessPhase::Ready => "ready",
         ReadinessPhase::OutagePaused => "reconnecting",
         ReadinessPhase::SaveDrain => "save_drain",
@@ -198,22 +199,92 @@ async fn status(
             .summarize_generation(tenant, vm.id, vm.generation)
             .await?;
         let mut tx = state.relay.ctx.db.tenant_tx(tenant).await?;
-        let sponsor = if let Some(id) = summary.current_sponsor_user_id {
-            sqlx::query_as::<_, (Uuid, String)>(
-                "SELECT id, COALESCE(NULLIF(name, ''), email) FROM users
-                 WHERE tenant_id = $1 AND id = $2",
-            )
-            .bind(tenant.0)
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .map(|(id, name)| Sponsor { id, name })
-        } else {
-            None
-        };
+        let reservation = sqlx::query_as::<_, (Uuid, Uuid, String, i64, time::OffsetDateTime)>(
+            "SELECT r.id, r.sponsor_user_id, COALESCE(NULLIF(u.name, ''), u.email),
+                    r.reserved_microcredits, r.created_at
+               FROM workspace_generation_reservations r
+               JOIN users u ON (u.tenant_id, u.id) = (r.tenant_id, r.sponsor_user_id)
+              WHERE r.tenant_id = $1 AND r.vm_id = $2 AND r.generation = $3
+                AND r.status = 'active'",
+        )
+        .bind(tenant.0)
+        .bind(vm.id)
+        .bind(vm.generation)
+        .fetch_optional(&mut *tx)
+        .await?;
         tx.commit().await?;
+
         let after = state.readiness.snapshot(tenant, vm.id);
-        let (phase, billing) = portal_phase(&vm, &before, &after, &summary);
+        let (mut phase, mut billing) = portal_phase(&vm, &before, &after, &summary);
+        let open_paid = summary.intervals.iter().find(|interval| {
+            interval.kind == IntervalKind::Paid && interval.cursor_end_sec.is_none()
+        });
+        if let Some(interval) = open_paid {
+            let sponsor_matches = reservation.as_ref().is_some_and(|(_, sponsor, _, _, _)| {
+                interval.sponsor_user_id == Some(*sponsor)
+                    && interval.sponsor_user_id == summary.current_sponsor_user_id
+            });
+            if !sponsor_matches {
+                billing = "updating";
+            }
+        }
+
+        let mut free_until = None;
+        if billing == "free" {
+            if let Some(interval) = summary
+                .intervals
+                .iter()
+                .rev()
+                .find(|entry| entry.wall_ended_at.is_none())
+            {
+                let limit = match interval.kind {
+                    IntervalKind::IdleGrace if phase != "asleep" => {
+                        phase = "idle_grace";
+                        Some(600)
+                    }
+                    IntervalKind::SaveDrain if phase == "save_drain" => Some(60),
+                    _ => None,
+                };
+                free_until = limit.and_then(|seconds| {
+                    (interval.wall_started_at + time::Duration::seconds(seconds))
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .ok()
+                });
+            }
+        }
+
+        let revision = reservation.as_ref().map_or_else(
+            || vm.generation.to_string(),
+            |(id, _, _, _, _)| format!("{}:{id}", vm.generation),
+        );
+        let (sponsor, cap_credits, remaining_credits) = if billing != "updating" {
+            reservation.map_or((None, None, None), |(_, id, name, cap, reserved_at)| {
+                let spent = summary
+                    .intervals
+                    .iter()
+                    .filter(|interval| {
+                        interval.kind == IntervalKind::Paid
+                            && interval.sponsor_user_id == Some(id)
+                            && interval.wall_started_at >= reserved_at
+                    })
+                    .fold(0_i64, |total, interval| {
+                        let end = interval.cursor_end_sec.unwrap_or(after.cursor_ready_secs);
+                        let seconds = end.saturating_sub(interval.cursor_start_sec.unwrap_or(end));
+                        total.saturating_add(
+                            seconds
+                                .max(0)
+                                .saturating_mul(interval.rate_microcredits_per_sec),
+                        )
+                    });
+                (
+                    Some(Sponsor { id, name }),
+                    Some(cap as f64 / MICROCREDITS_PER_CREDIT),
+                    Some(cap.saturating_sub(spent).max(0) as f64 / MICROCREDITS_PER_CREDIT),
+                )
+            })
+        } else {
+            (None, None, None)
+        };
         let receipt = if phase == "asleep" && billing == "free" && !summary.intervals.is_empty() {
             Some(Receipt {
                 generation: vm.generation,
@@ -233,15 +304,15 @@ async fn status(
             None
         };
         Some(WorkspaceStatus {
-            revision: vm.generation.to_string(),
+            revision,
             phase,
             billing,
             viewer_balance_credits: account.available_microcredits as f64 / MICROCREDITS_PER_CREDIT,
-            current_sponsor: if billing == "updating" { None } else { sponsor },
+            current_sponsor: sponsor,
             eligible_sponsors: vec![],
-            cap_credits: None,
-            remaining_credits: None,
-            free_until: None,
+            cap_credits,
+            remaining_credits,
+            free_until,
             manifest_rev: Some(vm.manifest_rev),
             save_reason: None,
             checkpoint_failed: false,

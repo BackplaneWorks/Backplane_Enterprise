@@ -453,7 +453,12 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
             .filter(|s| !s.is_empty())
             .collect();
         let mtls_hosts = if mtls_hosts.is_empty() { vec!["localhost"] } else { mtls_hosts };
-        let server = MtlsRelayServer::new(&state.ca, &mtls_hosts, mtls_relay_router)?;
+        let server = MtlsRelayServer::with_readiness_gate(
+            &state.ca,
+            &mtls_hosts,
+            mtls_relay_router,
+            state.readiness_gate.clone(),
+        )?;
         #[cfg(feature = "workspace")]
         m.routers.push(bp_ent_api::routes::cloud_compute::router(
             state.clone(),
