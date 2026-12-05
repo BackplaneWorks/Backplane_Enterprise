@@ -405,23 +405,231 @@ impl VmProvisioner for TierRouterProvisioner {
     }
 }
 
+/// Persisted generation & manifest revision store backed by `boat_vms`.
+#[async_trait]
+pub trait WorkspaceGenerationStore: Send + Sync {
+    /// Atomically advance `workspace_generation` from `expected_generation` to
+    /// `expected_generation + 1`, returning `(new_generation, s3_manifest_rev)`.
+    async fn advance_generation(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        expected_generation: i64,
+    ) -> Result<(i64, i64)>;
+
+    /// Persist a newly committed `s3_manifest_rev` after save-and-drain.
+    async fn record_confirmed_manifest(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        manifest_rev: i64,
+    ) -> Result<()>;
+}
+
+/// Tenant-RLS-backed [`WorkspaceGenerationStore`] operating on `boat_vms`.
+pub struct DbWorkspaceGenerationStore {
+    db: Db,
+}
+
+impl DbWorkspaceGenerationStore {
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait]
+impl WorkspaceGenerationStore for DbWorkspaceGenerationStore {
+    async fn advance_generation(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        expected_generation: i64,
+    ) -> Result<(i64, i64)> {
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+        let row = sqlx::query(
+            "UPDATE boat_vms \
+             SET workspace_generation = workspace_generation + 1 \
+             WHERE tenant_id = $1 AND id = $2 AND workspace_generation = $3 \
+             RETURNING workspace_generation, s3_manifest_rev",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .bind(expected_generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Err(Error::conflict(format!(
+                "workspace generation changed (expected {expected_generation})"
+            )));
+        };
+        let next_gen: i64 = row.get("workspace_generation");
+        let manifest_rev: i64 = row.get("s3_manifest_rev");
+        tx.commit().await?;
+        Ok((next_gen, manifest_rev))
+    }
+
+    async fn record_confirmed_manifest(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        manifest_rev: i64,
+    ) -> Result<()> {
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+        sqlx::query(
+            "UPDATE boat_vms \
+             SET s3_manifest_rev = GREATEST(s3_manifest_rev, $3) \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .bind(manifest_rev)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// In-memory [`WorkspaceGenerationStore`] for unit tests.
+#[derive(Default)]
+pub struct InMemoryWorkspaceGenerationStore {
+    pub state: Mutex<HashMap<(TenantId, Uuid), (i64, i64)>>,
+}
+
+#[async_trait]
+impl WorkspaceGenerationStore for InMemoryWorkspaceGenerationStore {
+    async fn advance_generation(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        expected_generation: i64,
+    ) -> Result<(i64, i64)> {
+        let mut map = self.state.lock().await;
+        let entry = map.entry((tenant_id, vm_id)).or_insert((1, 0));
+        if entry.0 != expected_generation {
+            return Err(Error::conflict(format!(
+                "workspace generation changed (expected {}, current {})",
+                expected_generation, entry.0
+            )));
+        }
+        entry.0 += 1;
+        Ok(*entry)
+    }
+
+    async fn record_confirmed_manifest(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        manifest_rev: i64,
+    ) -> Result<()> {
+        let mut map = self.state.lock().await;
+        let entry = map.entry((tenant_id, vm_id)).or_insert((1, 0));
+        if manifest_rev > entry.1 {
+            entry.1 = manifest_rev;
+        }
+        Ok(())
+    }
+}
+
+/// Result of a platform-funded 60-second guest save-and-drain checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CheckpointOutcome {
+    Committed {
+        manifest_rev: i64,
+        duration_secs: i64,
+    },
+    Failed {
+        last_confirmed_manifest_rev: i64,
+        reason: String,
+        /// `true` when the workspace remains reachable for manual retry/export
+        /// while paid billing stays paused (`0 credits`).
+        workspace_reachable: bool,
+    },
+}
+
+/// Initiates a guest-driven S3 autosave + manifest commit during the free 60s
+/// save-and-drain window before stopping the VM.
+#[async_trait]
+pub trait GuestCheckpointCoordinator: Send + Sync {
+    async fn initiate_checkpoint(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        generation: i64,
+        budget_secs: i64,
+    ) -> Result<CheckpointOutcome>;
+}
+
+/// Default no-op checkpoint coordinator for tests/mocks that immediately
+/// commits the next manifest revision.
+pub struct ImmediateCheckpointCoordinator;
+
+#[async_trait]
+impl GuestCheckpointCoordinator for ImmediateCheckpointCoordinator {
+    async fn initiate_checkpoint(
+        &self,
+        _tenant_id: TenantId,
+        _vm_id: Uuid,
+        _generation: i64,
+        _budget_secs: i64,
+    ) -> Result<CheckpointOutcome> {
+        Ok(CheckpointOutcome::Committed {
+            manifest_rev: 1,
+            duration_secs: 1,
+        })
+    }
+}
+
+/// Result returned by [`WorkspaceLifecycleController::sleep_cloud_workspace_free_drain`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SleepDrainResult {
+    pub snapshot: crate::mtls_server::ReadinessSnapshot,
+    pub checkpoint: CheckpointOutcome,
+    /// `true` if the underlying VM was stopped; `false` when checkpoint failed
+    /// and the workspace was kept reachable (with `billing_active = false`) for
+    /// manual retry/export.
+    pub stopped: bool,
+}
+
 /// Coordinates user-initiated Cloud Workspace wake and free-drain sleep commands
-/// through a shared [`crate::mtls_server::ReadinessGate`] and [`VmProvisioner`],
-/// enforcing an optimistic `expected_generation` guard so stale UI requests
-/// cannot wake/sleep across a generation boundary or bypass ready-second billing.
+/// through a shared [`crate::mtls_server::ReadinessGate`], [`VmProvisioner`],
+/// persisted [`WorkspaceGenerationStore`], and [`GuestCheckpointCoordinator`].
 pub struct WorkspaceLifecycleController {
     provisioner: Arc<dyn VmProvisioner>,
     readiness_gate: crate::mtls_server::ReadinessGate,
+    generation_store: Arc<dyn WorkspaceGenerationStore>,
+    checkpoint: Arc<dyn GuestCheckpointCoordinator>,
 }
 
 impl WorkspaceLifecycleController {
+    /// Default constructor using in-memory generation store + immediate checkpoint (tests).
     pub fn new(
         provisioner: Arc<dyn VmProvisioner>,
         readiness_gate: crate::mtls_server::ReadinessGate,
     ) -> Self {
+        Self::with_store_and_checkpoint(
+            provisioner,
+            readiness_gate,
+            Arc::new(InMemoryWorkspaceGenerationStore::default()),
+            Arc::new(ImmediateCheckpointCoordinator),
+        )
+    }
+
+    /// Production constructor wiring persisted `boat_vms` generation store and
+    /// real guest checkpoint coordinator.
+    pub fn with_store_and_checkpoint(
+        provisioner: Arc<dyn VmProvisioner>,
+        readiness_gate: crate::mtls_server::ReadinessGate,
+        generation_store: Arc<dyn WorkspaceGenerationStore>,
+        checkpoint: Arc<dyn GuestCheckpointCoordinator>,
+    ) -> Self {
         Self {
             provisioner,
             readiness_gate,
+            generation_store,
+            checkpoint,
         }
     }
 
@@ -434,10 +642,31 @@ impl WorkspaceLifecycleController {
         self.readiness_gate.snapshot(tenant_id, vm_id)
     }
 
-    /// Wake a Cloud Workspace after the caller has verified/reserved credits in
-    /// the ledger. Checks `expected_generation`, advances the readiness gate to
-    /// `Hydrating` (`billing_active = false` until a valid readiness receipt is
-    /// accepted), and starts the VM via the provisioner.
+    /// Launch a Cloud Workspace whose new `generation` and credit reservation were
+    /// already persisted atomically by `WorkspaceCreditLedger::wake_reserve_generation`.
+    pub async fn start_reserved_generation(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        persisted_generation: i64,
+        expected_manifest_rev: i64,
+    ) -> Result<crate::mtls_server::ReadinessSnapshot> {
+        self.readiness_gate.begin_generation(
+            tenant_id,
+            vm_id,
+            persisted_generation,
+            expected_manifest_rev,
+        );
+        if let Err(err) = self.provisioner.start_vm(tenant_id, vm_id).await {
+            self.readiness_gate.begin_save_and_drain(tenant_id, vm_id);
+            return Err(err);
+        }
+        Ok(self.readiness_gate.snapshot(tenant_id, vm_id))
+    }
+
+    /// Atomically persist `workspace_generation + 1` in `WorkspaceGenerationStore`
+    /// (guarding on `expected_generation`), advance the readiness gate to `Hydrating`
+    /// (`billing_active = false`), and start the VM via the provisioner.
     pub async fn wake_cloud_workspace(
         &self,
         tenant_id: TenantId,
@@ -452,25 +681,29 @@ impl WorkspaceLifecycleController {
                 expected_generation, cur.workspace_generation
             )));
         }
-        let next_gen = expected_generation + 1;
-        self.readiness_gate
-            .begin_generation(tenant_id, vm_id, next_gen, expected_manifest_rev);
-        if let Err(err) = self.provisioner.start_vm(tenant_id, vm_id).await {
-            self.readiness_gate.begin_save_and_drain(tenant_id, vm_id);
-            return Err(err);
-        }
-        Ok(self.readiness_gate.snapshot(tenant_id, vm_id))
+        let (next_gen, persisted_rev) = self
+            .generation_store
+            .advance_generation(tenant_id, vm_id, expected_generation)
+            .await?;
+        let manifest_rev = expected_manifest_rev.max(persisted_rev);
+        self.start_reserved_generation(tenant_id, vm_id, next_gen, manifest_rev)
+            .await
     }
 
     /// Put a Cloud Workspace to sleep via the platform-funded 60s save-and-drain
-    /// window (`0 credits`). Immediately pauses paid billing in the shared
-    /// [`crate::mtls_server::ReadinessGate`] before stopping the VM.
+    /// window (`0 credits`):
+    /// 1. Immediately stops paid billing in [`crate::mtls_server::ReadinessGate`]
+    ///    (`billing_active = false`, `phase = SaveDrain`).
+    /// 2. Initiates a guest checkpoint (`budget_secs = 60`) BEFORE stopping the VM.
+    /// 3. If checkpoint succeeds, persists `manifest_rev` and stops the VM.
+    /// 4. If checkpoint fails while reachable, does NOT stop the VM so the user
+    ///    can manually retry/export while paid billing stays paused.
     pub async fn sleep_cloud_workspace_free_drain(
         &self,
         tenant_id: TenantId,
         vm_id: Uuid,
         expected_generation: i64,
-    ) -> Result<crate::mtls_server::ReadinessSnapshot> {
+    ) -> Result<SleepDrainResult> {
         let cur = self.readiness_gate.snapshot(tenant_id, vm_id);
         if cur.workspace_generation != expected_generation {
             return Err(Error::conflict(format!(
@@ -479,8 +712,40 @@ impl WorkspaceLifecycleController {
             )));
         }
         self.readiness_gate.begin_save_and_drain(tenant_id, vm_id);
-        self.provisioner.stop_vm(tenant_id, vm_id).await?;
-        Ok(self.readiness_gate.snapshot(tenant_id, vm_id))
+        let outcome = self
+            .checkpoint
+            .initiate_checkpoint(tenant_id, vm_id, expected_generation, 60)
+            .await?;
+
+        let stopped = match &outcome {
+            CheckpointOutcome::Committed { manifest_rev, .. } => {
+                self.generation_store
+                    .record_confirmed_manifest(tenant_id, vm_id, *manifest_rev)
+                    .await?;
+                self.provisioner.stop_vm(tenant_id, vm_id).await?;
+                true
+            }
+            CheckpointOutcome::Failed {
+                workspace_reachable: true,
+                ..
+            } => {
+                // Keep workspace reachable for manual retry/export; billing remains paused.
+                false
+            }
+            CheckpointOutcome::Failed {
+                workspace_reachable: false,
+                ..
+            } => {
+                self.provisioner.stop_vm(tenant_id, vm_id).await?;
+                true
+            }
+        };
+
+        Ok(SleepDrainResult {
+            snapshot: self.readiness_gate.snapshot(tenant_id, vm_id),
+            checkpoint: outcome,
+            stopped,
+        })
     }
 }
 
@@ -802,27 +1067,81 @@ mod tests {
         assert_eq!(router.list_running_all().await.unwrap().unwrap().len(), 0);
     }
 
+    struct FailingReachableCheckpoint;
+
+    #[async_trait]
+    impl GuestCheckpointCoordinator for FailingReachableCheckpoint {
+        async fn initiate_checkpoint(
+            &self,
+            _tenant_id: TenantId,
+            _vm_id: Uuid,
+            _generation: i64,
+            _budget_secs: i64,
+        ) -> Result<CheckpointOutcome> {
+            Ok(CheckpointOutcome::Failed {
+                last_confirmed_manifest_rev: 42,
+                reason: "S3 manifest upload timed out".into(),
+                workspace_reachable: true,
+            })
+        }
+    }
+
     #[tokio::test]
     async fn workspace_lifecycle_controller_enforces_generation_guard_and_free_drain() {
         let prov = Arc::new(LocalMockProvisioner::tracking());
         let gate = crate::mtls_server::ReadinessGate::new();
-        let ctrl = WorkspaceLifecycleController::new(prov.clone(), gate.clone());
+        let store = Arc::new(InMemoryWorkspaceGenerationStore::default());
+        let ctrl = WorkspaceLifecycleController::with_store_and_checkpoint(
+            prov.clone(),
+            gate.clone(),
+            store.clone(),
+            Arc::new(ImmediateCheckpointCoordinator),
+        );
         let t = TenantId::new();
         let vm = Uuid::new_v4();
 
         // Stale generation guard must be rejected.
         assert!(ctrl.wake_cloud_workspace(t, vm, 99, 41).await.is_err());
 
-        // Wake advances generation to 2 in Hydrating phase with billing_active = false.
+        // Wake persists generation 2 in store + sets Hydrating with billing_active = false.
         let snap = ctrl.wake_cloud_workspace(t, vm, 1, 41).await.unwrap();
         assert_eq!(snap.workspace_generation, 2);
         assert_eq!(snap.phase, crate::mtls_server::ReadinessPhase::Hydrating);
         assert!(!snap.billing_active);
+        assert_eq!(store.state.lock().await.get(&(t, vm)).unwrap().0, 2);
 
-        // Sleep with stale generation 1 is rejected; generation 2 enters free SaveDrain.
+        // Sleep with stale generation 1 is rejected; generation 2 checkpoints then stops.
         assert!(ctrl.sleep_cloud_workspace_free_drain(t, vm, 1).await.is_err());
         let drained = ctrl.sleep_cloud_workspace_free_drain(t, vm, 2).await.unwrap();
-        assert_eq!(drained.phase, crate::mtls_server::ReadinessPhase::SaveDrain);
-        assert!(!drained.billing_active);
+        assert_eq!(
+            drained.snapshot.phase,
+            crate::mtls_server::ReadinessPhase::SaveDrain
+        );
+        assert!(!drained.snapshot.billing_active);
+        assert!(drained.stopped);
+
+        // Failed checkpoint while reachable keeps VM running (not stopped) with billing paused.
+        let prov2 = Arc::new(LocalMockProvisioner::tracking());
+        let gate2 = crate::mtls_server::ReadinessGate::new();
+        let ctrl2 = WorkspaceLifecycleController::with_store_and_checkpoint(
+            prov2.clone(),
+            gate2.clone(),
+            Arc::new(InMemoryWorkspaceGenerationStore::default()),
+            Arc::new(FailingReachableCheckpoint),
+        );
+        ctrl2.start_reserved_generation(t, vm, 3, 42).await.unwrap();
+        let failed = ctrl2.sleep_cloud_workspace_free_drain(t, vm, 3).await.unwrap();
+        assert!(!failed.stopped);
+        assert!(!failed.snapshot.billing_active);
+        assert_eq!(
+            failed.checkpoint,
+            CheckpointOutcome::Failed {
+                last_confirmed_manifest_rev: 42,
+                reason: "S3 manifest upload timed out".into(),
+                workspace_reachable: true,
+            }
+        );
+        // Only "start" was called, never "stop" while workspace is reachable after failed save.
+        assert_eq!(prov2.actions.lock().await.as_slice(), &[(t, vm, "start")]);
     }
 }
