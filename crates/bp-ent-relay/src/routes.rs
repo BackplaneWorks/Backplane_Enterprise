@@ -669,6 +669,31 @@ async fn update_vm(
     Ok(Json(dto))
 }
 
+/// Prevent legacy `/v1/vms/{id}/wake|stop` endpoints from bypassing ready-second
+/// metering or free save-and-drain on a generation-reserved Cloud Workspace.
+async fn refuse_if_credit_metered(
+    tx: &mut bp_ent_core::Tx,
+    tenant_id: TenantId,
+    vm_id: Uuid,
+) -> Result<()> {
+    let reserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM workspace_generation_reservations \
+            WHERE tenant_id = $1 AND vm_id = $2 AND status = 'active' \
+         )",
+    )
+    .bind(tenant_id.0)
+    .bind(vm_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if reserved {
+        return Err(Error::conflict(
+            "credit-metered Cloud Workspaces must be managed through Cloud Compute wake and sleep controls",
+        ));
+    }
+    Ok(())
+}
+
 async fn wake_vm(
     State(state): State<RelayState>,
     principal: Principal,
@@ -687,6 +712,7 @@ async fn wake_vm(
     let assigned: Option<Uuid> = row.get("assigned_user_id");
     check_vm_access(&principal, assigned)?;
     refuse_desktop(&state, &row, "a desktop hub starts and stops on its own computer")?;
+    refuse_if_credit_metered(&mut tx, principal.tenant_id, vm_id).await?;
     let cur = VmState::parse(&row.get::<String, _>("state"))?;
     if cur == VmState::Terminated {
         return Err(Error::conflict("this VM has been terminated"));
@@ -741,6 +767,7 @@ async fn stop_vm(
     let assigned: Option<Uuid> = row.get("assigned_user_id");
     check_vm_access(&principal, assigned)?;
     refuse_desktop(&state, &row, "a desktop hub starts and stops on its own computer")?;
+    refuse_if_credit_metered(&mut tx, principal.tenant_id, vm_id).await?;
     let started_at: Option<OffsetDateTime> = row.get("started_at");
     let now = OffsetDateTime::now_utc();
 

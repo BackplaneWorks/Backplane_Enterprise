@@ -1475,6 +1475,50 @@ pub fn provisioner_from_env(db: Db, cipher: EnvelopeCipher) -> anyhow::Result<Ar
     }
 }
 
+/// Build the production two-tier [`crate::lifecycle::TierRouterProvisioner`]:
+/// - `bot_home` → [`crate::lifecycle::FirecrackerHostProvisioner`] backed by the
+///   operator-only `bp_scheduler` pool (`BP_SCHEDULER_DATABASE_URL`) when set,
+///   falling back to [`LocalMockProvisioner`] in local/dev environments.
+/// - `cloud_workspace` → [`provisioner_from_env`] (`Ec2VmProvisioner` in prod,
+///   `LocalMockProvisioner` in local/dev).
+/// - `desktop` → rejected (user-managed local machine).
+pub async fn tier_provisioner_from_env(
+    db: Db,
+    cipher: EnvelopeCipher,
+) -> anyhow::Result<Arc<dyn VmProvisioner>> {
+    let cloud_workspace = provisioner_from_env(db.clone(), cipher)?;
+    let bot_home: Arc<dyn VmProvisioner> =
+        if let Some(sched_url) = env_any(&["BP_SCHEDULER_DATABASE_URL"]) {
+            let sched_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(5)
+                .acquire_timeout(Duration::from_secs(10))
+                .connect(&sched_url)
+                .await?;
+            let agent_port: u16 = env_any(&["BP_MICROVM_AGENT_PORT"])
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(9443);
+            let region = env_any(&["BP_VM_AWS_REGION", "AWS_REGION"])
+                .unwrap_or_else(|| "us-east-2".to_string());
+            let inv = Arc::new(
+                crate::lifecycle::PgSchedulerHostInventory::new(sched_pool, agent_port).await?,
+            );
+            let agent = Arc::new(crate::lifecycle::HttpsMtlsHostAgent::build_default()?);
+            let placement = Arc::new(crate::lifecycle::DbVmPlacementStore::new(db.clone()));
+            Arc::new(crate::lifecycle::FirecrackerHostProvisioner::new(
+                inv, agent, placement, region,
+            ))
+        } else {
+            Arc::new(LocalMockProvisioner::default())
+        };
+
+    let resolver = Arc::new(crate::lifecycle::DbVmTierResolver::new(db));
+    Ok(Arc::new(crate::lifecycle::TierRouterProvisioner::new(
+        resolver,
+        bot_home,
+        cloud_workspace,
+    )))
+}
+
 /// HTTP method for guest-driven S3 workspace delta sync pre-signed URLs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum S3SyncMethod {

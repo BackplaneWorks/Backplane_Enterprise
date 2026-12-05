@@ -1326,7 +1326,12 @@ async fn reap_single_idle_vm(
     let mut tx = db.tenant_tx(tenant).await?;
     let row = sqlx::query(
         "SELECT started_at FROM boat_vms \
-         WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' AND state = 'running' AND NOT always_on AND last_active_at < $3 \
+         WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' AND state = 'running' \
+           AND NOT always_on AND vm_tier <> 'bot_home' AND last_active_at < $3 \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM workspace_generation_reservations r \
+              WHERE r.tenant_id = boat_vms.tenant_id AND r.vm_id = boat_vms.id AND r.status = 'active' \
+           ) \
          FOR UPDATE SKIP LOCKED",
     )
     .bind(tenant.0)
@@ -1480,7 +1485,12 @@ pub async fn reap_idle_vms_with_busy_ceiling(
             };
             match sqlx::query_scalar(
                 "SELECT id FROM boat_vms \
-                 WHERE tenant_id = $1 AND kind = 'cloud' AND state = 'running' AND NOT always_on AND last_active_at < $2",
+                 WHERE tenant_id = $1 AND kind = 'cloud' AND state = 'running' \
+                   AND NOT always_on AND vm_tier <> 'bot_home' AND last_active_at < $2 \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM workspace_generation_reservations r \
+                      WHERE r.tenant_id = boat_vms.tenant_id AND r.vm_id = boat_vms.id AND r.status = 'active' \
+                   )",
             )
             .bind(tenant.0)
             .bind(cutoff)
