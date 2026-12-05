@@ -399,6 +399,8 @@ impl TunnelRegistry {
     }
 
     /// Forward a frame received from a remote VM to all currently attached desktop/web clients.
+    /// Uses non-blocking `try_send` so one stalled/backpressured observer can NEVER head-of-line
+    /// block the VM tunnel or delay other live clients.
     pub async fn forward_from_vm(
         &self,
         tenant_id: TenantId,
@@ -423,22 +425,23 @@ impl TunnelRegistry {
                 .collect()
         };
         let mut closed = Vec::new();
-        let count = targets.len();
+        let last_idx = targets.len().saturating_sub(1);
+        let mut pkt_opt = Some(packet);
         for (idx, (cid, tx)) in targets.into_iter().enumerate() {
-            let pkt = if idx + 1 == count {
-                packet.clone()
+            let pkt = if idx == last_idx {
+                pkt_opt.take().unwrap()
             } else {
-                packet.clone()
+                pkt_opt.as_ref().unwrap().clone()
             };
-            match tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(pkt)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => closed.push(cid),
-                Err(_) => {
+            match tx.try_send(pkt) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => closed.push(cid),
+                Err(mpsc::error::TrySendError::Full(_)) => {
                     tracing::warn!(
                         %tenant_id,
                         %vm_id,
                         client_session_id = %cid,
-                        "dropping vm->desktop packet: client channel backpressured"
+                        "dropping vm->desktop packet for backpressured client (non-blocking fan-out)"
                     );
                 }
             }
@@ -526,6 +529,33 @@ mod tests {
         assert!(*shut_rx.borrow());
         assert!(!reg.is_connected(tenant_a, vm_id).await);
         reg.unregister_vm(tenant_a, vm_id, sess_a).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_observer_never_blocks_fan_out_to_live_client() {
+        let reg = TunnelRegistry::new();
+        let tenant = TenantId::new();
+        let vm_id = Uuid::new_v4();
+        let (_sess, _vm_rx, _shut) = reg.register_vm(tenant, vm_id).await;
+
+        // c_slow never reads its receiver; c_live actively consumes frames.
+        let c_slow = Uuid::new_v4();
+        let c_live = Uuid::new_v4();
+        let (_t1, _rx_slow, _s1) = reg.attach_client(tenant, vm_id, c_slow).await.unwrap();
+        let (_t2, mut rx_live, _s2) = reg.attach_client(tenant, vm_id, c_live).await.unwrap();
+
+        // Fill c_slow's 256-slot buffer completely, then send one more frame.
+        let start = std::time::Instant::now();
+        for i in 0..260u32 {
+            let pkt = TunnelPacket::Bin(i.to_be_bytes().to_vec());
+            reg.forward_from_vm(tenant, vm_id, pkt.clone()).await.unwrap();
+            assert_eq!(rx_live.recv().await.unwrap(), pkt);
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "stalled observer must not head-of-line block live client (took {:?})",
+            start.elapsed()
+        );
     }
 
     #[tokio::test]
