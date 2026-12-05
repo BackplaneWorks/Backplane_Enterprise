@@ -871,14 +871,49 @@ impl WorkspaceMeterRuntime {
             .await
     }
 
+    /// Verify that the currently active reservation for `(tenant_id, vm_id, generation)`
+    /// matches `expected_reservation_id` (when supplied), returning `Error::conflict`
+    /// if a concurrent handoff or drain changed it before the lock was acquired.
+    async fn verify_expected_reservation(
+        &self,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+        generation: i64,
+        expected_reservation_id: Option<Uuid>,
+    ) -> Result<()> {
+        let Some(expected) = expected_reservation_id else {
+            return Ok(());
+        };
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+        let active_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM workspace_generation_reservations \
+             WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 AND status = 'active'",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .bind(generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if active_id != Some(expected) {
+            return Err(Error::conflict(
+                "workspace reservation changed; refresh billing status and retry",
+            ));
+        }
+        Ok(())
+    }
+
     /// Serialized command entry point for user-initiated Sleep or Retry Save-and-Drain:
-    /// closes any open paid interval in `WorkspaceCreditLedger`, opens a free 60s
-    /// `save_drain` window, and initiates the guest checkpoint before stopping.
+    /// validates `expected_generation` and optional `expected_reservation_id` under the
+    /// workspace lock, reads the authoritative cursor without manufacturing a paid second
+    /// on immediate sleep, initiates the 60s free guest checkpoint, and releases the
+    /// generation reservation on stop.
     pub async fn sleep_or_retry_drain(
         &self,
         tenant_id: TenantId,
         vm_id: Uuid,
         expected_generation: i64,
+        expected_reservation_id: Option<Uuid>,
         sponsor_user_id: Option<Uuid>,
     ) -> Result<SleepDrainResult> {
         let lock = self.workspace_lock(tenant_id, vm_id).await;
@@ -890,17 +925,42 @@ impl WorkspaceMeterRuntime {
                 expected_generation, snap.workspace_generation
             )));
         }
+        self.verify_expected_reservation(
+            tenant_id,
+            vm_id,
+            expected_generation,
+            expected_reservation_id,
+        )
+        .await?;
+
         let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(self.db.clone());
-        let _ = ledger
-            .trigger_save_and_drain(
-                tenant_id,
-                vm_id,
-                expected_generation,
-                tenant_id,
-                sponsor_user_id,
-                snap.cursor_ready_secs.max(1),
-            )
-            .await;
+        if snap.cursor_ready_secs > 0 {
+            let _ = ledger
+                .trigger_save_and_drain(
+                    tenant_id,
+                    vm_id,
+                    expected_generation,
+                    tenant_id,
+                    sponsor_user_id,
+                    snap.cursor_ready_secs,
+                )
+                .await;
+        } else {
+            // Immediate sleep before any paid ready second elapsed: record free
+            // save_drain without manufacturing a billed second.
+            let _ = ledger
+                .record_free_interval(
+                    tenant_id,
+                    vm_id,
+                    expected_generation,
+                    tenant_id,
+                    sponsor_user_id,
+                    crate::credit_ledger::IntervalKind::SaveDrain,
+                    OffsetDateTime::now_utc(),
+                    None,
+                )
+                .await;
+        }
         let result = self
             .controller
             .sleep_cloud_workspace_free_drain(tenant_id, vm_id, expected_generation)
@@ -915,9 +975,12 @@ impl WorkspaceMeterRuntime {
 
     /// Serialized command entry point for atomic sponsor handoff (self-takeover)
     /// synchronized against periodic ticks and disconnects for the same workspace.
+    /// Reads the authoritative `cursor_ready_secs` and validates `expected_reservation_id`
+    /// under the workspace lock instead of trusting a caller-supplied cursor.
     pub async fn handoff_sponsor_with_reservation(
         &self,
         req: &crate::credit_ledger::SponsorHandoffWithReservationRequest,
+        expected_reservation_id: Option<Uuid>,
     ) -> Result<crate::credit_ledger::SponsorHandoffWithReservationOutcome> {
         let lock = self.workspace_lock(req.tenant_id, req.vm_id).await;
         let _guard = lock.lock().await;
@@ -928,8 +991,19 @@ impl WorkspaceMeterRuntime {
                 req.generation, snap.workspace_generation
             )));
         }
+        self.verify_expected_reservation(
+            req.tenant_id,
+            req.vm_id,
+            req.generation,
+            expected_reservation_id,
+        )
+        .await?;
+        let mut authoritative_req = req.clone();
+        authoritative_req.cursor_handoff_sec = snap.cursor_ready_secs;
         let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(self.db.clone());
-        ledger.handoff_sponsor_with_reservation(req).await
+        ledger
+            .handoff_sponsor_with_reservation(&authoritative_req)
+            .await
     }
 
     /// Execute one periodic metering tick (`delta_secs` > 0) across all active
