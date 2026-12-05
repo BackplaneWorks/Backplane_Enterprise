@@ -716,6 +716,8 @@ pub async fn require_approval_for_bot(
     actor: &audit::BotAuditActor,
     gate: GateKind,
     subject: &str,
+    project: &str,
+    what_changes: serde_json::Value,
     mut summary: serde_json::Value,
     force_require: bool,
 ) -> Result<Approval> {
@@ -733,6 +735,8 @@ pub async fn require_approval_for_bot(
         obj.entry("machine".to_string()).or_insert_with(|| {
             serde_json::json!({ "id": actor.machine_id, "name": actor.machine_name })
         });
+        obj.entry("project".to_string()).or_insert_with(|| serde_json::json!(project));
+        obj.entry("whatChanges".to_string()).or_insert(what_changes);
         obj.entry("gateKind".to_string()).or_insert_with(|| serde_json::json!(name));
         if let Some(uid) = actor.on_behalf_of {
             obj.entry("onBehalfOf".to_string()).or_insert_with(|| {

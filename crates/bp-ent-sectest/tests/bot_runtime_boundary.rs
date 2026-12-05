@@ -6,8 +6,8 @@ use bp_ent_core::policy::{self, Approval, GateKind};
 use bp_ent_core::{Permission, Role, TenantId, Tx, UserId};
 use bp_ent_sectest::{SecDb, APP_ROLE};
 use bp_ent_workspace::bot_runtime::{
-    admit_action, claim_lease, offer_lease, required_user_permission, AdmitActionRequest,
-    AdmitOutcome, AdmissionDenialReason,
+    admit_action, claim_lease, offer_lease, renew_lease, required_user_permission,
+    AdmitActionRequest, AdmitOutcome, AdmissionDenialReason, ALL_DENIAL_CODES,
 };
 use bp_ent_workspace::bot_token;
 use sqlx::{Executor, PgPool};
@@ -73,6 +73,14 @@ fn migration_0705_has_valid_composite_fks_rls_and_grants() {
         sql.contains("FOREIGN KEY (tenant_id, bot_id) REFERENCES org_bots (tenant_id, id)"),
         "child tables must use composite tenant FK to org_bots"
     );
+    assert!(
+        sql.contains("ON DELETE SET NULL (on_behalf_of)"),
+        "composite FK on bot_action_admissions must use column-scoped ON DELETE SET NULL (on_behalf_of)"
+    );
+    for code in ALL_DENIAL_CODES {
+        assert!(code.starts_with("bot.deny."), "bad denial code namespace: {code}");
+    }
+    assert_eq!(ALL_DENIAL_CODES.len(), 8);
 }
 
 #[test]
@@ -164,10 +172,15 @@ async fn bot_lease_token_admission_and_approval_flow_db() {
     assert_eq!(lease.term, 1);
     assert!(bot_token::looks_like(tok.expose()));
 
-    // 2. Verify narrow `bpe_b_...` credential returns BotPrincipal.
+    // 2. Verify narrow `bpe_b_...` credential returns BotPrincipal and renew_lease extends it.
     let mut tx = begin_app_tx(&db.admin, tenant.0).await;
     let bp = bot_token::verify_in_tx(&mut tx, tenant, tok.expose()).await.unwrap();
+    let renewed = renew_lease(&mut tx, tenant, bot_id, machine_a, "cert-a", 1)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
+    assert_eq!(renewed.term, 1);
+    assert_eq!(renewed.state, "held");
     assert_eq!(bp.bot_id, bot_id);
     assert_eq!(bp.machine_id, machine_a);
     assert_eq!(bp.term, 1);

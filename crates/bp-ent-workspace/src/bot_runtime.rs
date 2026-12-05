@@ -54,6 +54,18 @@ impl AdmissionDenialReason {
     }
 }
 
+/// Complete list of admission denial reason codes for catalog parity tests.
+pub const ALL_DENIAL_CODES: &[&str] = &[
+    "bot.deny.inactive",
+    "bot.deny.stale_lease",
+    "bot.deny.human_inactive",
+    "bot.deny.human_lacks_permission",
+    "bot.deny.bot_lacks_grant",
+    "bot.deny.grant_explicitly_denied",
+    "bot.deny.digest_mismatch",
+    "bot.deny.outcome_unknown",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseOutcome {
     pub term: i64,
@@ -176,6 +188,79 @@ pub async fn claim_lease(
         },
         token,
     ))
+}
+
+/// Renew an active lease for the current holder inside `tx`, extending `expires_at`
+/// on BOTH `bot_leases` and the active `bot_lease_tokens` row.
+#[allow(clippy::too_many_arguments)]
+pub async fn renew_lease(
+    tx: &mut Tx,
+    tenant: TenantId,
+    bot_id: Uuid,
+    holder_machine: Uuid,
+    cert_serial: &str,
+    expect_term: i64,
+) -> Result<LeaseOutcome> {
+    let row = sqlx::query(
+        "SELECT l.term, l.state, l.holder_machine, l.cert_serial, (l.expires_at > now()) AS live, \
+                b.status AS bot_status \
+         FROM bot_leases l JOIN org_bots b ON b.tenant_id = l.tenant_id AND b.id = l.bot_id \
+         WHERE l.tenant_id = $1 AND l.bot_id = $2 FOR UPDATE OF l",
+    )
+    .bind(tenant.0)
+    .bind(bot_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::NotFound)?;
+
+    if row.get::<String, _>("bot_status") != "active" {
+        return Err(Error::Forbidden);
+    }
+    let cur_term: i64 = row.get("term");
+    let state: String = row.get("state");
+    let cur_holder: Option<Uuid> = row.get("holder_machine");
+    let cur_serial: String = row.get("cert_serial");
+    let live: bool = row.get("live");
+
+    if state != "held"
+        || cur_holder != Some(holder_machine)
+        || cur_term != expect_term
+        || cur_serial != cert_serial
+        || !live
+    {
+        return Err(Error::Conflict("cannot renew expired or non-held lease".into()));
+    }
+
+    let expires_at = OffsetDateTime::now_utc() + Duration::seconds(LEASE_TTL_SECS);
+    sqlx::query(
+        "UPDATE bot_leases SET expires_at = $3 WHERE tenant_id = $1 AND bot_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(bot_id)
+    .bind(expires_at)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE bot_lease_tokens SET expires_at = $6 \
+         WHERE tenant_id = $1 AND bot_id = $2 AND machine_id = $3 AND term = $4 \
+           AND cert_serial = $5 AND revoked_at IS NULL",
+    )
+    .bind(tenant.0)
+    .bind(bot_id)
+    .bind(holder_machine)
+    .bind(cur_term)
+    .bind(cert_serial)
+    .bind(expires_at)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(LeaseOutcome {
+        term: cur_term,
+        state: "held".into(),
+        ttl_ms: LEASE_TTL_SECS * 1000,
+        expires_at,
+    })
 }
 
 /// Offer an active lease to `target_machine` (`Held(S, t) -> Offered(T, t+1)`),
@@ -491,6 +576,11 @@ pub async fn admit_action(
         }
         Some((ref eff, _)) if eff == "approve" => {
             let subject = format!("bot:{}:{}:{}:{}", bot.bot_id, req.capability, req.resource_kind, req.resource);
+            let what_changes = req
+                .summary
+                .get("whatChanges")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({ "key": format!("bot.cap.{}", req.capability), "resource": req.resource }));
             let approval = policy::require_approval_for_bot(
                 tx,
                 &actor,
@@ -498,6 +588,8 @@ pub async fn admit_action(
                     capability: req.capability.clone(),
                 },
                 &subject,
+                &req.resource,
+                what_changes,
                 req.summary.clone(),
                 true,
             )
@@ -643,6 +735,22 @@ async fn handle_vm_lease(
                 "token": tok.expose(),
             })
         }
+        "renew" => {
+            let out = renew_lease(
+                &mut tx,
+                id.tenant_id,
+                req.bot_id,
+                id.vm_id,
+                &id.serial_hex,
+                req.expect_term,
+            )
+            .await?;
+            serde_json::json!({
+                "term": out.term,
+                "state": out.state,
+                "ttlMs": out.ttl_ms,
+            })
+        }
         "offer" => {
             let target = req.to.ok_or_else(|| Error::invalid("offer requires `to` machine id"))?;
             let out = offer_lease(
@@ -697,16 +805,18 @@ async fn handle_vm_act(
     if !bot_token::looks_like(bearer) {
         return Err(Error::Unauthorized);
     }
-    let bot = bot_token::verify(&ctx, bearer).await?;
-    if bot.tenant_id != id.tenant_id || bot.machine_id != id.vm_id || bot.cert_serial != id.serial_hex {
-        return Err(Error::Unauthorized);
-    }
     let raw_dig = hex::decode(&req.input_digest_hex).map_err(|_| Error::invalid("invalid inputDigestHex"))?;
     let input_digest: [u8; 32] = raw_dig
         .try_into()
         .map_err(|_| Error::invalid("inputDigestHex must be 32 bytes"))?;
 
+    // Single serial transaction: verify `bpe_b_...` credential AND lock `bot_leases ... FOR UPDATE`
+    // AND evaluate `human ∩ bot` / `bot_grants` / `bot_action_admissions` atomically!
     let mut tx = ctx.db.tenant_tx(id.tenant_id).await?;
+    let bot = bot_token::verify_in_tx(&mut tx, id.tenant_id, bearer).await?;
+    if bot.tenant_id != id.tenant_id || bot.machine_id != id.vm_id || bot.cert_serial != id.serial_hex {
+        return Err(Error::Unauthorized);
+    }
     let out = admit_action(
         &mut tx,
         &bot,

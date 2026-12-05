@@ -142,7 +142,7 @@ CREATE TABLE bot_action_admissions (
   expires_at    timestamptz NOT NULL,
   PRIMARY KEY (tenant_id, bot_id, action_id),
   FOREIGN KEY (tenant_id, bot_id) REFERENCES org_bots (tenant_id, id) ON DELETE CASCADE,
-  FOREIGN KEY (tenant_id, on_behalf_of) REFERENCES users (tenant_id, id) ON DELETE SET NULL
+  FOREIGN KEY (tenant_id, on_behalf_of) REFERENCES users (tenant_id, id) ON DELETE SET NULL (on_behalf_of)
 );
 ALTER TABLE bot_action_admissions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE bot_action_admissions FORCE ROW LEVEL SECURITY;
