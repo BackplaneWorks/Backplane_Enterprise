@@ -2,28 +2,50 @@
 //! connected guest and the persistent ledger agree on the current generation.
 
 use axum::{extract::State, http::header::CACHE_CONTROL, routing::get, Json, Router};
-use bp_ent_core::{http::with_auth, Permission, Principal, Result};
+use bp_ent_core::{http::with_auth, Error, Permission, Principal, Result};
 use bp_ent_relay::{
-    credit_ledger::{GenerationBillingSnapshot, IntervalKind, WorkspaceCreditLedger},
+    credit_ledger::{
+        GenerationBillingSnapshot, IntervalKind, SponsorHandoffWithReservationRequest,
+        WorkspaceCreditLedger, STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
+    },
+    lifecycle::{CheckpointOutcome, WorkspaceLifecycleController, WorkspaceMeterRuntime},
     mtls_server::{ReadinessGate, ReadinessPhase, ReadinessSnapshot},
     RelayState,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Clone)]
 struct ComputeState {
     relay: RelayState,
     readiness: ReadinessGate,
+    meter: Arc<WorkspaceMeterRuntime>,
 }
 
 pub fn router(relay: RelayState, readiness: ReadinessGate) -> Router {
     let ctx = relay.ctx.clone();
+    let controller = Arc::new(WorkspaceLifecycleController::production(
+        ctx.db.clone(),
+        relay.provisioner.clone(),
+        readiness.clone(),
+        relay.registry.clone(),
+    ));
+    let meter = Arc::new(WorkspaceMeterRuntime::new(
+        ctx.db.clone(),
+        readiness.clone(),
+        controller,
+    ));
+    meter.clone().spawn(std::time::Duration::from_secs(1));
     with_auth(
         Router::new()
-            .route("/v1/cloud-compute", get(status))
-            .with_state(ComputeState { relay, readiness }),
+            .route("/v1/cloud-compute", get(status).post(command))
+            .with_state(ComputeState {
+                relay,
+                readiness,
+                meter,
+            }),
         &ctx,
     )
 }
@@ -56,6 +78,12 @@ struct HomeStatus {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkspaceStatus {
+    #[serde(skip)]
+    vm_id: Uuid,
+    #[serde(skip)]
+    generation: i64,
+    #[serde(skip)]
+    reservation_id: Option<Uuid>,
     revision: String,
     phase: &'static str,
     billing: &'static str,
@@ -76,9 +104,12 @@ struct WorkspaceStatus {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 struct Sponsor {
     id: Uuid,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balance_credits: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -113,14 +144,19 @@ fn portal_phase(
         ReadinessPhase::OutagePaused => "reconnecting",
         ReadinessPhase::SaveDrain => "save_drain",
     };
-    let agrees = before.workspace_generation == after.workspace_generation
-        && before.phase == after.phase
-        && before.billing_active == after.billing_active
-        && after.workspace_generation == vm.generation
-        && ledger.generation == vm.generation
-        && ledger.billing_active == after.billing_active
-        && (!ledger.billing_active
-            || ledger.latest_receipt_manifest_rev == Some(after.expected_manifest_rev));
+    let known_asleep = before.phase == ReadinessPhase::Asleep
+        && after.phase == ReadinessPhase::Asleep
+        && vm.state == "stopped"
+        && !ledger.billing_active;
+    let agrees = known_asleep
+        || (before.workspace_generation == after.workspace_generation
+            && before.phase == after.phase
+            && before.billing_active == after.billing_active
+            && after.workspace_generation == vm.generation
+            && ledger.generation == vm.generation
+            && ledger.billing_active == after.billing_active
+            && (!ledger.billing_active
+                || ledger.latest_receipt_manifest_rev == Some(after.expected_manifest_rev)));
     let billing = match (agrees, ledger.billing_active) {
         (false, _) => "updating",
         (true, true) => "charging",
@@ -129,13 +165,141 @@ fn portal_phase(
     (phase, billing)
 }
 
-async fn status(
-    State(state): State<ComputeState>,
-    principal: Principal,
-) -> Result<(
+type StatusResponse = (
     [(axum::http::HeaderName, &'static str); 1],
     Json<ComputeStatus>,
-)> {
+);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandRequest {
+    revision: String,
+    #[serde(flatten)]
+    action: ComputeAction,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum ComputeAction {
+    Wake { cap_credits: i64 },
+    Sleep,
+    Handoff { sponsor_id: Uuid, cap_credits: i64 },
+}
+
+fn microcredits(credits: i64) -> Result<i64> {
+    credits
+        .checked_mul(MICROCREDITS_PER_CREDIT as i64)
+        .filter(|amount| *amount > 0)
+        .ok_or_else(|| Error::invalid("Enter a positive whole-credit spend cap."))
+}
+
+async fn status(State(state): State<ComputeState>, principal: Principal) -> Result<StatusResponse> {
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(read_status(&state, &principal).await?),
+    ))
+}
+
+async fn command(
+    State(state): State<ComputeState>,
+    principal: Principal,
+    Json(request): Json<CommandRequest>,
+) -> Result<StatusResponse> {
+    principal.require(Permission::VmUse)?;
+    let tenant = principal.tenant_id;
+    let user = principal.user_id.0;
+    let current = read_status(&state, &principal).await?;
+    let workspace = current.workspace.ok_or(Error::NotFound)?;
+    if workspace.revision != request.revision || workspace.billing == "updating" {
+        return Err(Error::conflict(
+            "The session changed. Review the current terms and try again.",
+        ));
+    }
+
+    let ledger = WorkspaceCreditLedger::new(state.relay.ctx.db.clone());
+    match request.action {
+        ComputeAction::Wake { cap_credits } if workspace.can_wake => {
+            if !state.relay.gate.verdict(tenant).await?.allows_start() {
+                return Err(Error::Forbidden);
+            }
+            let reserved = ledger
+                .wake_reserve_generation(
+                    tenant,
+                    workspace.vm_id,
+                    workspace.generation,
+                    user,
+                    microcredits(cap_credits)?,
+                )
+                .await?;
+            if let Err(error) = state
+                .meter
+                .start_reserved_generation(
+                    tenant,
+                    workspace.vm_id,
+                    reserved.generation,
+                    reserved.s3_manifest_rev,
+                )
+                .await
+            {
+                ledger
+                    .release_generation_reservation(tenant, workspace.vm_id, reserved.generation)
+                    .await?;
+                return Err(error);
+            }
+        }
+        ComputeAction::Sleep if workspace.can_sleep => {
+            state
+                .meter
+                .sleep_or_retry_drain(
+                    tenant,
+                    workspace.vm_id,
+                    workspace.generation,
+                    workspace.reservation_id,
+                    workspace.current_sponsor.map(|s| s.id),
+                )
+                .await?;
+        }
+        ComputeAction::Handoff {
+            sponsor_id,
+            cap_credits,
+        } if workspace.can_handoff => {
+            if sponsor_id != user {
+                return Err(Error::Forbidden);
+            }
+            state
+                .meter
+                .handoff_sponsor_with_reservation(
+                    &SponsorHandoffWithReservationRequest {
+                        tenant_id: tenant,
+                        vm_id: workspace.vm_id,
+                        generation: workspace.generation,
+                        cursor_handoff_sec: 0,
+                        new_sponsor_tenant_id: tenant,
+                        new_sponsor_user_id: user,
+                        reserve_microcredits: microcredits(cap_credits)?,
+                        rate_microcredits_per_sec: STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
+                    },
+                    workspace.reservation_id,
+                )
+                .await?;
+        }
+        _ => {
+            return Err(Error::conflict(
+                "This action is unavailable in the current workspace state.",
+            ))
+        }
+    }
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(read_status(&state, &principal).await?),
+    ))
+}
+
+async fn read_status(state: &ComputeState, principal: &Principal) -> Result<ComputeStatus> {
     if !principal.can(Permission::VmManage) {
         principal.require(Permission::VmUse)?;
     }
@@ -216,6 +380,20 @@ async fn status(
 
         let after = state.readiness.snapshot(tenant, vm.id);
         let (mut phase, mut billing) = portal_phase(&vm, &before, &after, &summary);
+        let outcome = state
+            .meter
+            .latest_drain_outcome(tenant, vm.id, vm.generation);
+        let (checkpoint_failed, can_retry) = match outcome.as_ref().map(|result| &result.checkpoint)
+        {
+            Some(CheckpointOutcome::Failed {
+                workspace_reachable,
+                ..
+            }) => (true, *workspace_reachable),
+            _ => (false, false),
+        };
+        if outcome.as_ref().is_some_and(|result| result.stopped) && !summary.billing_active {
+            phase = "asleep";
+        }
         let open_paid = summary.intervals.iter().find(|interval| {
             interval.kind == IntervalKind::Paid && interval.cursor_end_sec.is_none()
         });
@@ -253,9 +431,10 @@ async fn status(
             }
         }
 
+        let reservation_id = reservation.as_ref().map(|(id, _, _, _, _)| *id);
         let revision = reservation.as_ref().map_or_else(
-            || vm.generation.to_string(),
-            |(id, _, _, _, _)| format!("{}:{id}", vm.generation),
+            || format!("{}:{}", vm.id, vm.generation),
+            |(id, _, _, _, _)| format!("{}:{}:{id}", vm.id, vm.generation),
         );
         let (sponsor, cap_credits, remaining_credits) = if billing != "updating" {
             reservation.map_or((None, None, None), |(_, id, name, cap, reserved_at)| {
@@ -277,7 +456,11 @@ async fn status(
                         )
                     });
                 (
-                    Some(Sponsor { id, name }),
+                    Some(Sponsor {
+                        id,
+                        name,
+                        balance_credits: None,
+                    }),
                     Some(cap as f64 / MICROCREDITS_PER_CREDIT),
                     Some(cap.saturating_sub(spent).max(0) as f64 / MICROCREDITS_PER_CREDIT),
                 )
@@ -303,37 +486,320 @@ async fn status(
         } else {
             None
         };
+        let available = account
+            .cap_remaining_microcredits
+            .map_or(account.available_microcredits, |cap| {
+                cap.min(account.available_microcredits)
+            }) as f64
+            / MICROCREDITS_PER_CREDIT;
+        let can_act = principal.can(Permission::VmUse) && billing != "updating";
+        let can_wake = can_act && phase == "asleep" && cap_credits.is_none() && available >= 1.0;
+        let checkpoint_failed = checkpoint_failed && free_until.is_none();
+        let can_sleep = can_act
+            && (matches!(phase, "ready" | "idle_grace" | "reconnecting")
+                || (phase == "save_drain" && checkpoint_failed && can_retry))
+            && cap_credits.is_some();
+        let can_handoff = can_act
+            && billing == "charging"
+            && sponsor.as_ref().is_some_and(|payer| payer.id != user)
+            && available >= 1.0;
+        let eligible_sponsors = can_handoff
+            .then(|| Sponsor {
+                id: user,
+                name: "You".into(),
+                balance_credits: Some(available),
+            })
+            .into_iter()
+            .collect();
         Some(WorkspaceStatus {
+            vm_id: vm.id,
+            generation: vm.generation,
+            reservation_id,
             revision,
             phase,
             billing,
-            viewer_balance_credits: account.available_microcredits as f64 / MICROCREDITS_PER_CREDIT,
+            viewer_balance_credits: available,
             current_sponsor: sponsor,
-            eligible_sponsors: vec![],
+            eligible_sponsors,
             cap_credits,
             remaining_credits,
             free_until,
             manifest_rev: Some(vm.manifest_rev),
-            save_reason: None,
-            checkpoint_failed: false,
-            can_wake: false,
-            can_sleep: false,
-            can_handoff: false,
+            save_reason: (phase == "save_drain"
+                && remaining_credits.is_some_and(|remaining| {
+                    remaining
+                        < STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC as f64
+                            / MICROCREDITS_PER_CREDIT
+                }))
+            .then_some("cap_reached"),
+            checkpoint_failed,
+            can_wake,
+            can_sleep,
+            can_handoff,
             receipt,
         })
     } else {
         None
     };
-    Ok((
-        [(CACHE_CONTROL, "no-store")],
-        Json(ComputeStatus { home, workspace }),
-    ))
+    Ok(ComputeStatus { home, workspace })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bp_ent_core::TenantId;
+
+    struct RecoveringGuest(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl bp_ent_relay::lifecycle::GuestCheckpointCoordinator for RecoveringGuest {
+        async fn initiate_checkpoint(
+            &self,
+            _tenant: bp_ent_core::TenantId,
+            _vm: Uuid,
+            _generation: i64,
+            _budget: i64,
+        ) -> Result<CheckpointOutcome> {
+            if !self.0.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return Ok(CheckpointOutcome::Failed {
+                    last_confirmed_manifest_rev: 0,
+                    reason: "simulated interrupted save".into(),
+                    workspace_reachable: true,
+                });
+            }
+            Ok(CheckpointOutcome::Committed {
+                manifest_rev: 1,
+                duration_secs: 1,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn credit_commands_enforce_ownership_consent_and_reservation_revision() {
+        use bp_ent_core::{testkit::TestDb, Role};
+        use bp_ent_relay::lifecycle::DbWorkspaceGenerationStore;
+        let Some(db) = TestDb::new(crate::migrators().into_iter().skip(1)).await else {
+            return;
+        };
+        let tenant = db.tenant("compute").await;
+        let owner = db.user(tenant, Role::OrgAdmin).await;
+        let other = db.user(tenant, Role::Engineer).await;
+        let ctx = db.app_ctx();
+        let vm = Uuid::new_v4();
+        let mut tx = ctx.db.tenant_tx(tenant).await.unwrap();
+        sqlx::query("INSERT INTO boat_vms (id, tenant_id, assigned_user_id, name) VALUES ($1, $2, $3, 'Test workspace')")
+            .bind(vm).bind(tenant.0).bind(owner.user_id.0).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let ledger = WorkspaceCreditLedger::new(ctx.db.clone());
+        ledger
+            .upsert_credit_account(tenant, owner.user_id.0, 50_000_000, None, 0)
+            .await
+            .unwrap();
+        let ca = Arc::new(bp_ent_relay::BoatCa::generate_ephemeral("compute-test").unwrap());
+        let relay = RelayState::with_ca(ctx.clone(), ca);
+        let readiness = relay.readiness_gate.clone();
+        let controller = Arc::new(WorkspaceLifecycleController::with_store_and_checkpoint(
+            relay.provisioner.clone(),
+            readiness.clone(),
+            Arc::new(DbWorkspaceGenerationStore::new(ctx.db.clone())),
+            Arc::new(RecoveringGuest(std::sync::atomic::AtomicBool::new(false))),
+        ));
+        let meter = Arc::new(WorkspaceMeterRuntime::new(
+            ctx.db.clone(),
+            readiness.clone(),
+            controller,
+        ));
+        let state = ComputeState {
+            relay,
+            readiness,
+            meter,
+        };
+
+        assert!(read_status(&state, &other)
+            .await
+            .unwrap()
+            .workspace
+            .is_none());
+        let asleep = read_status(&state, &owner)
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        assert_eq!(asleep.phase, "asleep");
+        assert!(asleep.can_wake);
+        let make_request = || {
+            serde_json::from_value(serde_json::json!({
+                "action": "wake",
+                "capCredits": 20,
+                "revision": asleep.revision
+            }))
+            .unwrap()
+        };
+        let (_, Json(result)) = command(State(state.clone()), owner.clone(), Json(make_request()))
+            .await
+            .unwrap();
+        let workspace = result.workspace.unwrap();
+        assert_eq!((workspace.phase, workspace.billing), ("restoring", "free"));
+        assert_eq!(workspace.current_sponsor.unwrap().id, owner.user_id.0);
+        assert_eq!(workspace.cap_credits, Some(20.0));
+        assert_eq!(workspace.viewer_balance_credits, 30.0);
+        assert!(matches!(
+            command(State(state.clone()), owner.clone(), Json(make_request())).await,
+            Err(Error::Conflict(_))
+        ));
+
+        let generation = workspace.generation;
+        let attempt = ledger
+            .mint_attempt_nonce(tenant, vm, generation, 0)
+            .await
+            .unwrap();
+        state.readiness.register_minted_attempt_nonce(
+            tenant,
+            vm,
+            generation,
+            0,
+            "test-cert",
+            attempt.attempt_nonce,
+        );
+        ledger
+            .accept_readiness_receipt(&bp_ent_relay::credit_ledger::ReadinessReceiptSubmission {
+                tenant_id: tenant,
+                vm_id: vm,
+                generation,
+                attempt_nonce: attempt.attempt_nonce,
+                expected_manifest_rev: 0,
+                tool_name: "KiCad".into(),
+                tool_ready_ok: true,
+                cert_serial: "test-cert".into(),
+            })
+            .await
+            .unwrap();
+        ledger
+            .open_paid_interval(
+                tenant,
+                vm,
+                generation,
+                tenant,
+                Some(owner.user_id.0),
+                0,
+                STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
+            )
+            .await
+            .unwrap();
+        state
+            .readiness
+            .accept_receipt(&bp_ent_relay::mtls_server::ReadinessReceiptSubmission {
+                tenant_id: tenant,
+                vm_id: vm,
+                generation,
+                attempt_nonce: attempt.attempt_nonce,
+                hydrated_manifest_rev: 0,
+                tool_name: "KiCad".into(),
+                tool_ready_ok: true,
+                cert_serial: "test-cert".into(),
+            })
+            .unwrap();
+        state
+            .readiness
+            .advance_ready_cursor(tenant, vm, 90)
+            .unwrap();
+
+        ledger
+            .upsert_credit_account(tenant, other.user_id.0, 50_000_000, None, 0)
+            .await
+            .unwrap();
+        state
+            .meter
+            .handoff_sponsor_with_reservation(
+                &SponsorHandoffWithReservationRequest {
+                    tenant_id: tenant,
+                    vm_id: vm,
+                    generation,
+                    cursor_handoff_sec: 0,
+                    new_sponsor_tenant_id: tenant,
+                    new_sponsor_user_id: other.user_id.0,
+                    reserve_microcredits: 20_000_000,
+                    rate_microcredits_per_sec: STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
+                },
+                workspace.reservation_id,
+            )
+            .await
+            .unwrap();
+        state
+            .readiness
+            .advance_ready_cursor(tenant, vm, 90)
+            .unwrap();
+        let ready = read_status(&state, &owner)
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        assert!(ready.can_handoff);
+        assert_eq!(ready.current_sponsor.as_ref().unwrap().id, other.user_id.0);
+        let take_over = |sponsor_id| {
+            serde_json::from_value(serde_json::json!({
+            "action": "handoff", "revision": ready.revision, "sponsorId": sponsor_id, "capCredits": 10,
+        })).unwrap()
+        };
+        assert!(matches!(
+            command(
+                State(state.clone()),
+                owner.clone(),
+                Json(take_over(other.user_id.0))
+            )
+            .await,
+            Err(Error::Forbidden)
+        ));
+        let (_, Json(status)) = command(
+            State(state.clone()),
+            owner.clone(),
+            Json(take_over(owner.user_id.0)),
+        )
+        .await
+        .unwrap();
+        let sponsored = status.workspace.unwrap();
+        assert_eq!(
+            sponsored.current_sponsor.as_ref().unwrap().id,
+            owner.user_id.0
+        );
+        assert_eq!(sponsored.cap_credits, Some(10.0));
+        assert!(!sponsored.can_handoff);
+        assert_ne!(ready.revision, sponsored.revision);
+        state
+            .readiness
+            .advance_ready_cursor(tenant, vm, 90)
+            .unwrap();
+
+        let stop = || {
+            serde_json::from_value(serde_json::json!({
+                "action": "sleep", "revision": sponsored.revision,
+            }))
+            .unwrap()
+        };
+        let (_, Json(failed)) = command(State(state.clone()), owner.clone(), Json(stop()))
+            .await
+            .unwrap();
+        assert!(failed.workspace.unwrap().checkpoint_failed);
+        let retry = read_status(&state, &owner)
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        assert_eq!((retry.phase, retry.billing), ("save_drain", "free"));
+        assert!(retry.checkpoint_failed && retry.can_sleep);
+        let (_, Json(stopped)) = command(State(state), owner, Json(stop())).await.unwrap();
+        let stopped = stopped.workspace.unwrap();
+        assert_eq!(stopped.phase, "asleep");
+        assert_eq!(stopped.receipt.unwrap().ready_seconds, 270);
+        assert!(
+            !ledger
+                .summarize_generation(tenant, vm, generation)
+                .await
+                .unwrap()
+                .billing_active
+        );
+    }
 
     #[test]
     fn billing_requires_a_stable_matching_generation_and_receipt() {

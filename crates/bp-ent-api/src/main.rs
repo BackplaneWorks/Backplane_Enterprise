@@ -426,7 +426,10 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
         // Cost guardrails: monthly VM-minute cap (and, with billing, the
         // subscription gate) on every create / wake.
         state.guard = bp_ent_relay::GuardConfig::from_env()?;
-        state.provisioner = bp_ent_relay::provisioner_from_env(ctx.db.clone(), ctx.cipher.clone())?;
+        state.provisioner = bp_ent_relay::ec2_provisioner::tier_provisioner_from_env(
+            ctx.db.clone(),
+            ctx.cipher.clone(),
+        ).await?;
         #[cfg(feature = "orders")]
         if orders.billing_enforced() {
             state.gate = std::sync::Arc::new(BillingComputeGate { db: ctx.db.clone() });
@@ -442,6 +445,7 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
         // Managed hub MCP servers & custom skills config sync.
         #[cfg(feature = "workspace")]
         let mtls_relay_router = mtls_relay_router.merge(bp_ent_workspace::hub_sync::vm_mtls_router(ctx.clone()));
+        #[cfg(feature = "workspace")]
         let mtls_relay_router = mtls_relay_router.merge(bp_ent_workspace::bot_runtime::vm_mtls_router(ctx.clone()));
 
         // Boat VMs dial in over mutual TLS on their own port.

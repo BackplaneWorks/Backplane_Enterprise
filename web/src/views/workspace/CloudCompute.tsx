@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ApiError } from '../../api/client';
 import { cloudComputeApi, type CloudComputeStatus, type ComputeAction, type WorkspacePhase } from '../../api/cloudCompute';
 import { sandboxAction, sandboxAdvance, sandboxCompute } from '../../data/cloudComputeSandbox';
@@ -32,24 +32,30 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
   const [confirmedRevision, setConfirmedRevision] = useState('');
   const [cap, setCap] = useState('20');
   const [sponsorId, setSponsorId] = useState('');
+  const readEpoch = useRef(0);
   const capInput = useId();
   const [now, setNow] = useState(Date.now);
 
   useEffect(() => {
-    if (sandbox || busy) return;
+    if (sandbox) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
+      const epoch = readEpoch.current;
       try {
         const data = await cloudComputeApi.status(controller.signal);
         if (controller.signal.aborted) return;
-        setStatus(data);
-        setUnavailable(false);
-        setStale(false);
+        if (epoch === readEpoch.current) {
+          setStatus(data);
+          setUnavailable(false);
+          setStale(false);
+        }
       } catch (cause) {
         if (controller.signal.aborted) return;
-        setUnavailable(cause instanceof ApiError && cause.status === 404);
-        setStale(true);
+        if (epoch === readEpoch.current) {
+          setUnavailable(cause instanceof ApiError && cause.status === 404);
+          setStale(true);
+        }
       }
       timer = setTimeout(refresh, 4_000);
     }
@@ -58,7 +64,7 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [sandbox, busy]);
+  }, [sandbox]);
 
   const workspace = status?.workspace;
   const phase = workspace?.phase;
@@ -88,10 +94,13 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
 
   async function apply(action: ComputeAction) {
     if (!status || !workspace || busy || updating || !canConfirm) return;
+    readEpoch.current += 1;
     setBusy(true);
     setError('');
     try {
-      setStatus(sandbox ? sandboxAction(status, action) : await cloudComputeApi.act(action, confirmedRevision));
+      const result = sandbox ? sandboxAction(status, action) : await cloudComputeApi.act(action, confirmedRevision);
+      readEpoch.current += 1;
+      setStatus(result);
       setConfirm(null);
     } catch (cause) {
       setError(cause instanceof ApiError ? cause.message : 'The workspace could not be updated. Try again.');
@@ -124,11 +133,13 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
         </dl> : <p>Bot Home is being set up.</p>}
       </article>
       <article className="compute-card">
-        <header><h2>Cloud Workspace</h2>{phase && <span className="compute-status" role="status">{phaseCopy[phase][0]}</span>}</header>
+        <header><h2>Cloud Workspace</h2>{phase && <span className="compute-status" role="status">{workspace?.checkpointFailed && phase === 'save_drain' ? 'Save failed' : phaseCopy[phase][0]}</span>}</header>
         <p><strong>40 credits / ready hour</strong> ($0.40), billed by the second. 5 GB storage included, then $0.05/GB per month.</p>
         {updating && <p role="status">Updating billing status. Actions are paused.</p>}
         {!workspace || !phase ? <p>No Cloud Workspace is available for this account.</p> : <>
-          <p>{!updating && workspace.billing === 'charging' && <strong>Meter running. </strong>}{phaseCopy[phase][1]} {remainingSeconds !== null && <strong>{duration(remainingSeconds)} left</strong>}</p>
+          <p>{!updating && workspace.billing === 'charging' && <strong>Meter running. </strong>}{workspace.checkpointFailed && phase === 'save_drain'
+            ? `Billing is paused. Retry to save changes${workspace.manifestRev === null ? '.' : ` since checkpoint #${workspace.manifestRev}.`}`
+            : phaseCopy[phase][1]} {remainingSeconds !== null && <strong>{duration(remainingSeconds)} left</strong>}</p>
           <dl className="compute-facts">
             {!updating && <div><dt>Your balance</dt><dd>{formatCredits(workspace.viewerBalanceCredits)} credits</dd></div>}
             {!updating && workspace.currentSponsor && <div><dt>Current sponsor</dt><dd>{workspace.currentSponsor.name}</dd></div>}
@@ -147,6 +158,7 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
             {!updating && workspace.canSleep && <button className="btn" disabled={busy || updating} onClick={() => open('sleep')}>{workspace.checkpointFailed ? 'Retry save' : 'Sleep workspace'}</button>}
             {!updating && workspace.canHandoff && <button className="btn" disabled={busy || updating} onClick={() => open('handoff')}>Change sponsor</button>}
           </div>
+          {error && <p role="alert">{error}</p>}
           {confirm && !updating && <form className="compute-form" aria-label="Confirm workspace action" onSubmit={(event) => {
             event.preventDefault();
             if (confirm === 'wake') void apply({ action: 'wake', capCredits: Number(cap) });
@@ -157,7 +169,7 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
           }}>
             <h3>{confirm === 'wake' ? 'Set a spending limit' : confirm === 'handoff' ? 'Hand off sponsorship' : 'Save and sleep'}</h3>
             {confirm === 'wake' && <p>You sponsor this session. We reserve the spend cap from your balance. Startup is free and billing begins once your tools are usable.</p>}
-            {confirm === 'sleep' && <p>Billing stops when saving begins. Open windows may close when the workspace sleeps.</p>}
+            {confirm === 'sleep' && <p>{workspace.checkpointFailed ? 'Billing stays paused while you retry. Open windows may close when the workspace sleeps.' : 'Billing stops when saving begins. Open windows may close when the workspace sleeps.'}</p>}
             {confirm === 'handoff' && <>
               <p>The current sponsor pays through the handoff. The new sponsor pays for ready time afterward.</p>
               <fieldset className="compute-sponsors">
@@ -182,7 +194,6 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
               <button className="btn" type="button" disabled={busy} onClick={() => setConfirm(null)}>Cancel</button>
             </div>
             {revisionChanged && <p role="status">The session changed. Cancel and reopen this action to review the current terms.</p>}
-            {error && <p role="alert">{error}</p>}
           </form>}
           {workspace.receipt && <div className="compute-receipt">
             <h3>Session receipt</h3>
