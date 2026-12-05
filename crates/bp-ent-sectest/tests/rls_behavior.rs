@@ -226,3 +226,119 @@ async fn audit_log_is_append_only_for_the_app_role() {
     db.close().await;
     assert_eq!(action, "test.event");
 }
+
+/// `microvm_hosts` is strictly operator/scheduler-only: `bp_app` must be
+/// denied SELECT, INSERT, UPDATE, and DELETE even with a tenant set.
+#[tokio::test]
+async fn app_role_cannot_access_microvm_hosts() {
+    let Some(db) = SecDb::new().await else { return };
+    let a = db.make_tenant("acme").await;
+    let host_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO microvm_hosts (id, aws_instance_id, az, instance_type, arch, total_ram_mib, max_vms)
+         VALUES ($1, 'i-0abc1234567890def', 'us-east-2a', 'r8i.large', 'x86_64', 16384, 50)",
+    )
+    .bind(host_id)
+    .execute(&db.admin)
+    .await
+    .unwrap();
+
+    let mut c = db.app_conn().await;
+    for sql in [
+        "SELECT * FROM microvm_hosts",
+        "INSERT INTO microvm_hosts (id, aws_instance_id, az, instance_type, arch, total_ram_mib, max_vms) VALUES (gen_random_uuid(), 'i-0evil', 'us-east-2a', 'r8i.large', 'x86_64', 16384, 50)",
+        "UPDATE microvm_hosts SET state = 'draining'",
+        "DELETE FROM microvm_hosts",
+    ] {
+        let mut tx = begin_as(&mut c, a).await;
+        let res = tx.execute(sql).await;
+        assert!(res.is_err(), "bp_app must be denied on microvm_hosts: {sql}");
+        tx.rollback().await.unwrap();
+    }
+    c.close().await.ok();
+    db.close().await;
+}
+
+/// Tenant A cannot read or mutate Tenant B's workspace credit ledger,
+/// readiness attempts/receipts, or settlement outbox rows.
+#[tokio::test]
+async fn workspace_credit_ledger_tables_isolate_tenants() {
+    let Some(db) = SecDb::new().await else { return };
+    let a = db.make_tenant("acme").await;
+    let b = db.make_tenant("globex").await;
+    let vm_b = Uuid::new_v4();
+    let transition_b = Uuid::new_v4();
+    let nonce_b = Uuid::new_v4();
+    let receipt_b = Uuid::new_v4();
+    let outbox_b = Uuid::new_v4();
+
+    sqlx::query("INSERT INTO boat_vms (id, tenant_id, name, vm_tier, arch) VALUES ($1, $2, 'globex-ws', 'cloud_workspace', 'x86_64')")
+        .bind(vm_b)
+        .bind(b)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO workspace_meter_intervals
+           (tenant_id, vm_id, generation, transition_id, sponsor_tenant_id, kind, rate_microcredits_per_sec, cursor_start_sec, cursor_end_sec)
+         VALUES ($1, $2, 1, $3, $1, 'paid', 11111, 0, 600)",
+    )
+    .bind(b)
+    .bind(vm_b)
+    .bind(transition_b)
+    .execute(&db.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workspace_readiness_attempts (tenant_id, vm_id, generation, attempt_nonce, expected_manifest_rev)
+         VALUES ($1, $2, 1, $3, 1)",
+    )
+    .bind(b)
+    .bind(vm_b)
+    .bind(nonce_b)
+    .execute(&db.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workspace_readiness_receipts
+           (tenant_id, vm_id, generation, receipt_id, attempt_nonce, expected_manifest_rev, tool_name, tool_ready_ok, cert_serial)
+         VALUES ($1, $2, 1, $3, $4, 1, 'kicad', true, '0123456789abcdef')",
+    )
+    .bind(b)
+    .bind(vm_b)
+    .bind(receipt_b)
+    .bind(nonce_b)
+    .execute(&db.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workspace_settlement_outbox
+           (id, tenant_id, vm_id, generation, transition_id, sponsor_tenant_id, idempotency_key, ready_seconds, microcredits_charged)
+         VALUES ($1, $2, $3, 1, $4, $2, 'ws_settle_globex_test_0001', 600, 6666600)",
+    )
+    .bind(outbox_b)
+    .bind(b)
+    .bind(vm_b)
+    .bind(transition_b)
+    .execute(&db.admin)
+    .await
+    .unwrap();
+
+    let mut c = db.app_conn().await;
+    let mut tx = begin_as(&mut c, a).await;
+    for table in [
+        "workspace_meter_intervals",
+        "workspace_readiness_attempts",
+        "workspace_readiness_receipts",
+        "workspace_settlement_outbox",
+    ] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "tenant A must see 0 rows in {table}");
+    }
+    tx.commit().await.unwrap();
+    c.close().await.ok();
+    db.close().await;
+}

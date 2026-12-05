@@ -13,6 +13,7 @@
 
 pub mod bridge;
 pub mod ca;
+pub mod credit_ledger;
 pub mod desktop_link;
 pub mod ec2_provisioner;
 pub mod guard;
@@ -28,6 +29,16 @@ pub mod vm_secrets;
 
 pub use ca::{
     BoatCa, IssuedDeviceCert, SignedDeviceCert, VerifiedBoatIdentity, MAX_DEVICE_CERT_TTL_SECS,
+};
+pub use credit_ledger::{
+    microcredits_to_credit_hundredths, settlement_idempotency_key, AcceptedReadinessReceipt,
+    CreditSettlementSink, GenerationBillingSnapshot, InMemoryCreditLedger,
+    InMemoryCreditSettlementSink, IntervalKind, MeterInterval, ReadinessAttempt,
+    ReadinessReceiptSubmission, SaveDrainOutcome, SettlementOutboxEntry, SettlementStatus,
+    SponsorHandoffOutcome, SponsorHandoffRequest, WorkspaceCreditLedger, FREE_IDLE_GRACE_SECS,
+    FREE_SAVE_DRAIN_BUDGET_SECS, INCLUDED_S3_STORAGE_GB, MICROCREDITS_PER_CREDIT,
+    S3_OVERAGE_CREDITS_PER_GB_MO, STANDARD_WORKSPACE_CREDITS_PER_HOUR,
+    STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
 };
 pub use ec2_provisioner::{
     provisioner_from_env, render_vm_cloud_init, render_vm_cloud_init_named, vm_hostname, Ec2Config, Ec2Transport, Ec2VmProvisioner,

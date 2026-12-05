@@ -10,6 +10,8 @@ use sqlx::Row;
 const NO_TENANT_COLUMN: &[&str] = &[
     // The tenant row itself: isolated on `id = bp_tenant()`.
     "tenants",
+    // Operator/scheduler-only Firecracker host inventory; zero `bp_app` access.
+    "microvm_hosts",
 ];
 
 /// Policies allowed to not reference the current tenant. Keep this list short
@@ -31,6 +33,11 @@ const OWNER_ONLY_POLICIES: &[(&str, &str)] = &[
     // Closed workspaces waiting for `bp_purge_deleted_tenants` (operator).
     ("deleted_tenants", "purge_read"),
     ("deleted_tenants", "purge_delete"),
+    // Firecracker host inventory (operator / `bp_scheduler` only; zero `bp_app` access).
+    ("microvm_hosts", "scheduler_select"),
+    ("microvm_hosts", "scheduler_insert"),
+    ("microvm_hosts", "scheduler_update"),
+    ("microvm_hosts", "scheduler_delete"),
 ];
 
 fn mentions_tenant(expr: &str) -> bool {
@@ -123,14 +130,22 @@ async fn every_policy_is_bound_to_the_current_tenant() {
         if OWNER_ONLY_POLICIES.contains(&(table.as_str(), policy.as_str())) {
             let privilege = match cmd.as_str() {
                 "r" => "SELECT",
+                "a" => "INSERT",
+                "w" => "UPDATE",
                 "d" => "DELETE",
                 _ => {
-                    bad.push(format!("{table}.{policy}: owner-only policy must be FOR SELECT or DELETE, is '{cmd}'"));
+                    bad.push(format!("{table}.{policy}: owner-only policy must be FOR SELECT/INSERT/UPDATE/DELETE, is '{cmd}'"));
                     continue;
                 }
             };
-            if using.as_deref() != Some("(CURRENT_USER <> 'bp_app'::name)") {
+            let want = Some("(CURRENT_USER <> 'bp_app'::name)");
+            let reads = matches!(cmd.as_str(), "r" | "w" | "d");
+            let writes = matches!(cmd.as_str(), "a" | "w");
+            if reads && using.as_deref() != want {
                 bad.push(format!("{table}.{policy}: owner-only policy must exclude bp_app, USING is {using:?}"));
+            }
+            if writes && check.as_deref() != want {
+                bad.push(format!("{table}.{policy}: owner-only policy must exclude bp_app, WITH CHECK is {check:?}"));
             }
             let app_may: bool = sqlx::query_scalar("SELECT has_table_privilege('bp_app', $1, $2)")
                 .bind(format!("public.{table}"))
@@ -258,4 +273,39 @@ async fn foreign_keys_between_tenant_tables_include_tenant_id() {
         .collect();
     db.close().await;
     assert!(bad.is_empty(), "foreign keys that can cross tenants (make them (tenant_id, id)):\n{}", bad.join("\n"));
+}
+
+#[tokio::test]
+async fn scheduler_role_is_unprivileged_and_microvm_hosts_blocks_app() {
+    let Some(db) = SecDb::new().await else { return };
+    let r = sqlx::query(
+        "SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolreplication
+           FROM pg_roles WHERE rolname = 'bp_scheduler'",
+    )
+    .fetch_one(&db.admin)
+    .await
+    .expect("bp_scheduler role exists after 0207 migration");
+    let flags: Vec<bool> = (0..5).map(|i| r.get::<bool, _>(i)).collect();
+    assert_eq!(
+        flags,
+        vec![false; 5],
+        "bp_scheduler must have no super/bypassrls/createdb/createrole/replication"
+    );
+
+    for priv_name in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
+        let app_may: bool = sqlx::query_scalar("SELECT has_table_privilege('bp_app', 'public.microvm_hosts', $1)")
+            .bind(priv_name)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert!(!app_may, "bp_app must have zero {priv_name} privilege on microvm_hosts");
+
+        let sched_may: bool = sqlx::query_scalar("SELECT has_table_privilege('bp_scheduler', 'public.microvm_hosts', $1)")
+            .bind(priv_name)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert!(sched_may, "bp_scheduler must hold {priv_name} on microvm_hosts");
+    }
+    db.close().await;
 }
