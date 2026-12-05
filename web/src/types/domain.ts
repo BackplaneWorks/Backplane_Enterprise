@@ -24,7 +24,9 @@ export type Permission =
   | 'AuditRead'
   | 'SecretsRead'
   | 'SecretsManage'
-  | 'BotsManage';
+  | 'BotsManage'
+  | 'BotsOperate'
+  | 'BotsGrant';
 
 export type NavTab = 'overview' | 'codev' | 'librarian' | 'purchasing' | 'workspace' | 'admin';
 
@@ -278,7 +280,10 @@ export type ApprovalGateKind =
   | 'modify_released_board'
   | 'enable_external_mcp'
   | 'approve_skill_scripts'
-  | 'spend_over_budget';
+  | 'spend_over_budget'
+  | 'bot_action'
+  | 'bot_migrate'
+  | 'bot_secret_access';
 
 export interface ApprovalGate {
   id: string;
@@ -296,17 +301,26 @@ export interface ApprovalGatesResponse {
   ttlHours: number;
 }
 
+export type ApprovalGrantScope = 'once' | 'until_time' | 'this_project';
+
+export interface CreatedApprovalGrant {
+  id: string;
+  expiresAt: string | null;
+  untilRevoked: boolean;
+}
+
 export interface PendingApproval {
   id: string;
   gateKind: ApprovalGateKind;
   subject?: string;
   summary: string | Record<string, unknown>;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'expired';
   requestedByEmail: string;
   requestedVia?: string;
   canDecide?: boolean;
   createdAt: string;
   expiresAt?: string;
+  grant?: CreatedApprovalGrant | null;
 }
 
 export interface AuditEntry {

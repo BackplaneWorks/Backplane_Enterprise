@@ -279,14 +279,18 @@ export const api = {
     approvalId: string,
     decision: 'approved' | 'rejected',
     reason?: string,
-  ) =>
-    apiRequest<PendingApproval>(
+    scope?: 'once' | 'until_time' | 'this_project',
+    until?: string,
+  ) => {
+    const body: Record<string, unknown> = { decision };
+    if (reason) body.reason = reason;
+    if (scope && scope !== 'once') body.scope = scope;
+    if (until) body.until = until;
+    return apiRequest<PendingApproval>(
       `/v1/admin/approvals/${encodeURIComponent(approvalId)}/decide`,
-      {
-        method: 'POST',
-        body: reason ? { decision, reason } : { decision },
-      },
-    ),
+      { method: 'POST', body },
+    );
+  },
   listAuditLogs: () => apiRequest<AuditEntry[]>('/v1/admin/audit'),
   verifyAuditChain: () =>
     apiRequest<AuditVerifyResponse>('/v1/admin/audit/verify'),

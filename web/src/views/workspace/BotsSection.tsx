@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { BOT_TOOLS, type BotDraft, type OrgBot } from '../../api/workspace';
+import { BOT_TOOLS, type BotDraft, type BotGrant, type OrgBot } from '../../api/workspace';
 import { Empty, Panel, Status, Tag, type Tone } from '../../components/ui';
 import { useSession } from '../../context/SessionContext';
 import { fmtTime } from '../../lib/format';
@@ -44,11 +44,20 @@ function botState(bot: OrgBot): { tone: Tone; label: string } {
   return { tone: 'ok', label: 'active' };
 }
 
+export function grantStatus(grant: BotGrant): 'active' | 'expired' | 'revoked' {
+  if (grant.revokedAt) return 'revoked';
+  if (grant.expiresAt && Number.isFinite(Date.parse(grant.expiresAt)) && Date.parse(grant.expiresAt) <= Date.now()) {
+    return 'expired';
+  }
+  return 'active';
+}
+
 /** Workspace → Bots: agents the org publishes to its members. */
 export const BotsSection: React.FC = () => {
   const { principal, llmPolicy, notify, recordAudit, navigate } = useSession();
   const ws = useWorkspaceApi();
   const canManage = hasPermission(principal, 'BotsManage');
+  const canGrant = hasPermission(principal, 'BotsGrant');
   const seesApprovals = hasPermission(principal, 'AdminManage');
 
   const bots = useLoad(() => ws.listBots(), 'Could not load the shared bots');
@@ -66,6 +75,52 @@ export const BotsSection: React.FC = () => {
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState<string | null>(null);
+  const [grantsOpen, setGrantsOpen] = useState<string | null>(null);
+  const [grantsByBot, setGrantsByBot] = useState<Record<string, BotGrant[]>>({});
+  const [grantsLoading, setGrantsLoading] = useState<string | null>(null);
+  const [grantsError, setGrantsError] = useState<Record<string, string | null>>({});
+  const [revokingGrant, setRevokingGrant] = useState<string | null>(null);
+
+  const loadGrants = async (botId: string) => {
+    setGrantsLoading(botId);
+    setGrantsError((prev) => ({ ...prev, [botId]: null }));
+    try {
+      const rows = await ws.listBotGrants(botId);
+      setGrantsByBot((prev) => ({ ...prev, [botId]: rows }));
+    } catch (err) {
+      setGrantsError((prev) => ({ ...prev, [botId]: errText(err, 'Could not load grants') }));
+    } finally {
+      setGrantsLoading((cur) => (cur === botId ? null : cur));
+    }
+  };
+
+  const toggleGrants = (botId: string) => {
+    if (grantsOpen === botId) {
+      setGrantsOpen(null);
+      return;
+    }
+    setGrantsOpen(botId);
+    void loadGrants(botId);
+  };
+
+  const handleRevokeGrant = async (bot: OrgBot, grant: BotGrant) => {
+    setRevokingGrant(grant.id);
+    try {
+      await ws.revokeBotGrant(bot.id, grant.id);
+      setGrantsByBot((prev) => ({
+        ...prev,
+        [bot.id]: (prev[bot.id] ?? []).map((g) =>
+          g.id === grant.id ? { ...g, revokedAt: new Date().toISOString() } : g,
+        ),
+      }));
+      recordAudit('bot.grant.revoked', `${bot.handle}:${grant.capability}`);
+      notify('success', `Revoked ${grant.capability} on ${grant.resourceRef.name} for ${bot.name}.`);
+    } catch (err) {
+      notify('error', errText(err, 'Could not revoke the grant'));
+    } finally {
+      setRevokingGrant(null);
+    }
+  };
 
   const patch = (p: Partial<BotDraft>) => setDraft((d) => ({ ...d, ...p }));
 
@@ -394,12 +449,15 @@ export const BotsSection: React.FC = () => {
                 <th>Tools</th>
                 <th>Available to</th>
                 <th>State</th>
-                {canManage && <th className="shrink" aria-label="Actions" />}
+                <th className="shrink" aria-label="Actions" />
               </tr>
             </thead>
             <tbody>
               {list.map((bot) => {
                 const state = botState(bot);
+                const showingGrants = grantsOpen === bot.id;
+                const botGrants = grantsByBot[bot.id];
+                const activeGrantCount = botGrants?.filter((g) => grantStatus(g) === 'active').length;
                 return (
                   <React.Fragment key={bot.id}>
                     <tr className={bot.status === 'disabled' ? 'off' : undefined}>
@@ -446,42 +504,111 @@ export const BotsSection: React.FC = () => {
                           rev {bot.revision} · {fmtTime(bot.updatedAt)}
                         </div>
                       </td>
-                      {canManage && (
-                        <td className="shrink">
-                          {confirming === bot.id ? (
-                            <div className="row tight nowrap">
-                              <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleDelete(bot)}>
-                                Remove for everyone
-                              </button>
-                              <button type="button" className="btn btn-sm" onClick={() => setConfirming(null)}>
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="row tight nowrap">
-                              <button type="button" className="btn btn-sm" onClick={() => void openEdit(bot)}>
-                                Edit
-                              </button>
-                              {bot.status === 'pending_approval' ? (
-                                <button type="button" className="btn btn-sm" onClick={() => void handleCheckApproval(bot)}>
-                                  Check approval
+                      <td className="shrink">
+                        {canManage && confirming === bot.id ? (
+                          <div className="row tight nowrap">
+                            <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleDelete(bot)}>
+                              Remove for everyone
+                            </button>
+                            <button type="button" className="btn btn-sm" onClick={() => setConfirming(null)}>
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="row tight nowrap">
+                            <button
+                              type="button"
+                              className={showingGrants ? 'btn btn-primary btn-sm' : 'btn btn-sm'}
+                              aria-expanded={showingGrants}
+                              onClick={() => toggleGrants(bot.id)}
+                            >
+                              Grants{activeGrantCount !== undefined ? ` (${activeGrantCount})` : ''}
+                            </button>
+                            {canManage && (
+                              <>
+                                <button type="button" className="btn btn-sm" onClick={() => void openEdit(bot)}>
+                                  Edit
                                 </button>
-                              ) : (
-                                <button type="button" className="btn btn-sm" onClick={() => void handleToggle(bot)}>
-                                  {bot.status === 'disabled' ? 'Activate' : 'Disable'}
+                                {bot.status === 'pending_approval' ? (
+                                  <button type="button" className="btn btn-sm" onClick={() => void handleCheckApproval(bot)}>
+                                    Check approval
+                                  </button>
+                                ) : (
+                                  <button type="button" className="btn btn-sm" onClick={() => void handleToggle(bot)}>
+                                    {bot.status === 'disabled' ? 'Activate' : 'Disable'}
+                                  </button>
+                                )}
+                                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirming(bot.id)}>
+                                  Remove
                                 </button>
-                              )}
-                              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirming(bot.id)}>
-                                Remove
-                              </button>
-                            </div>
-                          )}
-                        </td>
-                      )}
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </td>
                     </tr>
+                    {showingGrants && (
+                      <tr className="ws-detail">
+                        <td colSpan={6}>
+                          <div className="stack sm-gap">
+                            <div className="between">
+                              <strong className="sm">Capability grants for {bot.name}</strong>
+                              <button type="button" className="btn btn-ghost btn-sm" onClick={() => void loadGrants(bot.id)}>
+                                Refresh
+                              </button>
+                            </div>
+                            {grantsLoading === bot.id && !botGrants ? (
+                              <div className="dim sm">Loading grants…</div>
+                            ) : grantsError[bot.id] ? (
+                              <LoadError text={grantsError[bot.id] as string} onRetry={() => void loadGrants(bot.id)} />
+                            ) : !botGrants || botGrants.length === 0 ? (
+                              <div className="dim sm">No grants recorded for this bot.</div>
+                            ) : (
+                              <div className="stack sm-gap">
+                                {botGrants.map((grant) => {
+                                  const status = grantStatus(grant);
+                                  const inactive = status !== 'active';
+                                  const statusTone: Tone = status === 'active' ? 'ok' : 'idle';
+                                  return (
+                                    <div key={grant.id} className={inactive ? 'item off' : 'item'}>
+                                      <div className="between">
+                                        <div className="row tight">
+                                          <span className="mono cell-main">{grant.capability}</span>
+                                          <span className="dim">on</span>
+                                          <strong>{grant.resourceRef.name}</strong>
+                                          <Tag tone={grant.effect === 'deny' ? 'bad' : 'accent'}>{grant.effect}</Tag>
+                                          <Tag tone={statusTone}>{status}</Tag>
+                                        </div>
+                                        {status === 'active' && canGrant && (
+                                          <button
+                                            type="button"
+                                            className="btn btn-danger btn-sm"
+                                            disabled={revokingGrant === grant.id}
+                                            onClick={() => void handleRevokeGrant(bot, grant)}
+                                          >
+                                            {revokingGrant === grant.id ? 'Revoking…' : 'Revoke'}
+                                          </button>
+                                        )}
+                                      </div>
+                                      <div className="item-meta break">
+                                        Granted by {grant.grantedBy.name ?? 'a removed member'} ·{' '}
+                                        {grant.untilRevoked || !grant.expiresAt
+                                          ? 'Until revoked'
+                                          : `Expires ${fmtTime(grant.expiresAt)}`}
+                                        {grant.revokedAt ? ` · Revoked ${fmtTime(grant.revokedAt)}` : ''}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
                     {(bot.policyBlocked || bot.status === 'pending_approval') && (
                       <tr className="ws-detail">
-                        <td colSpan={canManage ? 6 : 5}>
+                        <td colSpan={6}>
                           {bot.policyBlocked ? (
                             <div className="note error">
                               Hidden from members: {bot.policyBlocked}.

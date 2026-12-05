@@ -5,6 +5,7 @@ import { ApiError } from '../api/client';
 import type {
   AccessToken,
   BotDraft,
+  BotGrant,
   HubConfig,
   McpServer,
   McpServerDraft,
@@ -513,6 +514,90 @@ const vmCredentials = new Map<string, VmCredential[]>([
   ],
 ]);
 
+// Seeded grants per bot so Workspace -> Bots shows active, until-revoked, expired, and revoked grants.
+const botGrants = new Map<string, BotGrant[]>([
+  [
+    state.bots[0].id,
+    [
+      {
+        id: 'gr-dfm-01',
+        botId: state.bots[0].id,
+        capability: 'boards:drc',
+        resourceKind: 'project',
+        resource: 'proj-psu',
+        resourceRef: { kind: 'project', id: 'proj-psu', name: 'acme/psu' },
+        effect: 'allow',
+        grantedBy: { id: 'usr-1', name: 'Maya Chen' },
+        createdAt: '2026-11-23T14:00:00Z',
+        expiresAt: '2027-01-15T14:00:00Z',
+        untilRevoked: false,
+        revokedAt: null,
+      },
+      {
+        id: 'gr-dfm-02',
+        botId: state.bots[0].id,
+        capability: 'boards:comment',
+        resourceKind: 'project',
+        resource: 'proj-fc',
+        resourceRef: { kind: 'project', id: 'proj-fc', name: 'acme/flight-ctrl' },
+        effect: 'allow',
+        grantedBy: { id: 'usr-2', name: 'Liam Ortiz' },
+        createdAt: '2026-11-18T10:30:00Z',
+        expiresAt: null,
+        untilRevoked: true,
+        revokedAt: null,
+      },
+      {
+        id: 'gr-dfm-03',
+        botId: state.bots[0].id,
+        capability: 'bot:migrate',
+        resourceKind: 'machine',
+        resource: 'mach-cloud-west',
+        resourceRef: { kind: 'machine', id: 'mach-cloud-west', name: 'Cloud Hub West' },
+        effect: 'allow',
+        grantedBy: { id: 'usr-1', name: 'Maya Chen' },
+        createdAt: '2026-11-01T08:00:00Z',
+        expiresAt: '2026-11-08T08:00:00Z',
+        untilRevoked: false,
+        revokedAt: null,
+      },
+      {
+        id: 'gr-dfm-04',
+        botId: state.bots[0].id,
+        capability: 'secrets:read',
+        resourceKind: 'secret',
+        resource: 'sec-fab',
+        resourceRef: { kind: 'secret', id: 'sec-fab', name: 'fab-api-key' },
+        effect: 'allow',
+        grantedBy: { id: 'usr-former', name: null },
+        createdAt: '2026-10-15T12:00:00Z',
+        expiresAt: null,
+        untilRevoked: true,
+        revokedAt: '2026-11-10T09:45:00Z',
+      },
+    ],
+  ],
+  [
+    state.bots[1].id,
+    [
+      {
+        id: 'gr-bom-01',
+        botId: state.bots[1].id,
+        capability: 'secrets:read',
+        resourceKind: 'secret',
+        resource: 'sec-dist',
+        resourceRef: { kind: 'secret', id: 'sec-dist', name: 'distributor-api-key' },
+        effect: 'allow',
+        grantedBy: { id: 'usr-4', name: 'Noah Brooks' },
+        createdAt: '2026-11-22T11:00:00Z',
+        expiresAt: '2027-01-20T11:00:00Z',
+        untilRevoked: false,
+        revokedAt: null,
+      },
+    ],
+  ],
+]);
+
 export const sandboxWorkspaceApi: WorkspaceApi = {
   // Settings sync
   settingsStatus: async () => ({
@@ -680,6 +765,17 @@ export const sandboxWorkspaceApi: WorkspaceApi = {
     const bot = find(state.bots, id);
     bot.status = 'disabled';
     return clone(bot);
+  },
+  listBotGrants: async (botId) => {
+    find(state.bots, botId);
+    return clone(botGrants.get(botId) ?? []);
+  },
+  revokeBotGrant: async (botId, grantId) => {
+    find(state.bots, botId);
+    const grants = botGrants.get(botId) ?? [];
+    const grant = grants.find((g) => g.id === grantId);
+    if (!grant) throw new ApiError(404, 'not_found', 'not found');
+    grant.revokedAt = now();
   },
 
   // Personal access tokens

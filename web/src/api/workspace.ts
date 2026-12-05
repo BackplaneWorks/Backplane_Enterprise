@@ -95,6 +95,21 @@ export interface RevealedSecret {
 
 export type BotStatus = 'active' | 'disabled' | 'pending_approval';
 
+export interface BotGrant {
+  id: string;
+  botId: string;
+  capability: string;
+  resourceKind: string;
+  resource: string;
+  resourceRef: { kind: string; id: string; name: string };
+  effect: 'allow' | 'deny' | 'approve';
+  grantedBy: { id: string; name: string | null };
+  createdAt: string;
+  expiresAt: string | null;
+  untilRevoked: boolean;
+  revokedAt: string | null;
+}
+
 export interface OrgBot {
   id: string;
   handle: string;
@@ -421,6 +436,9 @@ export const workspaceApi = {
   deleteBot: (id: string) => apiRequest<void>(`/v1/bots/${enc(id)}`, { method: 'DELETE' }),
   activateBot: (id: string) => apiRequest<OrgBot>(`/v1/bots/${enc(id)}/activate`, { method: 'POST' }),
   disableBot: (id: string) => apiRequest<OrgBot>(`/v1/bots/${enc(id)}/disable`, { method: 'POST' }),
+  listBotGrants: (botId: string) => apiRequest<BotGrant[]>(`/v1/bots/${enc(botId)}/grants`),
+  revokeBotGrant: (botId: string, grantId: string) =>
+    apiRequest<void>(`/v1/bots/${enc(botId)}/grants/${enc(grantId)}`, { method: 'DELETE' }),
 
   // Personal access tokens
   listTokens: () => apiRequest<AccessToken[]>('/v1/me/tokens'),

@@ -5,7 +5,15 @@ import { Empty, Panel, Tag } from '../../components/ui';
 import { useSession } from '../../context/SessionContext';
 import { fmtTime, usd } from '../../lib/format';
 import { roleLabel } from '../../lib/rbac';
-import type { ApprovalGate, ApprovalGatesResponse, PendingApproval, Role } from '../../types/domain';
+import type {
+  ApprovalGate,
+  ApprovalGateKind,
+  ApprovalGatesResponse,
+  ApprovalGrantScope,
+  CreatedApprovalGrant,
+  PendingApproval,
+  Role,
+} from '../../types/domain';
 
 // What each gate guards, in words. The ids are the API's.
 const GATE: Record<string, { title: string; guards: string; threshold?: string }> = {
@@ -15,7 +23,18 @@ const GATE: Record<string, { title: string; guards: string; threshold?: string }
   enable_external_mcp: { title: 'Connect an external MCP server', guards: 'Giving an agent a tool server outside the organization' },
   approve_skill_scripts: { title: 'Enable a skill with scripts', guards: 'Enabling a custom skill that runs scripts, hooks, or shell commands' },
   spend_over_budget: { title: 'Spend over the LLM budget', guards: 'Agent spend beyond the monthly LLM budget', threshold: 'Only spend over' },
+  bot_action: { title: 'Run a bot action', guards: 'Running a guarded tool or action from a bot' },
+  bot_migrate: { title: 'Move a bot to another machine', guards: 'Transferring a bot and its custody to another machine' },
+  bot_secret_access: { title: 'Give a bot a vault secret', guards: 'Allowing a bot to read an organization vault secret' },
 };
+
+const BOT_GATES = new Set<ApprovalGateKind>(['bot_action', 'bot_migrate', 'bot_secret_access']);
+
+const UNTIL_PRESETS: Array<{ hours: number; label: string }> = [
+  { hours: 24, label: '24 hours' },
+  { hours: 24 * 7, label: '7 days' },
+  { hours: 24 * 30, label: '30 days' },
+];
 
 export const gateTitle = (kind: string) => GATE[kind]?.title ?? kind.replace(/_/g, ' ');
 
@@ -24,19 +43,83 @@ const APPROVER_ROLES: Role[] = ['org_admin', 'engineer', 'librarian', 'purchasin
 
 const message = (err: unknown, fallback: string) => (err instanceof Error ? err.message : fallback);
 
+function namedField(value: unknown): string | null {
+  if (typeof value === 'string') return value.trim() || null;
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    for (const k of ['name', 'displayName', 'label', 'handle', 'email', 'id']) {
+      if (typeof obj[k] === 'string' && (obj[k] as string).trim()) return (obj[k] as string).trim();
+    }
+  }
+  return null;
+}
+
+export interface BotApprovalView {
+  botName: string;
+  onBehalfOf: string | null;
+  machineName: string | null;
+  project: string | null;
+  action: string;
+  capability: string | null;
+  whatChanges: string | null;
+  offeredScopes: ApprovalGrantScope[];
+}
+
+export function parseBotApproval(item: PendingApproval): BotApprovalView | null {
+  if (!BOT_GATES.has(item.gateKind)) return null;
+  if (!item.summary || typeof item.summary !== 'object') return null;
+  const s = item.summary as Record<string, unknown>;
+  const botName = namedField(s.bot) ?? namedField(s.botName) ?? 'A bot';
+  const onBehalfOf = namedField(s.onBehalfOf) ?? namedField(s.onBehalfOfName);
+  const machineName = namedField(s.machine) ?? namedField(s.machineName);
+  const project = namedField(s.project);
+  const capability = typeof s.capability === 'string' && s.capability.trim() ? s.capability.trim() : null;
+  const action =
+    (typeof s.action === 'string' && s.action.trim()) ||
+    capability ||
+    (item.gateKind === 'bot_migrate'
+      ? 'move to another machine'
+      : item.gateKind === 'bot_secret_access'
+        ? 'read a vault secret'
+        : 'run an action');
+  const whatChanges = typeof s.whatChanges === 'string' && s.whatChanges.trim() ? s.whatChanges.trim() : null;
+  const rawScopes = Array.isArray(s.offeredScopes) ? s.offeredScopes : [];
+  const validScopes: ApprovalGrantScope[] = rawScopes.filter(
+    (v): v is ApprovalGrantScope => v === 'once' || v === 'until_time' || v === 'this_project',
+  );
+  const offeredScopes: ApprovalGrantScope[] =
+    validScopes.length > 0 ? validScopes : ['once', 'until_time', 'this_project'];
+  return { botName, onBehalfOf, machineName, project, action, capability, whatChanges, offeredScopes };
+}
+
+export function grantStatusLine(grant: CreatedApprovalGrant): string {
+  if (grant.untilRevoked) return 'Allowed for this project until revoked';
+  if (grant.expiresAt) return `Allowed until ${fmtTime(grant.expiresAt)}`;
+  return 'Allowed once';
+}
+
 /** A request's summary is whatever the gate recorded: show it as labelled facts, not as JSON. */
 function summaryFacts(summary: PendingApproval['summary']): Array<[string, string]> {
   if (typeof summary === 'string') return summary ? [['', summary]] : [];
   if (!summary || typeof summary !== 'object') return [];
-  return Object.entries(summary).map(([key, value]) => {
-    const label = key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').toLowerCase();
-    let text: string;
-    if (Array.isArray(value)) text = value.map((v) => (typeof v === 'object' ? JSON.stringify(v) : String(v))).join(', ');
-    else if (value !== null && typeof value === 'object') text = JSON.stringify(value);
-    else if (/cents$/i.test(key) && typeof value === 'number') text = usd(value / 100);
-    else text = String(value);
-    return [/cents$/i.test(key) ? label.replace(/ ?cents$/, '') : label, text];
-  });
+  const hidden = new Set(['gateKind', 'offeredScopes']);
+  return Object.entries(summary)
+    .filter(([key]) => !hidden.has(key))
+    .map(([key, value]) => {
+      const label = key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').toLowerCase();
+      let text: string;
+      if (Array.isArray(value)) {
+        text = value.map((v) => namedField(v) ?? String(v)).join(', ');
+      } else if (value !== null && typeof value === 'object') {
+        text = namedField(value) ?? '';
+      } else if (/cents$/i.test(key) && typeof value === 'number') {
+        text = usd(value / 100);
+      } else {
+        text = String(value ?? '');
+      }
+      return [/cents$/i.test(key) ? label.replace(/ ?cents$/, '') : label, text] as [string, string];
+    })
+    .filter(([, text]) => text.length > 0);
 }
 
 /**
@@ -48,14 +131,43 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
   const [rejecting, setRejecting] = useState<string | null>(null);
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
+  const [scopeById, setScopeById] = useState<Record<string, ApprovalGrantScope>>({});
+  const [hoursById, setHoursById] = useState<Record<string, number>>({});
 
   const pendingCount = pendingApprovals.filter((a) => a.status === 'pending').length;
 
-  const decide = async (item: PendingApproval, decision: 'approved' | 'rejected', why?: string) => {
+  const decide = async (
+    item: PendingApproval,
+    decision: 'approved' | 'rejected',
+    why?: string,
+    scope?: ApprovalGrantScope,
+    until?: string,
+  ) => {
     setBusy(item.id);
     try {
-      const updated = sandboxMode ? null : await api.decideApproval(item.id, decision, why || undefined);
-      setPendingApprovals((prev) => prev.map((a) => (a.id === item.id ? { ...a, ...(updated ?? {}), status: decision } : a)));
+      const updated = sandboxMode
+        ? null
+        : await api.decideApproval(item.id, decision, why || undefined, scope, until);
+      const sandboxGrant: CreatedApprovalGrant | null | undefined =
+        sandboxMode && decision === 'approved' && scope && scope !== 'once'
+          ? {
+              id: `gr-${item.id}`,
+              expiresAt: scope === 'until_time' ? (until ?? null) : null,
+              untilRevoked: scope === 'this_project',
+            }
+          : undefined;
+      setPendingApprovals((prev) =>
+        prev.map((a) =>
+          a.id === item.id
+            ? {
+                ...a,
+                ...(updated ?? {}),
+                status: decision,
+                ...(sandboxGrant !== undefined ? { grant: sandboxGrant } : {}),
+              }
+            : a,
+        ),
+      );
       recordAudit(`approval.${decision}`, item.id);
       notify('success', `${gateTitle(item.gateKind)}: request ${decision}.`);
       setRejecting(null);
@@ -77,30 +189,97 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
         </Empty>
       ) : (
         pendingApprovals.map((item) => {
-          const facts = summaryFacts(item.summary);
+          const botReq = parseBotApproval(item);
+          const facts = botReq ? [] : summaryFacts(item.summary);
           const viaAgent = item.requestedVia === 'token' || item.requestedVia === 'device';
+          const selectedScope: ApprovalGrantScope = scopeById[item.id] ?? botReq?.offeredScopes[0] ?? 'once';
+          const selectedHours = hoursById[item.id] ?? 24 * 7;
+          const statusTone =
+            item.status === 'approved'
+              ? 'ok'
+              : item.status === 'rejected'
+                ? 'bad'
+                : item.status === 'expired'
+                  ? 'idle'
+                  : 'warn';
+
+          const handleApprove = () => {
+            if (!botReq) {
+              void decide(item, 'approved');
+              return;
+            }
+            const until =
+              selectedScope === 'until_time'
+                ? new Date(Date.now() + selectedHours * 3_600_000).toISOString()
+                : undefined;
+            void decide(item, 'approved', undefined, selectedScope, until);
+          };
+
           return (
-            <div key={item.id} className="item">
+            <div key={item.id} className={item.status === 'expired' ? 'item off' : 'item'}>
               <div className="item-head">
                 <strong className="cell-main">{gateTitle(item.gateKind)}</strong>
-                <Tag tone={item.status === 'approved' ? 'ok' : item.status === 'rejected' ? 'bad' : 'warn'}>
-                  {item.status}
-                </Tag>
+                <Tag tone={statusTone}>{item.status}</Tag>
               </div>
-              {facts.length > 0 && (
-                <dl className="facts">
-                  {facts.map(([label, text]) => (
-                    <React.Fragment key={label + text}>
-                      {label && <dt>{label}</dt>}
-                      <dd className={label ? 'break' : 'break span'}>{text}</dd>
-                    </React.Fragment>
-                  ))}
-                </dl>
+              {botReq ? (
+                <div className="stack sm-gap">
+                  <div className="prose">
+                    <strong>{botReq.botName}</strong>
+                    {botReq.onBehalfOf ? ` (for ${botReq.onBehalfOf})` : ''} wants to{' '}
+                    <strong>{botReq.action}</strong>
+                    {botReq.machineName ? (
+                      <>
+                        {' '}
+                        on <strong>{botReq.machineName}</strong>
+                      </>
+                    ) : null}
+                    {botReq.project ? (
+                      <>
+                        {' '}
+                        in <strong>{botReq.project}</strong>
+                      </>
+                    ) : null}
+                    .
+                  </div>
+                  {(botReq.whatChanges || botReq.capability) && (
+                    <dl className="facts">
+                      {botReq.whatChanges && (
+                        <>
+                          <dt>what changes</dt>
+                          <dd className="break">{botReq.whatChanges}</dd>
+                        </>
+                      )}
+                      {botReq.capability && (
+                        <>
+                          <dt>capability</dt>
+                          <dd className="mono break">{botReq.capability}</dd>
+                        </>
+                      )}
+                    </dl>
+                  )}
+                </div>
+              ) : (
+                facts.length > 0 && (
+                  <dl className="facts">
+                    {facts.map(([label, text]) => (
+                      <React.Fragment key={label + text}>
+                        {label && <dt>{label}</dt>}
+                        <dd className={label ? 'break' : 'break span'}>{text}</dd>
+                      </React.Fragment>
+                    ))}
+                  </dl>
+                )
+              )}
+              {item.status === 'approved' && item.grant && (
+                <div className="row tight">
+                  <Tag tone="ok">{grantStatusLine(item.grant)}</Tag>
+                </div>
               )}
               <div className="item-meta break">
                 requested by {item.requestedByEmail ?? 'unknown'}
                 {viaAgent ? ' through an agent' : ''} · {fmtTime(item.createdAt)}
                 {item.status === 'pending' && item.expiresAt ? ` · expires ${fmtTime(item.expiresAt)}` : ''}
+                {item.status === 'expired' && item.expiresAt ? ` · expired ${fmtTime(item.expiresAt)}` : ''}
               </div>
               {item.status === 'pending' &&
                 (rejecting === item.id ? (
@@ -128,29 +307,84 @@ export const ApprovalQueue: React.FC<{ title?: string }> = ({ title = 'Approval 
                     </button>
                   </form>
                 ) : (
-                  <div className="item-actions">
-                    <button
-                      type="button"
-                      className="btn btn-success btn-sm"
-                      disabled={item.canDecide === false || busy === item.id}
-                      onClick={() => void decide(item, 'approved')}
-                    >
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-sm"
-                      disabled={item.canDecide === false || busy === item.id}
-                      onClick={() => {
-                        setReason('');
-                        setRejecting(item.id);
-                      }}
-                    >
-                      Reject
-                    </button>
-                    {item.canDecide === false && (
-                      <span className="dim sm">Another approver must decide.</span>
+                  <div className="stack sm-gap">
+                    {botReq && (
+                      <div className="row tight" role="radiogroup" aria-label="Approval scope">
+                        {botReq.offeredScopes.includes('once') && (
+                          <label className="check">
+                            <input
+                              type="radio"
+                              name={`scope-${item.id}`}
+                              checked={selectedScope === 'once'}
+                              onChange={() => setScopeById((prev) => ({ ...prev, [item.id]: 'once' }))}
+                            />
+                            Once
+                          </label>
+                        )}
+                        {botReq.offeredScopes.includes('until_time') && (
+                          <label className="check">
+                            <input
+                              type="radio"
+                              name={`scope-${item.id}`}
+                              checked={selectedScope === 'until_time'}
+                              onChange={() => setScopeById((prev) => ({ ...prev, [item.id]: 'until_time' }))}
+                            />
+                            Until…
+                          </label>
+                        )}
+                        {selectedScope === 'until_time' && (
+                          <select
+                            className="select"
+                            aria-label="Grant duration"
+                            value={selectedHours}
+                            onChange={(e) =>
+                              setHoursById((prev) => ({ ...prev, [item.id]: Number(e.target.value) }))
+                            }
+                          >
+                            {UNTIL_PRESETS.map((p) => (
+                              <option key={p.hours} value={p.hours}>
+                                {p.label}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        {botReq.offeredScopes.includes('this_project') && (
+                          <label className="check">
+                            <input
+                              type="radio"
+                              name={`scope-${item.id}`}
+                              checked={selectedScope === 'this_project'}
+                              onChange={() => setScopeById((prev) => ({ ...prev, [item.id]: 'this_project' }))}
+                            />
+                            This project (until revoked)
+                          </label>
+                        )}
+                      </div>
                     )}
+                    <div className="item-actions">
+                      <button
+                        type="button"
+                        className="btn btn-success btn-sm"
+                        disabled={item.canDecide === false || busy === item.id}
+                        onClick={handleApprove}
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={item.canDecide === false || busy === item.id}
+                        onClick={() => {
+                          setReason('');
+                          setRejecting(item.id);
+                        }}
+                      >
+                        Reject
+                      </button>
+                      {item.canDecide === false && (
+                        <span className="dim sm">Another approver must decide.</span>
+                      )}
+                    </div>
                   </div>
                 ))}
             </div>

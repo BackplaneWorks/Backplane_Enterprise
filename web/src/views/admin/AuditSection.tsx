@@ -10,6 +10,20 @@ const PAGE = 100;
 
 const actorOf = (e: AuditEntry) => e.actorEmail ?? e.actor ?? 'system';
 
+/** Human-readable actor line: bots render `<botName> (for <person>) · <machine>`, never a UUID or token prefix. */
+export function auditActorDisplay(e: AuditEntry): string {
+  if (e.actorKind === 'bot') {
+    const d = e.details && typeof e.details === 'object' ? (e.details as Record<string, unknown>) : null;
+    const str = (k: string) => (d && typeof d[k] === 'string' && (d[k] as string).trim() ? (d[k] as string).trim() : null);
+    const botName = str('botName') ?? str('botHandle') ?? 'Bot';
+    const onBehalfOf = str('onBehalfOfName') ?? str('onBehalfOfEmail');
+    const machine = str('machineName');
+    const head = onBehalfOf ? `${botName} (for ${onBehalfOf})` : botName;
+    return machine ? `${head} · ${machine}` : head;
+  }
+  return actorLabel(actorOf(e));
+}
+
 /**
  * The hash-chained audit log: newest first, older pages on demand (`?before=<seq>`),
  * a filter over what is loaded, the details of an entry, and a CSV of the rows shown.
@@ -33,7 +47,7 @@ export const AuditLogPanel: React.FC<{ actions?: React.ReactNode }> = ({ actions
         e.action.toLowerCase().includes(q) ||
         e.target.toLowerCase().includes(q) ||
         actorOf(e).toLowerCase().includes(q) ||
-        actorLabel(actorOf(e)).toLowerCase().includes(q) ||
+        auditActorDisplay(e).toLowerCase().includes(q) ||
         String(e.seq) === q.replace(/^#/, ''),
     );
   }, [auditLogs, query]);
@@ -138,8 +152,11 @@ export const AuditLogPanel: React.FC<{ actions?: React.ReactNode }> = ({ actions
                           <td className="num dim shrink">#{entry.seq}</td>
                           <td className="dim nowrap">{fmtTime(entry.timestamp)}</td>
                           <td className="dim">
-                            <div className="clip" title={actorLabel(actorOf(entry))}>
-                              {actorLabel(actorOf(entry))}
+                            <div
+                              className={entry.actorKind === 'bot' ? 'break' : 'clip'}
+                              title={auditActorDisplay(entry)}
+                            >
+                              {auditActorDisplay(entry)}
                             </div>
                           </td>
                           <td className="cell-main">{auditAction(entry.action)}</td>

@@ -23,6 +23,8 @@ const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
     'SecretsRead',
     'SecretsManage',
     'BotsManage',
+    'BotsOperate',
+    'BotsGrant',
   ],
   engineer: [
     'PartsRead',
@@ -35,6 +37,7 @@ const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
     'VmUse',
     'LlmUse',
     'SecretsRead',
+    'BotsOperate',
   ],
   librarian: [
     'PartsRead',
@@ -117,6 +120,12 @@ const PERMISSION_MAP: Record<string, Permission> = {
   BotsManage: 'BotsManage',
   bots_manage: 'BotsManage',
   'bots:manage': 'BotsManage',
+  BotsOperate: 'BotsOperate',
+  bots_operate: 'BotsOperate',
+  'bots:operate': 'BotsOperate',
+  BotsGrant: 'BotsGrant',
+  bots_grant: 'BotsGrant',
+  'bots:grant': 'BotsGrant',
 };
 
 const ROLE_LABELS: Record<Role, string> = {

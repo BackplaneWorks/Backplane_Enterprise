@@ -1,0 +1,298 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
+
+const adminMe = {
+  tenantId: '8a4e9b20-0000-4000-8000-000000000001',
+  tenantSlug: 'acme',
+  tenantName: 'Acme Hardware',
+  userId: '11111111-0000-4000-8000-000000000001',
+  email: 'admin@acme.test',
+  displayName: 'Maya Chen',
+  authKind: 'session',
+  role: 'org_admin',
+  canViewApprovals: true,
+  permissions: [
+    'admin:manage',
+    'audit:read',
+    'orders:read',
+    'orders:approve',
+    'bots:manage',
+    'bots:operate',
+    'bots:grant',
+  ],
+};
+
+type Write = { method: string; path: string; body: unknown };
+
+function serve(
+  me: Record<string, unknown>,
+  routes: Record<string, unknown>,
+  writes: Write[] = [],
+  answer: (w: Write) => unknown = () => ({}),
+) {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      const method = init?.method ?? 'GET';
+      const ok = (body: unknown) => ({ ok: true, status: 200, statusText: 'OK', json: async () => body });
+      if (method !== 'GET') {
+        const w = { method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined };
+        writes.push(w);
+        return ok(answer(w));
+      }
+      if (path === '/v1/me') return ok(me);
+      if (path in routes) return ok(routes[path]);
+      return {
+        ok: false,
+        status: 404,
+        statusText: 'Not Found',
+        json: async () => ({ error: { code: 'not_found', message: `Not found: ${path}` } }),
+      };
+    }),
+  );
+}
+
+describe('Enterprise bot portal UI', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('renders bot approval requests in plain language with scope picker, created grant, and expired state (zero raw JSON or Boat copy)', async () => {
+    const writes: Write[] = [];
+    const pendingBotApproval = {
+      id: 'ap-bot-1',
+      gateKind: 'bot_action',
+      subject: 'bot:release-bot:run_drc:acme/psu',
+      status: 'pending',
+      requestedByEmail: 'kelly@acme.test',
+      requestedVia: 'device',
+      canDecide: true,
+      createdAt: '2026-12-05T01:00:00Z',
+      expiresAt: '2026-12-06T01:00:00Z',
+      summary: {
+        gateKind: 'bot_action',
+        bot: { id: 'bot-rel', name: 'Release Bot', handle: 'release-bot' },
+        onBehalfOf: { id: 'usr-kelly', name: 'Kelly' },
+        machine: { id: 'mach-lab', name: 'Lab Mac', kind: 'desktop' },
+        project: 'acme/psu',
+        action: 'run DRC',
+        capability: 'boards:drc',
+        whatChanges: 'Runs KiCad DRC on acme/psu and uploads the report.',
+        offeredScopes: ['once', 'until_time', 'this_project'],
+      },
+    };
+    const expiredApproval = {
+      id: 'ap-bot-2',
+      gateKind: 'bot_secret_access',
+      subject: 'bot:bom-buyer:secret:distributor-api-key',
+      status: 'expired',
+      requestedByEmail: 'noah@acme.test',
+      requestedVia: 'device',
+      canDecide: true,
+      createdAt: '2026-12-01T01:00:00Z',
+      expiresAt: '2026-12-02T01:00:00Z',
+      summary: {
+        gateKind: 'bot_secret_access',
+        bot: { id: 'bot-bom', name: 'BOM Buyer' },
+        onBehalfOf: { id: 'usr-noah', name: 'Noah Brooks' },
+        machine: { id: 'mach-cloud', name: 'Cloud Hub West' },
+        action: 'read secret distributor-api-key',
+        offeredScopes: ['once', 'until_time'],
+      },
+    };
+
+    const routes: Record<string, unknown> = {
+      '/v1/admin/approval-gates': { gates: [], allowSelfApproval: false, ttlHours: 72 },
+      '/v1/admin/approvals': [pendingBotApproval, expiredApproval],
+      '/v1/admin/users': [],
+      '/v1/admin/idp': [],
+      '/v1/admin/audit': [],
+      '/v1/orders': [],
+      '/v1/admin/llm-policy': { providers: [], zdrRequired: false, allowExternalMcp: false, monthlyBudgetCents: null },
+      '/v1/admin/keys': { activeVersion: 1, provider: 'local_kek', kekId: 'local:v1', wrappedDekFingerprint: 'ab', lastRotatedAt: null },
+      '/v1/bridges': [],
+    };
+
+    serve(adminMe, routes, writes, () => {
+      const approved = {
+        ...pendingBotApproval,
+        status: 'approved',
+        grant: {
+          id: 'gr-101',
+          expiresAt: '2026-12-12T01:00:00Z',
+          untilRevoked: false,
+        },
+      };
+      routes['/v1/admin/approvals'] = [approved, expiredApproval];
+      return approved;
+    });
+
+    window.history.replaceState(null, '', '/#/admin/gates');
+    const { container } = render(<App />);
+
+    const queue = (await screen.findByText('Approval queue')).closest('section')!;
+    expect(queue.textContent).toContain('Release Bot (for Kelly) wants to run DRC on Lab Mac in acme/psu.');
+    expect(queue.textContent).toContain('Runs KiCad DRC on acme/psu and uploads the report.');
+    expect(queue.textContent).toContain('expired');
+    expect(queue.textContent).not.toContain('{"');
+    expect(container.textContent).not.toMatch(/\bBoat\b/);
+
+    // Choose Until... scope and approve
+    fireEvent.click(within(queue).getByLabelText('Until…'));
+    fireEvent.click(within(queue).getByText('Approve'));
+
+    await waitFor(() => expect(writes.length).toBe(1));
+    expect(writes[0].path).toBe('/v1/admin/approvals/ap-bot-1/decide');
+    expect(writes[0].body).toMatchObject({ decision: 'approved', scope: 'until_time' });
+    expect((writes[0].body as Record<string, unknown>).until).toEqual(expect.any(String));
+
+    await waitFor(() => expect(queue.textContent).toContain('Allowed until 2026-12-12 01:00 UTC'));
+  });
+
+  it('renders bot audit rows as "<bot> (for <person>) · <machine>" and supports filtering by bot/person/machine', async () => {
+    serve(adminMe, {
+      '/v1/admin/approval-gates': { gates: [], allowSelfApproval: false, ttlHours: 72 },
+      '/v1/admin/approvals': [],
+      '/v1/admin/users': [],
+      '/v1/admin/idp': [],
+      '/v1/admin/audit': [
+        {
+          seq: 201,
+          timestamp: '2026-12-05T02:10:00Z',
+          actorKind: 'bot',
+          actor: 'bpe_b_deadbeef_secret_prefix',
+          actorEmail: null,
+          action: 'bot.action.admitted',
+          target: 'acme/psu',
+          details: {
+            botId: '00000000-0000-4000-8000-000000000009',
+            botName: 'Release Bot',
+            onBehalfOfName: 'Kelly',
+            machineName: 'Lab Mac',
+          },
+          prevHash: '1111aaaa',
+          entryHash: '2222bbbb',
+        },
+        {
+          seq: 200,
+          timestamp: '2026-12-05T02:05:00Z',
+          actorKind: 'bot',
+          actor: 'bot:00000000-0000-4000-8000-000000000008',
+          actorEmail: null,
+          action: 'bot.lease.renewed',
+          target: 'dfm-review',
+          details: {
+            botName: 'DFM Review',
+            machineName: 'Cloud Hub West',
+          },
+          prevHash: '00009999',
+          entryHash: '1111aaaa',
+        },
+      ],
+      '/v1/orders': [],
+      '/v1/admin/llm-policy': { providers: [], zdrRequired: false, allowExternalMcp: false, monthlyBudgetCents: null },
+      '/v1/admin/keys': { activeVersion: 1, provider: 'local_kek', kekId: 'local:v1', wrappedDekFingerprint: 'ab', lastRotatedAt: null },
+      '/v1/bridges': [],
+    });
+
+    window.history.replaceState(null, '', '/#/admin/audit');
+    render(<App />);
+
+    expect(await screen.findByText('Release Bot (for Kelly) · Lab Mac')).toBeInTheDocument();
+    expect(screen.getByText('DFM Review · Cloud Hub West')).toBeInTheDocument();
+    // Never leak bpe_b_ prefix or raw UUID in the actor cell
+    expect(screen.queryByText(/bpe_b_/)).toBeNull();
+    expect(screen.queryByText(/00000000-0000/)).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('Filter audit entries'), { target: { value: 'Kelly' } });
+    expect(screen.getByText('Release Bot (for Kelly) · Lab Mac')).toBeInTheDocument();
+    expect(screen.queryByText('DFM Review · Cloud Hub West')).toBeNull();
+  });
+
+  it('lists per-bot grants in Workspace -> Bots, handles removed member names, and revokes active grants', async () => {
+    const writes: Write[] = [];
+    serve(
+      adminMe,
+      {
+        '/v1/bots': [
+          {
+            id: 'bot-1',
+            handle: 'dfm-review',
+            name: 'DFM Review',
+            description: 'Checks boards before release.',
+            provider: 'anthropic',
+            model: 'claude-sonnet-4',
+            tools: ['kicad'],
+            mcpServers: [],
+            secretNames: [],
+            allowedRoles: ['engineer'],
+            status: 'active',
+            revision: 2,
+            createdAt: '2026-11-01T00:00:00Z',
+            updatedAt: '2026-12-01T00:00:00Z',
+            canManage: true,
+          },
+        ],
+        '/v1/bots/bot-1/grants': [
+          {
+            id: 'gr-1',
+            botId: 'bot-1',
+            capability: 'boards:drc',
+            resourceKind: 'project',
+            resource: 'proj-psu',
+            resourceRef: { kind: 'project', id: 'proj-psu', name: 'acme/psu' },
+            effect: 'allow',
+            grantedBy: { id: 'usr-1', name: 'Maya Chen' },
+            createdAt: '2026-12-01T00:00:00Z',
+            expiresAt: '2027-01-01T00:00:00Z',
+            untilRevoked: false,
+            revokedAt: null,
+          },
+          {
+            id: 'gr-2',
+            botId: 'bot-1',
+            capability: 'secrets:read',
+            resourceKind: 'secret',
+            resource: 'sec-1',
+            resourceRef: { kind: 'secret', id: 'sec-1', name: 'fab-api-key' },
+            effect: 'allow',
+            grantedBy: { id: 'usr-gone', name: null },
+            createdAt: '2026-11-01T00:00:00Z',
+            expiresAt: null,
+            untilRevoked: true,
+            revokedAt: '2026-11-15T00:00:00Z',
+          },
+        ],
+        '/v1/admin/llm-policy': { providers: [], zdrRequired: false, allowExternalMcp: false, monthlyBudgetCents: null },
+        '/v1/orders': [],
+        '/v1/admin/approvals': [],
+      },
+      writes,
+      () => ({}),
+    );
+
+    window.history.replaceState(null, '', '/#/workspace/bots');
+    render(<App />);
+
+    const grantsBtn = await screen.findByRole('button', { name: /^Grants/ });
+    fireEvent.click(grantsBtn);
+
+    expect(await screen.findByText('acme/psu')).toBeInTheDocument();
+    expect(screen.getByText(/Granted by Maya Chen/)).toBeInTheDocument();
+    expect(screen.getByText(/Granted by a removed member/)).toBeInTheDocument();
+
+    const revokeBtn = screen.getByRole('button', { name: 'Revoke' });
+    fireEvent.click(revokeBtn);
+
+    await waitFor(() => expect(writes.length).toBe(1));
+    expect(writes[0]).toEqual({
+      method: 'DELETE',
+      path: '/v1/bots/bot-1/grants/gr-1',
+      body: undefined,
+    });
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Revoke' })).toBeNull());
+  });
+});
