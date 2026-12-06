@@ -59,6 +59,7 @@ pub fn router() -> Router<ApiState> {
         .route("/v1/admin/approvals", get(list_approvals))
         .route("/v1/admin/approvals/{id}/decide", post(decide_approval))
         .route("/v1/admin/audit", get(list_audit))
+        .route("/v1/admin/audit/export", get(export_audit))
         .route("/v1/admin/audit/verify", get(verify_audit))
         .route("/v1/admin/keys", get(get_keys))
         .route("/v1/admin/keys/rotate", post(rotate_key))
@@ -567,6 +568,8 @@ struct UpdateUserPermissionsReq {
     #[serde(default, alias = "quotas")]
     constraints: Option<UserPolicyConstraints>,
     #[serde(default)]
+    role: Option<Role>,
+    #[serde(default)]
     seat_tier: Option<SeatTier>,
     #[serde(default)]
     reason: Option<String>,
@@ -584,7 +587,8 @@ async fn put_user_permissions(
     }
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
     let (role_str, status, old_tier) = lock_user(&mut tx, &p, id).await?;
-    let role = Role::parse(&role_str)?;
+    let old_role = Role::parse(&role_str)?;
+    let new_role = req.role.unwrap_or(old_role);
     let new_tier = req.seat_tier.unwrap_or(old_tier);
 
     let org_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
@@ -602,7 +606,7 @@ async fn put_user_permissions(
     let before_eff = user_policy::resolve_effective_policy(
         &org_policy,
         &llm_policy,
-        role,
+        old_role,
         old_tier,
         &before_overrides,
         None,
@@ -610,7 +614,7 @@ async fn put_user_permissions(
     let after_eff = user_policy::resolve_effective_policy(
         &org_policy,
         &llm_policy,
-        role,
+        new_role,
         new_tier,
         &after_overrides,
         None,
@@ -624,10 +628,11 @@ async fn put_user_permissions(
         ensure_another_admin(&mut tx, &p, id).await?;
     }
 
-    if new_tier != old_tier {
-        sqlx::query("UPDATE users SET seat_tier = $3 WHERE tenant_id = $1 AND id = $2")
+    if new_role != old_role || new_tier != old_tier {
+        sqlx::query("UPDATE users SET role = $3, seat_tier = $4 WHERE tenant_id = $1 AND id = $2")
             .bind(p.tenant_id.0)
             .bind(id)
+            .bind(new_role.as_str())
             .bind(new_tier.as_str())
             .execute(&mut *tx)
             .await?;
@@ -635,7 +640,7 @@ async fn put_user_permissions(
     user_policy::save_user_overrides(&mut tx, p.tenant_id, UserId(id), p.user_id, &after_overrides)
         .await?;
 
-    if user_policy::privileges_dropped(&before_eff, &after_eff) {
+    if new_role != old_role || user_policy::privileges_dropped(&before_eff, &after_eff) {
         revoke_non_session_tokens(&mut tx, p.tenant_id, id).await?;
     }
 
@@ -647,6 +652,8 @@ async fn put_user_permissions(
         &format!("user:{id}"),
         serde_json::json!({
             "targetUserId": id,
+            "roleBefore": old_role,
+            "roleAfter": new_role,
             "seatTierBefore": old_tier,
             "seatTierAfter": new_tier,
             "overridesBefore": before_overrides,
@@ -994,13 +1001,10 @@ async fn put_governance_policy(
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
     let before = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
     let saved = user_policy::save_org_governance_policy(&mut tx, &p, &req).await?;
-    // If new hard-denies were added, revoke non-session API tokens across the tenant
-    // so agents pick up tightened policy immediately.
-    let added_deny = saved
-        .hard_denied_capabilities
-        .iter()
-        .any(|c| !before.hard_denied_capabilities.contains(c));
-    if added_deny {
+    // Whenever org governance policy tightens (hard-denies, effort/spend/token/compute
+    // caps, or MCP/web allowlists/denylists), revoke non-session API tokens across the
+    // tenant so agents pick up tightened policy immediately.
+    if user_policy::governance_policy_tightened(&before, &saved) {
         sqlx::query(
             "UPDATE auth_tokens SET revoked_at = now() WHERE tenant_id = $1 AND kind <> 's' AND revoked_at IS NULL",
         )
@@ -1696,6 +1700,7 @@ struct AuditQuery {
     q: Option<String>,
 }
 
+#[cfg(test)]
 fn audit_matches(entry: &AuditOut, q: &AuditQuery) -> bool {
     if let Some(prefix) = q.action_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if !entry.action.starts_with(prefix) {
@@ -1738,9 +1743,13 @@ async fn list_audit(State(st): State<ApiState>, p: Principal, Query(q): Query<Au
     p.require(Permission::AuditRead)?;
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
     let requested_limit = q.limit.unwrap_or(100).clamp(1, 500);
-    let has_filter = q.action_prefix.is_some() || q.target.is_some() || q.actor.is_some() || q.q.is_some();
-    let fetch_limit = if has_filter { 500 } else { requested_limit };
-    let entries = audit::list(&mut tx, p.tenant_id, q.before, fetch_limit).await?;
+    let filter = audit::AuditFilter {
+        action_prefix: q.action_prefix,
+        target: q.target,
+        actor: q.actor,
+        q: q.q,
+    };
+    let entries = audit::list_filtered(&mut tx, p.tenant_id, q.before, requested_limit, &filter).await?;
     let emails: HashMap<String, String> = sqlx::query("SELECT id::text AS id, email FROM users WHERE tenant_id = $1")
         .bind(p.tenant_id.0)
         .fetch_all(&mut *tx)
@@ -1762,10 +1771,77 @@ async fn list_audit(State(st): State<ApiState>, p: Principal, Query(q): Query<Au
             prev_hash: hex(&e.prev_hash),
             entry_hash: hex(&e.hash),
         })
-        .filter(|entry| audit_matches(entry, &q))
-        .take(requested_limit as usize)
         .collect();
     Ok(Json(out))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditExportOut {
+    exported_at: String,
+    tenant_id: Uuid,
+    head_seq: Option<i64>,
+    head_hash: Option<String>,
+    entries: Vec<AuditOut>,
+}
+
+/// Export filtered immutable audit entries for SIEM / compliance review.
+/// Requires both `audit:read` and granular `audit.export` capability.
+async fn export_audit(
+    State(st): State<ApiState>,
+    p: Principal,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<AuditExportOut>> {
+    p.require(Permission::AuditRead)?;
+    p.require_capability(Capability::AuditExport)?;
+    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    let requested_limit = q.limit.unwrap_or(500).clamp(1, 500);
+    let filter = audit::AuditFilter {
+        action_prefix: q.action_prefix,
+        target: q.target,
+        actor: q.actor,
+        q: q.q,
+    };
+    let entries = audit::list_filtered(&mut tx, p.tenant_id, q.before, requested_limit, &filter).await?;
+    let head = audit::head(&mut tx, p.tenant_id).await?;
+    let emails: HashMap<String, String> = sqlx::query("SELECT id::text AS id, email FROM users WHERE tenant_id = $1")
+        .bind(p.tenant_id.0)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(|r| (r.get("id"), r.get("email")))
+        .collect();
+    let out: Vec<AuditOut> = entries
+        .into_iter()
+        .map(|e| AuditOut {
+            seq: e.seq,
+            timestamp: time::OffsetDateTime::from_unix_timestamp_nanos(e.at_us as i128 * 1000).map(rfc3339).unwrap_or_default(),
+            actor_email: emails.get(&e.actor).cloned(),
+            actor_kind: e.actor_kind,
+            actor: e.actor,
+            action: e.action,
+            target: e.target,
+            details: serde_json::from_str(&e.details).unwrap_or(serde_json::Value::Null),
+            prev_hash: hex(&e.prev_hash),
+            entry_hash: hex(&e.hash),
+        })
+        .collect();
+    audit::append(
+        &mut tx,
+        &p,
+        "audit.exported",
+        "audit_log",
+        serde_json::json!({ "entryCount": out.len() }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(AuditExportOut {
+        exported_at: rfc3339(time::OffsetDateTime::now_utc()),
+        tenant_id: p.tenant_id.0,
+        head_seq: head.as_ref().map(|h| h.0),
+        head_hash: head.as_ref().map(|h| hex(&h.1)),
+        entries: out,
+    }))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -1982,6 +2058,7 @@ mod tests {
             auth: bp_ent_core::AuthKind::Session,
             scopes: bp_ent_core::rbac::Scopes::All,
             effective_permissions: Some(vec![Permission::AdminManage]),
+            effective_capabilities: Some(vec![Capability::AdminManage]),
             token_id: Uuid::new_v4(),
         };
         assert!(admin_write(&p).is_ok());
@@ -1994,5 +2071,19 @@ mod tests {
         p.auth = bp_ent_core::AuthKind::Session;
         p.effective_permissions = Some(vec![Permission::PartsRead]);
         assert!(admin_write(&p).is_err());
+
+        // Atomic UpdateUserPermissionsReq accepts role + seatTier ("full" alias) + overrides + quotas.
+        let parsed: UpdateUserPermissionsReq = serde_json::from_value(serde_json::json!({
+            "role": "librarian",
+            "seatTier": "full",
+            "overrides": { "tools.shell.exec": "deny", "git.force_push": "allow" },
+            "quotas": { "monthlySpendCapCents": 15000, "maxEffort": "medium" },
+            "reason": "atomic save test"
+        }))
+        .unwrap();
+        assert_eq!(parsed.role, Some(Role::Librarian));
+        assert_eq!(parsed.seat_tier, Some(SeatTier::EnterpriseFull));
+        assert_eq!(parsed.capabilities.unwrap().len(), 2);
+        assert_eq!(parsed.constraints.unwrap().monthly_spend_cap_cents, Some(15000));
     }
 }

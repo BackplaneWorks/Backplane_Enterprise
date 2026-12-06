@@ -923,8 +923,33 @@ async fn per_user_permissions_overrides_seat_tiers_bulk_and_security_gates() {
     assert_eq!(s, StatusCode::OK, "{reset}");
     assert_eq!(reset["user"]["overrideCount"], 0);
 
-    // Searchable audit history finds our permission changes.
-    let (s, audit_rows, _) = h.call(Method::GET, "/v1/admin/audit?actionPrefix=user.permissions", Cred::Cookie(&admin), None).await;
+    // Searchable audit history finds our permission changes even after >500 newer unrelated events.
+    let mut tx = h.db.app_ctx().db.tenant_tx(t).await.unwrap();
+    for i in 0..550 {
+        bp_ent_core::audit::append_system(
+            &mut tx,
+            t,
+            "noise-gen",
+            "system.heartbeat",
+            &format!("tick:{i}"),
+            json!({ "i": i }),
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let (s, audit_rows, _) = h
+        .call(
+            Method::GET,
+            "/v1/admin/audit?actionPrefix=user.permissions&limit=20",
+            Cred::Cookie(&admin),
+            None,
+        )
+        .await;
     assert_eq!(s, StatusCode::OK, "{audit_rows}");
-    assert!(audit_rows.as_array().unwrap().len() >= 2);
+    assert!(
+        audit_rows.as_array().unwrap().len() >= 2,
+        "SQL-level filter must find permission changes older than 550 newer unrelated events"
+    );
 }

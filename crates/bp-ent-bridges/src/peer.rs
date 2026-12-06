@@ -94,6 +94,7 @@ impl ExternalPeerPrincipal {
             auth: AuthKind::DeviceToken,
             scopes: Scopes::Only(self.allowed.clone()),
             effective_permissions: None,
+            effective_capabilities: None,
             token_id: self.bridge_id,
         }
     }

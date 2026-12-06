@@ -81,6 +81,7 @@ pub enum DenyReason {
     ModelNotAllowed,
     ZdrRequired,
     EndpointNotAllowed,
+    EffortNotAllowed,
 }
 
 fn model_matches(pattern: &str, model: &str) -> bool {

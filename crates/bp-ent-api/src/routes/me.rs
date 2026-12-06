@@ -8,7 +8,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bp_ent_core::policy::{self, LlmDecision, LlmProvider};
 use bp_ent_core::rbac::Scopes;
-use bp_ent_core::user_policy::{self, Capability, EffectiveUserPolicy, OrgGovernancePolicy};
+use bp_ent_core::user_policy::{self, Capability, EffectiveUserPolicy, EffortCap, OrgGovernancePolicy};
 use bp_ent_core::{audit, auth, AuthKind, Error, Permission, Principal, Result, Role, SeatTier, TenantId, UserId};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -275,11 +275,61 @@ struct LlmAuthorizeReq {
     model: String,
     #[serde(default)]
     base_url: Option<String>,
+    #[serde(default)]
+    effort: Option<EffortCap>,
+}
+
+fn evaluate_llm_with_effective_policy(
+    llm: &policy::LlmPolicy,
+    effective: &EffectiveUserPolicy,
+    provider: LlmProvider,
+    model: &str,
+    base_url: Option<&str>,
+    effort: Option<EffortCap>,
+) -> LlmDecision {
+    let decision = llm.evaluate(provider, model, base_url);
+    if decision != LlmDecision::Allow {
+        return decision;
+    }
+    if provider != LlmProvider::SelfHosted
+        && !effective
+            .allowed_capabilities
+            .contains(&Capability::AiModelsExternalProviders)
+    {
+        return LlmDecision::Deny { reason: policy::DenyReason::ProviderNotAllowed };
+    }
+    if !effective.constraints.allowed_providers.contains(&provider) {
+        return LlmDecision::Deny { reason: policy::DenyReason::ProviderNotAllowed };
+    }
+    if let Some(models) = &effective.constraints.allowed_models {
+        let matched = models.iter().any(|pat| match pat.strip_suffix('*') {
+            Some(prefix) => model.starts_with(prefix),
+            None => pat == model,
+        });
+        if !matched {
+            return LlmDecision::Deny { reason: policy::DenyReason::ModelNotAllowed };
+        }
+    }
+    if let Some(req_effort) = effort {
+        if matches!(req_effort, EffortCap::High | EffortCap::Max)
+            && !effective
+                .allowed_capabilities
+                .contains(&Capability::AiModelsHighEffort)
+        {
+            return LlmDecision::Deny { reason: policy::DenyReason::EffortNotAllowed };
+        }
+        if let Some(max_effort) = effective.constraints.max_effort {
+            if req_effort > max_effort {
+                return LlmDecision::Deny { reason: policy::DenyReason::EffortNotAllowed };
+            }
+        }
+    }
+    LlmDecision::Allow
 }
 
 /// Ask whether an LLM call is allowed under the org policy (provider/model
-/// allowlist, optional ZDR-only rule, pinned endpoints). Clients call this
-/// before routing a request; refusals are audited.
+/// allowlist, optional ZDR-only rule, pinned endpoints, per-user constraints,
+/// and effort cap). Clients call this before routing a request; refusals are audited.
 async fn llm_authorize(State(st): State<ApiState>, p: Principal, Json(req): Json<LlmAuthorizeReq>) -> Result<Json<LlmDecision>> {
     p.require(Permission::LlmUse)?;
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
@@ -294,30 +344,112 @@ async fn llm_authorize(State(st): State<ApiState>, p: Principal, Json(req): Json
         &overrides,
         Some(&p.scopes),
     );
-    let mut decision = llm.evaluate(req.provider, &req.model, req.base_url.as_deref());
-    if decision == LlmDecision::Allow {
-        if req.provider != LlmProvider::SelfHosted
-            && !effective
-                .allowed_capabilities
-                .contains(&Capability::AiModelsExternalProviders)
-        {
-            decision = LlmDecision::Deny { reason: policy::DenyReason::ProviderNotAllowed };
-        } else if !effective.constraints.allowed_providers.contains(&req.provider) {
-            decision = LlmDecision::Deny { reason: policy::DenyReason::ProviderNotAllowed };
-        } else if let Some(models) = &effective.constraints.allowed_models {
-            let matched = models.iter().any(|pat| match pat.strip_suffix('*') {
-                Some(prefix) => req.model.starts_with(prefix),
-                None => pat == &req.model,
-            });
-            if !matched {
-                decision = LlmDecision::Deny { reason: policy::DenyReason::ModelNotAllowed };
-            }
-        }
-    }
+    let decision = evaluate_llm_with_effective_policy(
+        &llm,
+        &effective,
+        req.provider,
+        &req.model,
+        req.base_url.as_deref(),
+        req.effort,
+    );
     if let LlmDecision::Deny { reason } = &decision {
         let model: String = req.model.chars().take(200).collect();
-        audit::append(&mut tx, &p, "llm.denied", "llm_policy", serde_json::json!({ "provider": req.provider, "model": model, "reason": reason })).await?;
+        audit::append(
+            &mut tx,
+            &p,
+            "llm.denied",
+            "llm_policy",
+            serde_json::json!({
+                "provider": req.provider,
+                "model": model,
+                "effort": req.effort,
+                "reason": reason,
+            }),
+        )
+        .await?;
         tx.commit().await?;
     }
     Ok(Json(decision))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bp_ent_core::user_policy::{OverrideDecision, UserPermissionOverrides};
+
+    #[test]
+    fn llm_authorize_enforces_effort_cap_and_high_effort_capability() {
+        let llm = policy::LlmPolicy::default();
+        let org = OrgGovernancePolicy {
+            max_effort: Some(EffortCap::High),
+            ..Default::default()
+        };
+        let eff_eng = user_policy::resolve_effective_policy(
+            &org,
+            &llm,
+            Role::Engineer,
+            SeatTier::EnterpriseFull,
+            &UserPermissionOverrides::default(),
+            None,
+        );
+        // High is within org max_effort=High and Engineer has AiModelsHighEffort -> Allow.
+        assert_eq!(
+            evaluate_llm_with_effective_policy(
+                &llm,
+                &eff_eng,
+                LlmProvider::Anthropic,
+                "claude-sonnet-4",
+                None,
+                Some(EffortCap::High),
+            ),
+            LlmDecision::Allow
+        );
+        // Max exceeds org max_effort=High -> Deny(EffortNotAllowed).
+        assert_eq!(
+            evaluate_llm_with_effective_policy(
+                &llm,
+                &eff_eng,
+                LlmProvider::Anthropic,
+                "claude-sonnet-4",
+                None,
+                Some(EffortCap::Max),
+            ),
+            LlmDecision::Deny { reason: policy::DenyReason::EffortNotAllowed }
+        );
+
+        // Denying AiModelsHighEffort blocks High even if max_effort is High.
+        let mut ov = UserPermissionOverrides::default();
+        ov.capabilities
+            .insert(Capability::AiModelsHighEffort, OverrideDecision::Deny);
+        let eff_no_high = user_policy::resolve_effective_policy(
+            &org,
+            &llm,
+            Role::Engineer,
+            SeatTier::EnterpriseFull,
+            &ov,
+            None,
+        );
+        assert_eq!(
+            evaluate_llm_with_effective_policy(
+                &llm,
+                &eff_no_high,
+                LlmProvider::Anthropic,
+                "claude-sonnet-4",
+                None,
+                Some(EffortCap::High),
+            ),
+            LlmDecision::Deny { reason: policy::DenyReason::EffortNotAllowed }
+        );
+        assert_eq!(
+            evaluate_llm_with_effective_policy(
+                &llm,
+                &eff_no_high,
+                LlmProvider::Anthropic,
+                "claude-sonnet-4",
+                None,
+                Some(EffortCap::Medium),
+            ),
+            LlmDecision::Allow
+        );
+    }
 }

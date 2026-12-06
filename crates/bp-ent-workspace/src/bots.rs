@@ -87,6 +87,7 @@ fn policy_denial(pol: &LlmPolicy, provider: LlmProvider, model: &str) -> Option<
             DenyReason::ModelNotAllowed => "the org LLM policy does not allow this model",
             DenyReason::ZdrRequired => "the org requires zero data retention and this provider is not marked ZDR",
             DenyReason::EndpointNotAllowed => "the org LLM policy has no endpoint for this provider",
+            DenyReason::EffortNotAllowed => "the org or user policy does not allow this reasoning effort level",
         }),
     }
 }

@@ -24,6 +24,7 @@ use uuid::Uuid;
 pub enum SeatTier {
     /// $49/mo full Enterprise seat.
     #[default]
+    #[serde(alias = "full")]
     EnterpriseFull,
     /// $5/mo persistent bot-only tier.
     BotOnly,
@@ -1207,7 +1208,14 @@ pub fn resolve_effective_policy(
         });
     }
 
-    let org_providers: Vec<LlmProvider> = llm_policy.providers.iter().map(|r| r.provider).collect();
+    let external_providers_allowed = allowed_capabilities.contains(&Capability::AiModelsExternalProviders);
+    let org_providers: Vec<LlmProvider> = llm_policy
+        .providers
+        .iter()
+        .filter(|r| !llm_policy.zdr_required || r.zdr)
+        .map(|r| r.provider)
+        .filter(|p| external_providers_allowed || *p == LlmProvider::SelfHosted)
+        .collect();
     let allowed_providers = match &overrides.constraints.allowed_providers {
         Some(user_list) => user_list
             .iter()
@@ -1263,6 +1271,22 @@ pub fn resolve_effective_policy(
     }
 }
 
+fn allowlist_narrowed(before: &Option<Vec<String>>, after: &Option<Vec<String>>) -> bool {
+    match (before, after) {
+        (None, Some(_)) => true,
+        (Some(b), Some(a)) => {
+            let after_set: BTreeSet<&String> = a.iter().collect();
+            b.iter().any(|item| !after_set.contains(item))
+        }
+        _ => false,
+    }
+}
+
+fn denylist_expanded(before: &[String], after: &[String]) -> bool {
+    let before_set: BTreeSet<&String> = before.iter().collect();
+    after.iter().any(|item| !before_set.contains(item))
+}
+
 /// Returns true if moving from `before` to `after` removed any previously
 /// allowed capability or narrowed any constraint (requiring API token revocation).
 pub fn privileges_dropped(before: &EffectiveUserPolicy, after: &EffectiveUserPolicy) -> bool {
@@ -1271,6 +1295,31 @@ pub fn privileges_dropped(before: &EffectiveUserPolicy, after: &EffectiveUserPol
         return true;
     }
     if before.seat_tier == SeatTier::EnterpriseFull && after.seat_tier == SeatTier::BotOnly {
+        return true;
+    }
+    if before
+        .constraints
+        .allowed_providers
+        .iter()
+        .any(|p| !after.constraints.allowed_providers.contains(p))
+    {
+        return true;
+    }
+    if allowlist_narrowed(&before.constraints.allowed_models, &after.constraints.allowed_models) {
+        return true;
+    }
+    if allowlist_narrowed(&before.constraints.mcp_allowlist, &after.constraints.mcp_allowlist)
+        || denylist_expanded(&before.constraints.mcp_denylist, &after.constraints.mcp_denylist)
+    {
+        return true;
+    }
+    if allowlist_narrowed(
+        &before.constraints.web_domain_allowlist,
+        &after.constraints.web_domain_allowlist,
+    ) || denylist_expanded(
+        &before.constraints.web_domain_denylist,
+        &after.constraints.web_domain_denylist,
+    ) {
         return true;
     }
     if let Some(after_eff) = after.constraints.max_effort {
@@ -1291,6 +1340,51 @@ pub fn privileges_dropped(before: &EffectiveUserPolicy, after: &EffectiveUserPol
                 return true;
             }
         }
+    }
+    false
+}
+
+/// Returns true if an org governance policy update tightened any restriction
+/// (hard-denies, effort/spend/token/compute caps, or MCP/web allowlists/denylists).
+pub fn governance_policy_tightened(
+    before: &OrgGovernancePolicy,
+    after: &OrgGovernancePolicy,
+) -> bool {
+    if after
+        .hard_denied_capabilities
+        .iter()
+        .any(|c| !before.hard_denied_capabilities.contains(c))
+    {
+        return true;
+    }
+    if let Some(after_eff) = after.max_effort {
+        if before.max_effort.is_none_or(|b| after_eff < b) {
+            return true;
+        }
+    }
+    for (b, a) in [
+        (before.monthly_spend_cap_cents, after.monthly_spend_cap_cents),
+        (before.monthly_token_cap, after.monthly_token_cap),
+        (before.monthly_compute_credit_cap, after.monthly_compute_credit_cap),
+    ] {
+        if let Some(a_cap) = a {
+            if b.is_none_or(|b_cap| a_cap < b_cap) {
+                return true;
+            }
+        }
+    }
+    let opt_list = |v: &[String]| if v.is_empty() { None } else { Some(v.to_vec()) };
+    if allowlist_narrowed(&opt_list(&before.mcp_allowlist), &opt_list(&after.mcp_allowlist))
+        || denylist_expanded(&before.mcp_denylist, &after.mcp_denylist)
+    {
+        return true;
+    }
+    if allowlist_narrowed(
+        &opt_list(&before.web_domain_allowlist),
+        &opt_list(&after.web_domain_allowlist),
+    ) || denylist_expanded(&before.web_domain_denylist, &after.web_domain_denylist)
+    {
+        return true;
     }
     false
 }
@@ -1463,15 +1557,15 @@ pub async fn save_user_overrides(
     Ok(())
 }
 
-/// Resolve the effective `Permission` set for a user during `auth::verify_token`.
+/// Resolve the effective `Permission` and `Capability` sets for a user during `auth::verify_token`.
 /// Fails closed if stored JSON is corrupted.
-pub async fn resolve_principal_permissions(
+pub async fn resolve_principal_policy(
     tx: &mut Tx,
     tenant: TenantId,
     user_id: UserId,
     role: Role,
     seat_tier: SeatTier,
-) -> Result<Vec<Permission>> {
+) -> Result<(Vec<Permission>, Vec<Capability>)> {
     let org_policy = load_org_governance_policy(tx, tenant).await?;
     let overrides = load_user_overrides(tx, tenant, user_id).await?;
     let effective = resolve_effective_policy(
@@ -1482,7 +1576,7 @@ pub async fn resolve_principal_permissions(
         &overrides,
         None,
     );
-    Ok(effective.effective_permissions)
+    Ok((effective.effective_permissions, effective.allowed_capabilities))
 }
 
 #[cfg(test)]
@@ -1762,5 +1856,116 @@ mod tests {
         );
         assert!(privileges_dropped(&base, &tighter));
         assert!(!privileges_dropped(&tighter, &base));
+
+        // Narrowing providers, models, MCP allow/deny, or web allow/deny MUST trigger privileges_dropped.
+        for mut_fn in [
+            |c: &mut UserPolicyConstraints| c.allowed_providers = Some(vec![LlmProvider::Anthropic]),
+            |c: &mut UserPolicyConstraints| c.allowed_models = Some(vec!["claude-sonnet-*".into()]),
+            |c: &mut UserPolicyConstraints| c.mcp_allowlist = Some(vec!["kicad".into()]),
+            |c: &mut UserPolicyConstraints| c.mcp_denylist = vec!["shell-remote".into()],
+            |c: &mut UserPolicyConstraints| c.web_domain_allowlist = Some(vec!["docs.rs".into()]),
+            |c: &mut UserPolicyConstraints| c.web_domain_denylist = vec!["pastebin.com".into()],
+        ] {
+            let mut ov = UserPermissionOverrides::default();
+            mut_fn(&mut ov.constraints);
+            let narrowed = resolve_effective_policy(
+                &OrgGovernancePolicy::default(),
+                &LlmPolicy::default(),
+                Role::Engineer,
+                SeatTier::EnterpriseFull,
+                &ov,
+                None,
+            );
+            assert!(privileges_dropped(&base, &narrowed));
+        }
+    }
+
+    #[test]
+    fn zdr_and_external_providers_capability_filter_effective_providers() {
+        let llm = LlmPolicy {
+            providers: vec![
+                crate::policy::ProviderRule {
+                    provider: LlmProvider::Anthropic,
+                    models: vec!["*".into()],
+                    zdr: true,
+                    base_url: None,
+                },
+                crate::policy::ProviderRule {
+                    provider: LlmProvider::Openai,
+                    models: vec!["*".into()],
+                    zdr: false,
+                    base_url: None,
+                },
+                crate::policy::ProviderRule {
+                    provider: LlmProvider::SelfHosted,
+                    models: vec!["*".into()],
+                    zdr: true,
+                    base_url: Some("https://llm.corp.internal".into()),
+                },
+            ],
+            zdr_required: true,
+            allow_external_mcp: false,
+            monthly_budget_cents: None,
+        };
+        // ZDR required drops non-ZDR OpenAI from effective allowed_providers.
+        let eff_zdr = resolve_effective_policy(
+            &OrgGovernancePolicy::default(),
+            &llm,
+            Role::Engineer,
+            SeatTier::EnterpriseFull,
+            &UserPermissionOverrides::default(),
+            None,
+        );
+        assert_eq!(
+            eff_zdr.constraints.allowed_providers,
+            vec![LlmProvider::Anthropic, LlmProvider::SelfHosted]
+        );
+
+        // Denying AiModelsExternalProviders restricts allowed_providers to SelfHosted only.
+        let mut no_ext = UserPermissionOverrides::default();
+        no_ext
+            .capabilities
+            .insert(Capability::AiModelsExternalProviders, OverrideDecision::Deny);
+        let eff_local = resolve_effective_policy(
+            &OrgGovernancePolicy::default(),
+            &llm,
+            Role::Engineer,
+            SeatTier::EnterpriseFull,
+            &no_ext,
+            None,
+        );
+        assert_eq!(eff_local.constraints.allowed_providers, vec![LlmProvider::SelfHosted]);
+    }
+
+    #[test]
+    fn governance_policy_tightened_detects_all_tightening_dimensions() {
+        let base = OrgGovernancePolicy::default();
+        assert!(!governance_policy_tightened(&base, &base));
+
+        let mut p1 = base.clone();
+        p1.max_effort = Some(EffortCap::High);
+        assert!(governance_policy_tightened(&base, &p1));
+
+        let mut p2 = base.clone();
+        p2.monthly_spend_cap_cents = Some(10_000);
+        assert!(governance_policy_tightened(&base, &p2));
+
+        let mut p3 = base.clone();
+        p3.web_domain_denylist = vec!["pastebin.com".into()];
+        assert!(governance_policy_tightened(&base, &p3));
+
+        let mut p4 = base.clone();
+        p4.mcp_allowlist = vec!["kicad".into()];
+        assert!(governance_policy_tightened(&base, &p4));
+    }
+
+    #[test]
+    fn seat_tier_accepts_full_alias_in_json() {
+        let t: SeatTier = serde_json::from_str("\"full\"").unwrap();
+        assert_eq!(t, SeatTier::EnterpriseFull);
+        let t2: SeatTier = serde_json::from_str("\"enterprise_full\"").unwrap();
+        assert_eq!(t2, SeatTier::EnterpriseFull);
+        let t3: SeatTier = serde_json::from_str("\"bot_only\"").unwrap();
+        assert_eq!(t3, SeatTier::BotOnly);
     }
 }

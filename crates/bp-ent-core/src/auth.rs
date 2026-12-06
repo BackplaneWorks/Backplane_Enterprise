@@ -131,8 +131,8 @@ pub async fn verify_token(db: &Db, token: &str) -> Result<Principal> {
         .map_err(|_| Error::Unauthorized)?;
     // Fail-closed: if stored org governance policy or user overrides JSON is
     // corrupted/unreadable, reject the request rather than falling back to defaults.
-    let effective_permissions =
-        crate::user_policy::resolve_principal_permissions(&mut tx, tenant, user_id, role, seat_tier)
+    let (effective_permissions, effective_capabilities) =
+        crate::user_policy::resolve_principal_policy(&mut tx, tenant, user_id, role, seat_tier)
             .await?;
     let principal = Principal {
         tenant_id: tenant,
@@ -143,6 +143,7 @@ pub async fn verify_token(db: &Db, token: &str) -> Result<Principal> {
         auth: kind,
         scopes: Scopes::parse(&row.get::<Vec<String>, _>("scopes")),
         effective_permissions: Some(effective_permissions),
+        effective_capabilities: Some(effective_capabilities),
         token_id: id,
     };
     tx.commit().await?;

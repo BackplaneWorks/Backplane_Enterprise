@@ -2682,6 +2682,7 @@ mod tests {
             auth,
             scopes: Scopes::All,
             effective_permissions: None,
+            effective_capabilities: None,
             token_id: Uuid::new_v4(),
         }
     }
