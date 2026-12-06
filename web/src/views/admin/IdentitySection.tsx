@@ -32,7 +32,7 @@ const splitDomains = (raw: string) =>
 
 /** Admin → SSO & RBAC: identity providers and the member list, with the flows that change them. */
 export const IdentitySection: React.FC = () => {
-  const { principal, sandboxMode, users, setUsers, idps, setIdps, notify, recordAudit } = useSession();
+  const { principal, sandboxMode, users, setUsers, idps, setIdps, notify, recordAudit, openUserPermissions } = useSession();
 
   // ---- members -----------------------------------------------------------
   const [inviting, setInviting] = useState(false);
@@ -602,7 +602,13 @@ export const IdentitySection: React.FC = () => {
                       </td>
                       <td className="r shrink">
                         {self ? (
-                          <span className="faint sm">—</span>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => openUserPermissions(u.id)}
+                          >
+                            Permissions
+                          </button>
                         ) : confirming === u.id ? (
                           <span className="row tight nowrap end">
                             <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleRemoveUser(u)}>
@@ -614,6 +620,13 @@ export const IdentitySection: React.FC = () => {
                           </span>
                         ) : (
                           <span className="row tight nowrap end">
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => openUserPermissions(u.id)}
+                            >
+                              Permissions
+                            </button>
                             {u.status === 'suspended' ? (
                               <button type="button" className="btn btn-ghost btn-sm" onClick={() => void handleStatus(u, 'active')}>
                                 Reactivate

@@ -26,11 +26,13 @@ import type {
   PendingApproval,
   Principal,
   Role,
+  UserPermissionRecord,
 } from '../types/domain';
 
 const NAV_TABS: readonly NavTab[] = ['overview', 'codev', 'librarian', 'purchasing', 'workspace', 'admin'];
 const ADMIN_SECTIONS: readonly AdminSection[] = [
   'sso',
+  'permissions',
   'llm',
   'mcp',
   'gates',
@@ -120,6 +122,10 @@ interface SessionContextValue {
   openBoard: (boardId: string) => void;
   boardFocus: string | null;
   clearBoardFocus: () => void;
+  /** Open Admin → Permissions focused on one user. */
+  openUserPermissions: (userId: string) => void;
+  permissionFocusUserId: string | null;
+  clearPermissionFocus: () => void;
   toast: ToastMessage | null;
   notify: (kind: ToastMessage['kind'], text: string) => void;
   clearToast: () => void;
@@ -165,9 +171,13 @@ interface SessionContextValue {
   setIdps: React.Dispatch<React.SetStateAction<IdpConfig[]>>;
   users: OrgUser[];
   setUsers: React.Dispatch<React.SetStateAction<OrgUser[]>>;
+  userPermissions: Record<string, UserPermissionRecord>;
+  setUserPermissions: React.Dispatch<React.SetStateAction<Record<string, UserPermissionRecord>>>;
+  orgHardDenies: Record<string, string>;
+  setOrgHardDenies: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   bridges: BridgeConfig[];
   setBridges: React.Dispatch<React.SetStateAction<BridgeConfig[]>>;
-  recordAudit: (action: string, target: string) => void;
+  recordAudit: (action: string, target: string, details?: unknown) => void;
 }
 
 type SandboxData = typeof import('../data/sandboxData');
@@ -202,6 +212,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [billing, setBilling] = useState<BillingSummary>(EMPTY_BILLING);
   const [idps, setIdps] = useState<IdpConfig[]>([]);
   const [users, setUsers] = useState<OrgUser[]>([]);
+  const [userPermissions, setUserPermissions] = useState<Record<string, UserPermissionRecord>>({});
+  const [orgHardDenies, setOrgHardDenies] = useState<Record<string, string>>({});
   const [bridges, setBridges] = useState<BridgeConfig[]>([]);
 
   const notify = useCallback((kind: ToastMessage['kind'], text: string) => {
@@ -230,6 +242,15 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [navigate],
   );
   const clearBoardFocus = useCallback(() => setBoardFocus(null), []);
+  const [permissionFocusUserId, setPermissionFocusUserId] = useState<string | null>(null);
+  const openUserPermissions = useCallback(
+    (userId: string) => {
+      setPermissionFocusUserId(userId);
+      navigate('admin', 'permissions');
+    },
+    [navigate],
+  );
+  const clearPermissionFocus = useCallback(() => setPermissionFocusUserId(null), []);
 
   // Keep the place across reloads and make back/forward work: `#/tab[/section]`.
   useEffect(() => {
@@ -275,11 +296,13 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setBilling(demo ? demo.INITIAL_BILLING : EMPTY_BILLING);
     setIdps(demo ? demo.INITIAL_IDPS : []);
     setUsers(demo ? demo.INITIAL_USERS : []);
+    setUserPermissions(demo ? demo.INITIAL_USER_PERMISSIONS : {});
+    setOrgHardDenies(demo ? demo.INITIAL_ORG_HARD_DENIES : {});
     setBridges(demo ? demo.INITIAL_BRIDGES : []);
   }, []);
 
   const recordAudit = useCallback(
-    (action: string, target: string) => {
+    (action: string, target: string, details?: unknown) => {
       if (!sandboxMode) {
         // Live: the server writes the hash-chained entry. Re-read it instead of
         // fabricating a local row that the chain would not contain.
@@ -304,6 +327,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           actorEmail: principal?.email ?? 'system@aeroworks.example',
           action,
           target,
+          ...(details !== undefined ? { details } : {}),
           prevHash,
           entryHash: pseudoHash,
         };
@@ -339,6 +363,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const admin = can('AdminManage');
     load('members', admin, api.listUsers, setUsers);
+    load('permissions', admin, api.getPermissionMatrix, (res) => {
+      setOrgHardDenies(res.orgHardDenies ?? {});
+      const map: Record<string, UserPermissionRecord> = {};
+      for (const item of res.users ?? []) {
+        map[item.user.id] = item.record;
+      }
+      setUserPermissions(map);
+    });
     load('identity providers', admin, api.listIdps, setIdps);
     load('LLM policy', admin, api.getLlmPolicy, setLlmPolicy);
     load('MCP & skill policy', admin, api.getMcpSkillPolicy, setMcpSkillPolicy);
@@ -510,6 +542,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         openBoard,
         boardFocus,
         clearBoardFocus,
+        openUserPermissions,
+        permissionFocusUserId,
+        clearPermissionFocus,
         toast,
         notify,
         clearToast,
@@ -550,6 +585,10 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setIdps,
         users,
         setUsers,
+        userPermissions,
+        setUserPermissions,
+        orgHardDenies,
+        setOrgHardDenies,
         bridges,
         setBridges,
         recordAudit,

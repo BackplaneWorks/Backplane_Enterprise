@@ -30,7 +30,110 @@ export type Permission =
 
 export type NavTab = 'overview' | 'codev' | 'librarian' | 'purchasing' | 'workspace' | 'admin';
 
-export type AdminSection = 'sso' | 'llm' | 'mcp' | 'gates' | 'bridges' | 'billing' | 'audit';
+export type AdminSection =
+  | 'sso'
+  | 'permissions'
+  | 'llm'
+  | 'mcp'
+  | 'gates'
+  | 'bridges'
+  | 'billing'
+  | 'audit';
+
+export type SeatTier = 'full' | 'bot_only';
+
+export type CapabilityCategory =
+  | 'ai_models'
+  | 'tools_exec'
+  | 'git_code'
+  | 'machines_cloud'
+  | 'data_governance';
+
+export type OverrideState = 'inherit' | 'allow' | 'deny';
+
+export type EffectiveSource =
+  | 'org_hard_deny'
+  | 'seat_tier'
+  | 'user_override'
+  | 'role_default';
+
+export type EffortLevel = 'low' | 'medium' | 'high' | 'max';
+
+export interface CapabilityDefinition {
+  key: string;
+  category: CapabilityCategory;
+  label: string;
+  description: string;
+  sensitive?: boolean;
+  botOnlyAllowed: boolean;
+  roleDefaults: Record<Role, boolean>;
+  denialHint: string;
+}
+
+export interface UserPermissionQuotas {
+  monthlySpendCapCents: number | null;
+  effortCap: EffortLevel | null;
+  computeHoursCap: number | null;
+  allowedProviders: string[] | null;
+  webDomainAllowlist: string[];
+  webDomainDenylist: string[];
+  mcpServerAllowlist: string[];
+  mcpServerDenylist: string[];
+}
+
+export interface OverrideMeta {
+  updatedBy: string;
+  updatedAt: string;
+  reason?: string;
+}
+
+export interface UserPermissionRecord {
+  userId: string;
+  role: Role;
+  seatTier: SeatTier;
+  overrides: Record<string, 'allow' | 'deny'>;
+  overrideMeta?: Record<string, OverrideMeta>;
+  quotas: UserPermissionQuotas;
+}
+
+export interface EffectiveCapability {
+  key: string;
+  allowed: boolean;
+  state: OverrideState;
+  source: EffectiveSource;
+  roleDefault: boolean;
+  orgHardDenied: boolean;
+  orgHardDenyReason?: string;
+  seatTierAllowed: boolean;
+  reason: string;
+  updatedBy?: string | null;
+  updatedAt?: string | null;
+  overrideReason?: string | null;
+}
+
+export interface UserPermissionUpdatePayload {
+  overrides: Record<string, OverrideState>;
+  quotas?: Partial<UserPermissionQuotas>;
+  seatTier?: SeatTier;
+  role?: Role;
+  reason?: string;
+}
+
+export interface BulkPermissionUpdatePayload {
+  userIds: string[];
+  role?: Role;
+  seatTier?: SeatTier;
+  overrides?: Record<string, OverrideState>;
+  reason?: string;
+}
+
+export interface PermissionMatrixResponse {
+  orgHardDenies: Record<string, string>;
+  users: Array<{
+    user: OrgUser;
+    record: UserPermissionRecord;
+  }>;
+}
 
 export interface Principal {
   tenantId: string;
@@ -402,6 +505,7 @@ export interface OrgUser {
   email: string;
   displayName: string;
   role: Role;
+  seatTier?: SeatTier;
   status: 'active' | 'invited' | 'suspended';
   lastLoginAt: string | null;
 }
