@@ -261,7 +261,37 @@ try {
   })()`);
   await sleep(200);
   await clickByText('.perm-bulk-pill button', 'Bulk Edit');
+  const matrixCheck = await evalJs(`(() => {
+    const panel = document.querySelector('.perm-matrix-panel');
+    const wrap = document.querySelector('.perm-matrix-wrap');
+    if (!panel || !wrap) return { ok: false };
+    const pr = panel.getBoundingClientRect();
+    const wr = wrap.getBoundingClientRect();
+    return {
+      ok: wr.right <= pr.right + 1 && pr.right <= window.innerWidth + 1,
+      panelRight: Math.round(pr.right),
+      wrapRight: Math.round(wr.right),
+      scrollW: wrap.scrollWidth,
+      clientW: wrap.clientWidth,
+    };
+  })()`);
+  if (!matrixCheck.ok) {
+    errors.push('06-org-matrix-bulk-dark.png: matrix table escaped card border: ' + JSON.stringify(matrixCheck));
+  }
   await snap('06-org-matrix-bulk-dark.png');
+
+  // 6c. Org Matrix scrolled all the way to the right end (contained inside card border)
+  await evalJs(`(() => {
+    const wrap = document.querySelector('.perm-matrix-wrap');
+    if (wrap) wrap.scrollLeft = wrap.scrollWidth;
+  })()`);
+  await sleep(200);
+  await snap('06c-org-matrix-scrolled-right-dark.png');
+  await evalJs(`(() => {
+    const wrap = document.querySelector('.perm-matrix-wrap');
+    if (wrap) wrap.scrollLeft = 0;
+  })()`);
+  await sleep(150);
 
   // 6b. Bulk Edit Server Dry-Run Diff Preview Modal
   await evalJs(`(() => {

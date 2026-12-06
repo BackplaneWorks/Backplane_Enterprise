@@ -288,11 +288,18 @@ export const api = {
       method: 'POST',
       body: payload,
     }),
-  listPermissionAuditLogs: (params?: { actionPrefix?: string; target?: string; q?: string; limit?: number }) => {
+  listPermissionAuditLogs: (params?: {
+    actionPrefix?: string;
+    target?: string;
+    q?: string;
+    before?: number;
+    limit?: number;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.actionPrefix) qs.set('actionPrefix', params.actionPrefix);
     if (params?.target) qs.set('target', params.target);
     if (params?.q) qs.set('q', params.q);
+    if (params?.before !== undefined) qs.set('before', String(params.before));
     if (params?.limit) qs.set('limit', String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return apiRequest<AuditEntry[]>(`/v1/admin/audit${suffix}`);

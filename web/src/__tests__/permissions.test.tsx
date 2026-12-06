@@ -439,4 +439,84 @@ describe('Admin Per-User Permissions UI Workflows', () => {
     expect((screen.getByRole('combobox', { name: 'Member base role' }) as HTMLSelectElement).value).toBe('engineer');
     expect(within(auditGroup).getByRole('button', { name: /Inherit/i })).toHaveAttribute('aria-pressed', 'true');
   });
+
+  it('wires Change History search, actionPrefix filter, and pagination directly to GET /v1/admin/audit', async () => {
+    vi.stubEnv('VITE_ENABLE_SANDBOX', '0');
+    const auditUrls: string[] = [];
+
+    const mockFetch = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const json = (data: unknown, status = 200) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: 'OK',
+        json: async () => data,
+      });
+
+      if (url.endsWith('/v1/me')) {
+        return json({
+          tenantId: 't1',
+          tenantSlug: 'aeroworks',
+          tenantName: 'AeroWorks Avionics',
+          userId: 'usr-1',
+          email: 'maya.chen@aeroworks.example',
+          displayName: 'Maya Chen',
+          role: 'org_admin',
+          authKind: 'session',
+          scopes: ['*'],
+          permissions: ['AdminManage', 'AuditRead'],
+        });
+      }
+      if (url.endsWith('/v1/admin/users')) return json(INITIAL_USERS);
+      if (url.endsWith('/v1/admin/permissions/catalog')) {
+        return json({ capabilities: CAPABILITY_CATALOG, roles: [], seatTiers: [], governancePolicy: INITIAL_GOVERNANCE_POLICY });
+      }
+      if (url.endsWith('/v1/admin/permissions/matrix')) {
+        return json({ users: INITIAL_USERS.map((u) => INITIAL_USER_PERMISSIONS[u.id]), governancePolicy: INITIAL_GOVERNANCE_POLICY });
+      }
+      if (url.includes('/v1/admin/audit')) {
+        auditUrls.push(url);
+        if (url.includes('q=older-match')) {
+          return json([
+            {
+              seq: 42,
+              timestamp: '2026-10-01T12:00:00Z',
+              actorEmail: 'maya.chen@aeroworks.example',
+              action: 'user.permissions_updated',
+              target: 'liam.ortiz@aeroworks.example',
+              details: { reason: 'older-match beyond 500 events' },
+              prevHash: '1111',
+              entryHash: '2222',
+            },
+          ]);
+        }
+        return json([]);
+      }
+      return json([]);
+    });
+
+    vi.stubGlobal('fetch', mockFetch);
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Admin' })).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Admin' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Permissions' }));
+    fireEvent.click(screen.getByRole('tab', { name: /Change History/i }));
+
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search permission history' }), {
+      target: { value: 'older-match' },
+    });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter history action' }), {
+      target: { value: 'user.permissions_updated' },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('older-match beyond 500 events')).toBeInTheDocument();
+    });
+    expect(
+      auditUrls.some(
+        (u) => u.includes('q=older-match') && u.includes('actionPrefix=user.permissions_updated'),
+      ),
+    ).toBe(true);
+  });
 });

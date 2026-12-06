@@ -24,6 +24,7 @@ import {
 } from '../../lib/permissions';
 import { roleLabel } from '../../lib/rbac';
 import type {
+  AuditEntry,
   BulkPermissionsReq,
   CapabilityCategory,
   CapabilityDefinition,
@@ -129,6 +130,11 @@ export const PermissionsSection: React.FC = () => {
   const [capFilter, setCapFilter] = useState<CapFilter>('all');
   const [matrixCategory, setMatrixCategory] = useState<CapabilityCategory | 'all'>('all');
   const [historyQuery, setHistoryQuery] = useState('');
+  const [historyActionFilter, setHistoryActionFilter] = useState<string>('');
+  const [serverHistory, setServerHistory] = useState<AuditEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
 
   // Draft edits for selected user (staged until Review & Save)
@@ -660,19 +666,68 @@ export const PermissionsSection: React.FC = () => {
     return catalog.filter((c) => c.category === matrixCategory);
   }, [catalog, matrixCategory]);
 
-  // Permission-related audit entries (matches Rust backend action names)
+  // Server-backed Change History search & pagination (reaches SQL audit::list_filtered before LIMIT)
+  const HISTORY_PAGE_SIZE = 50;
+  const fetchServerHistory = async (opts?: { before?: number; append?: boolean }) => {
+    if (sandboxMode) return;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const rows = await api.listPermissionAuditLogs({
+        actionPrefix: historyActionFilter || undefined,
+        q: historyQuery.trim() || undefined,
+        before: opts?.before,
+        limit: HISTORY_PAGE_SIZE,
+      });
+      setHistoryHasMore(rows.length >= HISTORY_PAGE_SIZE);
+      setServerHistory((prev) => {
+        if (!opts?.append) return rows;
+        const seen = new Set(prev.map((e) => e.seq));
+        return [...prev, ...rows.filter((e) => !seen.has(e.seq))];
+      });
+    } catch (err) {
+      setHistoryError(message(err, 'Could not load permission audit history'));
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (sandboxMode || subMode !== 'history') return;
+    let active = true;
+    const timer = setTimeout(() => {
+      if (!active) return;
+      void fetchServerHistory({ append: false });
+    }, 150);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sandboxMode, subMode, historyQuery, historyActionFilter]);
+
+  // Permission-related audit entries:
+  // - Live mode: server-filtered results from GET /v1/admin/audit?q=...&actionPrefix=...&before=...
+  // - Sandbox mode: local filter over demo auditLogs
   const permissionAuditEntries = useMemo(() => {
+    const isPermAction = (action: string) =>
+      action.startsWith('permission') ||
+      action === 'user.permissions_updated' ||
+      action === 'user.permissions_reset' ||
+      action === 'user.seat_tier_changed' ||
+      action === 'user.role_changed' ||
+      action === 'user.status_changed' ||
+      action === 'governance_policy.updated';
+
+    if (!sandboxMode) {
+      if (historyActionFilter) return serverHistory;
+      return serverHistory.filter((e) => isPermAction(e.action));
+    }
+
     const q = historyQuery.trim().toLowerCase();
     return auditLogs.filter((entry) => {
-      const isPerm =
-        entry.action.startsWith('permission') ||
-        entry.action === 'user.permissions_updated' ||
-        entry.action === 'user.permissions_reset' ||
-        entry.action === 'user.seat_tier_changed' ||
-        entry.action === 'user.role_changed' ||
-        entry.action === 'user.status_changed' ||
-        entry.action === 'governance_policy.updated';
-      if (!isPerm) return false;
+      if (!isPermAction(entry.action)) return false;
+      if (historyActionFilter && !entry.action.startsWith(historyActionFilter)) return false;
       if (!q) return true;
       const detailsText = entry.details ? JSON.stringify(entry.details).toLowerCase() : '';
       return (
@@ -682,7 +737,7 @@ export const PermissionsSection: React.FC = () => {
         detailsText.includes(q)
       );
     });
-  }, [auditLogs, historyQuery]);
+  }, [sandboxMode, serverHistory, auditLogs, historyQuery, historyActionFilter]);
 
   const toggleBulkUser = (userId: string) => {
     setBulkSelected((prev) =>
@@ -1710,6 +1765,7 @@ export const PermissionsSection: React.FC = () => {
       {/* ================================================================== */}
       {subMode === 'matrix' && (
         <Panel
+          className="perm-matrix-panel"
           title="Organization permission matrix"
           meta={`${filteredUsers.length} members × ${matrixCaps.length} capabilities`}
           actions={
@@ -1857,7 +1913,23 @@ export const PermissionsSection: React.FC = () => {
       {subMode === 'history' && (
         <Panel
           title="Permission change audit history"
-          meta={`${permissionAuditEntries.length} recorded events`}
+          meta={
+            historyLoading
+              ? 'Loading…'
+              : `${permissionAuditEntries.length} event${permissionAuditEntries.length === 1 ? '' : 's'}`
+          }
+          actions={
+            !sandboxMode && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={historyLoading}
+                onClick={() => void fetchServerHistory({ append: false })}
+              >
+                {historyLoading ? 'Searching…' : 'Refresh'}
+              </button>
+            )
+          }
         >
           <div className="panel-body row">
             <input
@@ -1868,77 +1940,134 @@ export const PermissionsSection: React.FC = () => {
               value={historyQuery}
               onChange={(e) => setHistoryQuery(e.target.value)}
             />
+            <select
+              aria-label="Filter history action"
+              className="select auto"
+              value={historyActionFilter}
+              onChange={(e) => setHistoryActionFilter(e.target.value)}
+            >
+              <option value="">All permission events</option>
+              <option value="user.permissions_updated">Per-user updates</option>
+              <option value="user.permissions_reset">Resets to default</option>
+              <option value="permissions.bulk_updated">Bulk updates</option>
+              <option value="user.seat_tier_changed">Seat tier changes</option>
+              <option value="user.role_changed">Role changes</option>
+              <option value="governance_policy.updated">Org governance policy</option>
+            </select>
           </div>
 
-          {permissionAuditEntries.length === 0 ? (
-            <Empty title="No permission changes recorded yet" variant="compact">
+          {historyError && (
+            <div className="panel-body">
+              <div className="perm-alert warn" role="alert">
+                <Status tone="bad">Could not load audit history</Status>
+                <p className="prose">{historyError}</p>
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void fetchServerHistory({ append: false })}
+                  >
+                    Retry
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {historyLoading && permissionAuditEntries.length === 0 ? (
+            <div className="panel-note dim">Searching organization audit log…</div>
+          ) : permissionAuditEntries.length === 0 ? (
+            <Empty title="No matching permission changes" variant="compact">
               Every per-user override, role change, seat tier update, reset, and bulk edit is
               logged here with before/after diffs.
             </Empty>
           ) : (
-            <div className="tbl-wrap">
-              <table className="tbl">
-                <thead>
-                  <tr>
-                    <th className="shrink">Seq</th>
-                    <th>Timestamp</th>
-                    <th>Admin</th>
-                    <th>Action</th>
-                    <th>Target</th>
-                    <th>Before → After & Reason</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {permissionAuditEntries.map((entry) => {
-                    const d =
-                      entry.details && typeof entry.details === 'object'
-                        ? (entry.details as Record<string, unknown>)
-                        : null;
-                    const reason = typeof d?.reason === 'string' ? d.reason : null;
-                    const rawDiff = Array.isArray(d?.diff) ? d.diff : [];
-                    return (
-                      <tr key={entry.seq}>
-                        <td className="num dim shrink">#{entry.seq}</td>
-                        <td className="dim nowrap">{fmtTime(entry.timestamp)}</td>
-                        <td className="mono sm break">{entry.actorEmail ?? 'system'}</td>
-                        <td className="cell-main">{auditAction(entry.action)}</td>
-                        <td className="mono sm break">{entry.target}</td>
-                        <td>
-                          {reason && <div className="prose sm">{reason}</div>}
-                          {rawDiff.length > 0 && (
-                            <div className="perm-history-diffs">
-                              {rawDiff.map((item, idx) => {
-                                const row = item as Partial<CapabilityDiffEntry> & {
-                                  before?: string;
-                                  after?: string;
-                                };
-                                const beforeText =
-                                  row.before ??
-                                  (typeof row.allowedBefore === 'boolean'
-                                    ? `${row.allowedBefore ? 'Allow' : 'Deny'}`
-                                    : '');
-                                const afterText =
-                                  row.after ??
-                                  (typeof row.allowedAfter === 'boolean'
-                                    ? `${row.allowedAfter ? 'Allow' : 'Deny'}`
-                                    : '');
-                                return (
-                                  <span key={idx} className="perm-history-chip">
-                                    <code>{row.capability ?? 'change'}</code>{' '}
-                                    <span className="faint">{beforeText}</span> →{' '}
-                                    <span className="c-accent">{afterText}</span>
-                                  </span>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <>
+              <div className="tbl-wrap">
+                <table className="tbl">
+                  <thead>
+                    <tr>
+                      <th className="shrink">Seq</th>
+                      <th>Timestamp</th>
+                      <th>Admin</th>
+                      <th>Action</th>
+                      <th>Target</th>
+                      <th>Before → After & Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {permissionAuditEntries.map((entry) => {
+                      const d =
+                        entry.details && typeof entry.details === 'object'
+                          ? (entry.details as Record<string, unknown>)
+                          : null;
+                      const reason = typeof d?.reason === 'string' ? d.reason : null;
+                      const rawDiff = Array.isArray(d?.diff) ? d.diff : [];
+                      return (
+                        <tr key={entry.seq}>
+                          <td className="num dim shrink">#{entry.seq}</td>
+                          <td className="dim nowrap">{fmtTime(entry.timestamp)}</td>
+                          <td className="mono sm break">{entry.actorEmail ?? 'system'}</td>
+                          <td className="cell-main">{auditAction(entry.action)}</td>
+                          <td className="mono sm break">{entry.target}</td>
+                          <td>
+                            {reason && <div className="prose sm">{reason}</div>}
+                            {rawDiff.length > 0 && (
+                              <div className="perm-history-diffs">
+                                {rawDiff.map((item, idx) => {
+                                  const row = item as Partial<CapabilityDiffEntry> & {
+                                    before?: string;
+                                    after?: string;
+                                  };
+                                  const beforeText =
+                                    row.before ??
+                                    (typeof row.allowedBefore === 'boolean'
+                                      ? `${row.allowedBefore ? 'Allow' : 'Deny'}`
+                                      : '');
+                                  const afterText =
+                                    row.after ??
+                                    (typeof row.allowedAfter === 'boolean'
+                                      ? `${row.allowedAfter ? 'Allow' : 'Deny'}`
+                                      : '');
+                                  return (
+                                    <span key={idx} className="perm-history-chip">
+                                      <code>{row.capability ?? 'change'}</code>{' '}
+                                      <span className="faint">{beforeText}</span> →{' '}
+                                      <span className="c-accent">{afterText}</span>
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {!sandboxMode && historyHasMore && permissionAuditEntries.length > 0 && (
+                <div className="panel-foot">
+                  <span className="dim sm">
+                    Showing down to #{permissionAuditEntries[permissionAuditEntries.length - 1].seq}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={historyLoading}
+                    onClick={() =>
+                      void fetchServerHistory({
+                        before: permissionAuditEntries[permissionAuditEntries.length - 1].seq,
+                        append: true,
+                      })
+                    }
+                  >
+                    {historyLoading ? 'Loading…' : `Load ${HISTORY_PAGE_SIZE} older`}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </Panel>
       )}
