@@ -82,8 +82,8 @@ const cap = (
   category: CapabilityCategory,
   label: string,
   description: string,
-  risk: RiskLevel,
-  allowedOnBotOnly: boolean,
+  riskLevel: RiskLevel,
+  botOnlyAllowed: boolean,
   roleDefaults: Record<Role, boolean>,
   denialHint: string,
 ): CapabilityDefinition => ({
@@ -92,8 +92,8 @@ const cap = (
   categoryLabel: CATEGORY_META[category].label,
   label,
   description,
-  risk,
-  allowedOnBotOnly,
+  riskLevel,
+  botOnlyAllowed,
   roleDefaults,
   denialHint,
 });
@@ -274,7 +274,7 @@ export function resolveEffectiveCapabilityLocal(
   const orgHardDenied =
     Boolean(capDef.orgHardDenied) ||
     governancePolicy.hardDeniedCapabilities.includes(capDef.id);
-  const seatTierBlocked = seatTier === 'bot_only' && !capDef.allowedOnBotOnly;
+  const seatTierBlocked = seatTier === 'bot_only' && !capDef.botOnlyAllowed;
 
   if (orgHardDenied) {
     return {
@@ -483,7 +483,7 @@ export function computeUserDiff(
         category: CATEGORY_META[c.category]?.shortLabel ?? c.category,
         before: `${bState} → ${bEff.allowed ? 'Allow' : 'Deny'}`,
         after: `${aState} → ${aEff.allowed ? 'Allow' : 'Deny'}`,
-        sensitive: isSensitiveRisk(c.risk) && aEff.allowed,
+        sensitive: isSensitiveRisk(c.riskLevel) && aEff.allowed,
         privilegeDrop: bEff.allowed && !aEff.allowed,
         privilegeGain: !bEff.allowed && aEff.allowed,
       });
@@ -649,15 +649,17 @@ export function bulkResponseToDiffItems(
     }
     for (const d of item.diff) {
       const def = catalogMap.get(d.capability);
+      const bSrc = (d.beforeSource ?? 'role_default').replace(/_/g, ' ');
+      const aSrc = (d.afterSource ?? 'role_default').replace(/_/g, ' ');
       out.push({
         id: `bulk:${item.userId}:${d.capability}`,
         label: `${item.email} · ${def?.label ?? d.capability} (${d.capability})`,
         category: def ? CATEGORY_META[def.category].shortLabel : 'Bulk Capability',
-        before: `${d.allowedBefore ? 'Allow' : 'Deny'} (${d.sourceBefore.replace(/_/g, ' ')})`,
-        after: `${d.allowedAfter ? 'Allow' : 'Deny'} (${d.sourceAfter.replace(/_/g, ' ')})`,
-        sensitive: Boolean(def && isSensitiveRisk(def.risk) && d.allowedAfter),
-        privilegeDrop: d.allowedBefore && !d.allowedAfter,
-        privilegeGain: !d.allowedBefore && d.allowedAfter,
+        before: `${d.beforeAllowed ? 'Allow' : 'Deny'} (${bSrc})`,
+        after: `${d.afterAllowed ? 'Allow' : 'Deny'} (${aSrc})`,
+        sensitive: Boolean(def && isSensitiveRisk(def.riskLevel) && d.afterAllowed),
+        privilegeDrop: d.beforeAllowed && !d.afterAllowed,
+        privilegeGain: !d.beforeAllowed && d.afterAllowed,
       });
     }
   }
@@ -713,15 +715,15 @@ export function simulateBulkDryRunLocal(
           if (!a || (b.allowed === a.allowed && b.source === a.source)) return null;
           return {
             capability: b.id,
-            allowedBefore: b.allowed,
-            allowedAfter: a.allowed,
-            sourceBefore: b.source,
-            sourceAfter: a.source,
+            beforeAllowed: b.allowed,
+            afterAllowed: a.allowed,
+            beforeSource: b.source,
+            afterSource: a.source,
           };
         })
         .filter((x): x is NonNullable<typeof x> => x !== null);
       const privilegesDropped =
-        diff.some((d) => d.allowedBefore && !d.allowedAfter) || roleBefore !== roleAfter;
+        diff.some((d) => d.beforeAllowed && !d.afterAllowed) || roleBefore !== roleAfter;
       return {
         userId: u.id,
         email: u.email,

@@ -792,8 +792,8 @@ export const INITIAL_AUDIT_LOGS: AuditEntry[] = [
     details: {
       reason: 'Temporary shell freeze during SOC-2 audit; granted part release for rev4 tapeout.',
       diff: [
-        { capability: 'parts.release', allowedBefore: false, allowedAfter: true, sourceBefore: 'role_default', sourceAfter: 'user_override_allow' },
-        { capability: 'tools.shell.exec', allowedBefore: true, allowedAfter: false, sourceBefore: 'role_default', sourceAfter: 'user_override_deny' },
+        { capability: 'parts.release', beforeAllowed: false, afterAllowed: true, beforeSource: 'role_default', afterSource: 'user_override_allow' },
+        { capability: 'tools.shell.exec', beforeAllowed: true, afterAllowed: false, beforeSource: 'role_default', afterSource: 'user_override_deny' },
       ],
     },
     prevHash: '9f3a8b21...0d74',
@@ -810,7 +810,7 @@ export const INITIAL_AUDIT_LOGS: AuditEntry[] = [
       seatTierBefore: 'enterprise_full',
       seatTierAfter: 'bot_only',
       diff: [
-        { capability: 'tools.web.fetch', allowedBefore: true, allowedAfter: false, sourceBefore: 'role_default', sourceAfter: 'user_override_deny' },
+        { capability: 'tools.web.fetch', beforeAllowed: true, afterAllowed: false, beforeSource: 'role_default', afterSource: 'user_override_deny' },
       ],
     },
     prevHash: 'c1a9f4d7...2e04',

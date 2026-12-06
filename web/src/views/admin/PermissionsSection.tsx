@@ -312,22 +312,25 @@ export const PermissionsSection: React.FC = () => {
     );
   }, [selectedUser, activeDraft, users, userPermissions, governancePolicy, catalog, roleDefaultsMap]);
 
-  // Stage an override change in draft
+  // Stage an override change in draft (functional updater so rapid toggles never clobber)
   const setCapOverride = (capId: string, next: OverrideState) => {
-    if (!draft || !selectedUser) return;
+    if (!selectedUser) return;
     if (capId === 'admin.manage' && next === 'deny' && isLockedLastAdmin) {
       notify('error', 'Cannot revoke admin.manage from the last active Org Admin.');
       return;
     }
-    const nextCaps = { ...draft.overrides.capabilities };
-    if (next === 'inherit') {
-      delete nextCaps[capId];
-    } else {
-      nextCaps[capId] = next;
-    }
-    setDraft({
-      ...draft,
-      overrides: { ...draft.overrides, capabilities: nextCaps },
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const nextCaps = { ...prev.overrides.capabilities };
+      if (next === 'inherit') {
+        delete nextCaps[capId];
+      } else {
+        nextCaps[capId] = next;
+      }
+      return {
+        ...prev,
+        overrides: { ...prev.overrides, capabilities: nextCaps },
+      };
     });
   };
 
@@ -632,7 +635,7 @@ export const PermissionsSection: React.FC = () => {
         const eff = effectiveMap.get(c.id);
         if (capFilter === 'overridden' && eff?.state === 'inherit') return false;
         if (capFilter === 'denied' && eff?.allowed) return false;
-        if (capFilter === 'sensitive' && !isSensitiveRisk(c.risk)) return false;
+        if (capFilter === 'sensitive' && !isSensitiveRisk(c.riskLevel)) return false;
         if (!q) return true;
         return (
           c.label.toLowerCase().includes(q) ||
@@ -1331,7 +1334,7 @@ export const PermissionsSection: React.FC = () => {
                               const cannotDeny =
                                 isLockedLastAdmin && cap.id === 'admin.manage';
                               const sourceLabel = sourceDisplayLabel(eff.source, activeDraft.role);
-                              const sensitive = isSensitiveRisk(cap.risk);
+                              const sensitive = isSensitiveRisk(cap.riskLevel);
 
                               return (
                                 <div
@@ -1344,7 +1347,7 @@ export const PermissionsSection: React.FC = () => {
                                     <div className="perm-cap-title-row">
                                       <span className="cell-main">{cap.label}</span>
                                       <code className="perm-cap-key">{cap.id}</code>
-                                      {sensitive && <Tag tone="warn">{cap.risk}</Tag>}
+                                      {sensitive && <Tag tone="warn">{cap.riskLevel}</Tag>}
                                       {isOverridden && !isBlockedAllow && (
                                         <Tag tone="accent">Overridden</Tag>
                                       )}
@@ -2021,13 +2024,13 @@ export const PermissionsSection: React.FC = () => {
                                   };
                                   const beforeText =
                                     row.before ??
-                                    (typeof row.allowedBefore === 'boolean'
-                                      ? `${row.allowedBefore ? 'Allow' : 'Deny'}`
+                                    (typeof row.beforeAllowed === 'boolean'
+                                      ? `${row.beforeAllowed ? 'Allow' : 'Deny'}`
                                       : '');
                                   const afterText =
                                     row.after ??
-                                    (typeof row.allowedAfter === 'boolean'
-                                      ? `${row.allowedAfter ? 'Allow' : 'Deny'}`
+                                    (typeof row.afterAllowed === 'boolean'
+                                      ? `${row.afterAllowed ? 'Allow' : 'Deny'}`
                                       : '');
                                   return (
                                     <span key={idx} className="perm-history-chip">

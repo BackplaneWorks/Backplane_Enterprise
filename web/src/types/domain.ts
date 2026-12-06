@@ -70,8 +70,8 @@ export interface CapabilityDefinition {
   categoryLabel: string;
   label: string;
   description: string;
-  risk: RiskLevel;
-  allowedOnBotOnly: boolean;
+  riskLevel: RiskLevel;
+  botOnlyAllowed: boolean;
   orgHardDenied?: boolean;
   /** Optional local fallback role defaults for offline sandbox mode. */
   roleDefaults?: Record<Role, boolean>;
@@ -184,10 +184,10 @@ export interface BulkPermissionsReq {
 
 export interface CapabilityDiffEntry {
   capability: string;
-  allowedBefore: boolean;
-  allowedAfter: boolean;
-  sourceBefore: ResolutionSource;
-  sourceAfter: ResolutionSource;
+  beforeAllowed: boolean;
+  afterAllowed: boolean;
+  beforeSource: ResolutionSource;
+  afterSource: ResolutionSource;
 }
 
 export interface BulkUserDiffOut {
