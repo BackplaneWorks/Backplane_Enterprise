@@ -14,11 +14,14 @@ import type {
   McpSkillPolicy,
   OrderEmailEvent,
   OrderRecord,
+  OrgGovernancePolicy,
   OrgUser,
   PendingApproval,
   Principal,
   Role,
+  UserPermissionsOut,
 } from '../types/domain';
+import { buildUserPermissionsOut } from '../lib/permissions';
 
 export function buildSandboxPrincipal(role: Role): Principal {
   const emailByRole: Record<Role, string> = {
@@ -781,6 +784,39 @@ export const INITIAL_PENDING_APPROVALS: PendingApproval[] = [
 
 export const INITIAL_AUDIT_LOGS: AuditEntry[] = [
   {
+    seq: 108,
+    timestamp: '2026-11-23T16:40:00Z',
+    actorEmail: 'maya.chen@aeroworks.example',
+    action: 'user.permissions_updated',
+    target: 'liam.ortiz@aeroworks.example',
+    details: {
+      reason: 'Temporary shell freeze during SOC-2 audit; granted part release for rev4 tapeout.',
+      diff: [
+        { capability: 'parts.release', beforeAllowed: false, afterAllowed: true, beforeSource: 'role_default', afterSource: 'user_override_allow' },
+        { capability: 'tools.shell.exec', beforeAllowed: true, afterAllowed: false, beforeSource: 'role_default', afterSource: 'user_override_deny' },
+      ],
+    },
+    prevHash: '9f3a8b21...0d74',
+    entryHash: 'e4b2c710...8a19',
+  },
+  {
+    seq: 107,
+    timestamp: '2026-11-23T16:31:00Z',
+    actorEmail: 'maya.chen@aeroworks.example',
+    action: 'user.seat_tier_changed',
+    target: 'release-bot@aeroworks.example',
+    details: {
+      reason: 'Dedicated CI release automation on $5/mo Persistent Bot tier.',
+      seatTierBefore: 'enterprise_full',
+      seatTierAfter: 'bot_only',
+      diff: [
+        { capability: 'tools.web.fetch', beforeAllowed: true, afterAllowed: false, beforeSource: 'role_default', afterSource: 'user_override_deny' },
+      ],
+    },
+    prevHash: 'c1a9f4d7...2e04',
+    entryHash: '9f3a8b21...0d74',
+  },
+  {
     seq: 106,
     timestamp: '2026-11-23T16:22:00Z',
     actorKind: 'bot',
@@ -900,6 +936,7 @@ export const INITIAL_USERS: OrgUser[] = [
     email: 'maya.chen@aeroworks.example',
     displayName: 'Maya Chen',
     role: 'org_admin',
+    seatTier: 'enterprise_full',
     status: 'active',
     lastLoginAt: '2026-11-23 16:05 UTC',
   },
@@ -908,6 +945,7 @@ export const INITIAL_USERS: OrgUser[] = [
     email: 'liam.ortiz@aeroworks.example',
     displayName: 'Liam Ortiz',
     role: 'engineer',
+    seatTier: 'enterprise_full',
     status: 'active',
     lastLoginAt: '2026-11-23 15:50 UTC',
   },
@@ -916,6 +954,7 @@ export const INITIAL_USERS: OrgUser[] = [
     email: 'priya.nair@aeroworks.example',
     displayName: 'Priya Nair',
     role: 'librarian',
+    seatTier: 'enterprise_full',
     status: 'active',
     lastLoginAt: '2026-11-23 14:22 UTC',
   },
@@ -924,18 +963,172 @@ export const INITIAL_USERS: OrgUser[] = [
     email: 'noah.brooks@aeroworks.example',
     displayName: 'Noah Brooks',
     role: 'purchasing',
+    seatTier: 'enterprise_full',
     status: 'active',
     lastLoginAt: '2026-11-23 15:40 UTC',
   },
   {
+    id: 'usr-6',
+    email: 'release-bot@aeroworks.example',
+    displayName: 'CI Release Bot',
+    role: 'engineer',
+    seatTier: 'bot_only',
+    status: 'active',
+    lastLoginAt: '2026-11-23 16:20 UTC',
+  },
+  {
     id: 'usr-5',
-    email: 'cm.review@ems-partner.example',
-    displayName: 'EMS Reviewer',
+    email: 'alexandria.montgomery.vance@contractor-ems-partner.example',
+    displayName: 'Alexandria Montgomery-Vance',
     role: 'external_reviewer',
+    seatTier: 'enterprise_full',
     status: 'active',
     lastLoginAt: '2026-11-23 15:01 UTC',
   },
 ];
+
+export const INITIAL_GOVERNANCE_POLICY: OrgGovernancePolicy = {
+  hardDeniedCapabilities: ['git.force_push', 'collab.files.share_external'],
+  maxEffort: 'high',
+  monthlySpendCapCents: 50000,
+  monthlyTokenCap: null,
+  monthlyComputeCreditCap: 250,
+  mcpAllowlist: [],
+  mcpDenylist: ['untrusted-shell-mcp'],
+  webDomainAllowlist: [],
+  webDomainDenylist: ['pastebin.com'],
+};
+
+export const INITIAL_USER_PERMISSIONS: Record<string, UserPermissionsOut> = {
+  'usr-1': buildUserPermissionsOut(
+    INITIAL_USERS[0],
+    {
+      capabilities: {},
+      constraints: {
+        allowedProviders: null,
+        allowedModels: null,
+        maxEffort: null,
+        monthlySpendCapCents: null,
+        monthlyTokenCap: null,
+        monthlyComputeCreditCap: null,
+        mcpAllowlist: null,
+        mcpDenylist: [],
+        webDomainAllowlist: null,
+        webDomainDenylist: [],
+      },
+    },
+    INITIAL_GOVERNANCE_POLICY,
+  ),
+  'usr-2': buildUserPermissionsOut(
+    INITIAL_USERS[1],
+    {
+      capabilities: {
+        'parts.release': 'allow',
+        'tools.shell.exec': 'deny',
+        'collab.files.share_external': 'allow',
+      },
+      constraints: {
+        allowedProviders: ['anthropic', 'google'],
+        allowedModels: null,
+        maxEffort: 'high',
+        monthlySpendCapCents: 15000,
+        monthlyTokenCap: null,
+        monthlyComputeCreditCap: 120,
+        mcpAllowlist: ['pcbparts', 'backplane'],
+        mcpDenylist: [],
+        webDomainAllowlist: ['st.com', 'ti.com', 'digikey.com'],
+        webDomainDenylist: ['pastebin.com'],
+      },
+    },
+    INITIAL_GOVERNANCE_POLICY,
+  ),
+  'usr-3': buildUserPermissionsOut(
+    INITIAL_USERS[2],
+    {
+      capabilities: {
+        'audit.read': 'allow',
+      },
+      constraints: {
+        allowedProviders: null,
+        allowedModels: null,
+        maxEffort: 'medium',
+        monthlySpendCapCents: 8000,
+        monthlyTokenCap: null,
+        monthlyComputeCreditCap: 40,
+        mcpAllowlist: null,
+        mcpDenylist: [],
+        webDomainAllowlist: null,
+        webDomainDenylist: [],
+      },
+    },
+    INITIAL_GOVERNANCE_POLICY,
+  ),
+  'usr-4': buildUserPermissionsOut(
+    INITIAL_USERS[3],
+    {
+      capabilities: {},
+      constraints: {
+        allowedProviders: null,
+        allowedModels: null,
+        maxEffort: null,
+        monthlySpendCapCents: null,
+        monthlyTokenCap: null,
+        monthlyComputeCreditCap: null,
+        mcpAllowlist: null,
+        mcpDenylist: [],
+        webDomainAllowlist: null,
+        webDomainDenylist: [],
+      },
+    },
+    INITIAL_GOVERNANCE_POLICY,
+  ),
+  'usr-6': buildUserPermissionsOut(
+    INITIAL_USERS[4],
+    {
+      capabilities: {
+        'tools.web.fetch': 'deny',
+        'tools.mcp.use': 'deny',
+        'boards.write': 'allow',
+      },
+      constraints: {
+        allowedProviders: ['anthropic'],
+        allowedModels: null,
+        maxEffort: 'medium',
+        monthlySpendCapCents: 3500,
+        monthlyTokenCap: null,
+        monthlyComputeCreditCap: 80,
+        mcpAllowlist: ['backplane'],
+        mcpDenylist: [],
+        webDomainAllowlist: null,
+        webDomainDenylist: ['*'],
+      },
+    },
+    INITIAL_GOVERNANCE_POLICY,
+  ),
+  'usr-5': buildUserPermissionsOut(
+    INITIAL_USERS[5],
+    {
+      capabilities: {
+        'ai.llm.use': 'allow',
+        'tools.web.fetch': 'deny',
+        'collab.files.share_external': 'allow',
+      },
+      constraints: {
+        allowedProviders: ['anthropic'],
+        allowedModels: null,
+        maxEffort: 'low',
+        monthlySpendCapCents: 2500,
+        monthlyTokenCap: null,
+        monthlyComputeCreditCap: 10,
+        mcpAllowlist: null,
+        mcpDenylist: ['*'],
+        webDomainAllowlist: null,
+        webDomainDenylist: ['*'],
+      },
+    },
+    INITIAL_GOVERNANCE_POLICY,
+  ),
+};
 
 export const INITIAL_BRIDGES: BridgeConfig[] = [
   {

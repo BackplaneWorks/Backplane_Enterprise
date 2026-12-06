@@ -11,6 +11,8 @@ import type {
   BomLine,
   BridgeConfig,
   BridgeDeliverySummary,
+  BulkPermissionsOut,
+  BulkPermissionsReq,
   CreateBridgeRequest,
   CreateBridgeResponse,
   EcoRecord,
@@ -25,13 +27,19 @@ import type {
   OrderEmailEvent,
   OrderRecord,
   OrderState,
+  OrgGovernancePolicy,
   OrgUser,
   PartLifecycle,
   PendingApproval,
+  PermissionsCatalogOut,
+  PermissionsMatrixOut,
   PinComment,
   Principal,
   Role,
   RotateBridgeSecretResponse,
+  SeatTier,
+  UpdateUserPermissionsReq,
+  UserPermissionsOut,
 } from '../types/domain';
 
 export interface StartOAuthResponse {
@@ -249,6 +257,53 @@ export const api = {
     }),
   deleteUser: (userId: string) =>
     apiRequest<void>(`/v1/admin/users/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
+  // Per-User Permissions & Governance (exact Rust bp-ent-api contract)
+  getPermissionCatalog: () =>
+    apiRequest<PermissionsCatalogOut>('/v1/admin/permissions/catalog'),
+  getGovernancePolicy: () =>
+    apiRequest<OrgGovernancePolicy>('/v1/admin/governance-policy'),
+  getPermissionMatrix: () =>
+    apiRequest<PermissionsMatrixOut>('/v1/admin/permissions/matrix'),
+  getUserPermissions: (userId: string) =>
+    apiRequest<UserPermissionsOut>(
+      `/v1/admin/users/${encodeURIComponent(userId)}/permissions`,
+    ),
+  updateUserPermissions: (userId: string, payload: UpdateUserPermissionsReq) =>
+    apiRequest<UserPermissionsOut>(
+      `/v1/admin/users/${encodeURIComponent(userId)}/permissions`,
+      { method: 'PUT', body: payload },
+    ),
+  updateUserSeatTier: (userId: string, seatTier: SeatTier, reason?: string) =>
+    apiRequest<OrgUser>(
+      `/v1/admin/users/${encodeURIComponent(userId)}/seat-tier`,
+      { method: 'PATCH', body: { seatTier, ...(reason ? { reason } : {}) } },
+    ),
+  resetUserPermissions: (userId: string) =>
+    apiRequest<UserPermissionsOut>(
+      `/v1/admin/users/${encodeURIComponent(userId)}/permissions`,
+      { method: 'DELETE' },
+    ),
+  bulkUpdatePermissions: (payload: BulkPermissionsReq) =>
+    apiRequest<BulkPermissionsOut>('/v1/admin/permissions/bulk', {
+      method: 'POST',
+      body: payload,
+    }),
+  listPermissionAuditLogs: (params?: {
+    actionPrefix?: string;
+    target?: string;
+    q?: string;
+    before?: number;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.actionPrefix) qs.set('actionPrefix', params.actionPrefix);
+    if (params?.target) qs.set('target', params.target);
+    if (params?.q) qs.set('q', params.q);
+    if (params?.before !== undefined) qs.set('before', String(params.before));
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<AuditEntry[]>(`/v1/admin/audit${suffix}`);
+  },
   listIdps: () => apiRequest<IdpConfig[]>('/v1/admin/idp'),
   createIdp: (payload: NewIdpRequest) =>
     apiRequest<IdpConfig>('/v1/admin/idp', { method: 'POST', body: payload }),

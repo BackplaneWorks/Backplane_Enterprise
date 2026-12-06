@@ -12,6 +12,7 @@ import type { AdminSection } from '../types/domain';
 
 const SECTIONS: Array<[AdminSection, string]> = [
   ['sso', 'Members & SSO'],
+  ['permissions', 'Permissions'],
   ['llm', 'Models'],
   ['mcp', 'MCP & Skills'],
   ['gates', 'Approvals'],
@@ -27,6 +28,7 @@ import { AuditLogPanel } from './admin/AuditSection';
 import { IdentitySection } from './admin/IdentitySection';
 import { LlmPolicySection } from './admin/LlmPolicySection';
 import { McpSkillsAdminSection } from './admin/McpSkillsAdminSection';
+import { PermissionsSection } from './admin/PermissionsSection';
 
 export const AdminView: React.FC = () => {
   const {
@@ -133,6 +135,8 @@ export const AdminView: React.FC = () => {
       </div>
 
       {subTab === 'sso' && <IdentitySection />}
+
+      {subTab === 'permissions' && <PermissionsSection />}
 
       {subTab === 'llm' && <LlmPolicySection />}
 

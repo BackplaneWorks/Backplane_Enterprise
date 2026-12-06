@@ -30,7 +30,182 @@ export type Permission =
 
 export type NavTab = 'overview' | 'codev' | 'librarian' | 'purchasing' | 'workspace' | 'admin';
 
-export type AdminSection = 'sso' | 'llm' | 'mcp' | 'gates' | 'bridges' | 'billing' | 'audit';
+export type AdminSection =
+  | 'sso'
+  | 'permissions'
+  | 'llm'
+  | 'mcp'
+  | 'gates'
+  | 'bridges'
+  | 'billing'
+  | 'audit';
+
+export type SeatTier = 'enterprise_full' | 'bot_only';
+
+export type CapabilityCategory =
+  | 'ai_models'
+  | 'tools_execution'
+  | 'git_code'
+  | 'machines_compute'
+  | 'data_secrets_collab'
+  | 'hardware_admin';
+
+export type OverrideState = 'inherit' | 'allow' | 'deny';
+export type OverrideDecision = 'allow' | 'deny';
+
+export type ResolutionSource =
+  | 'org_hard_deny'
+  | 'seat_tier'
+  | 'user_override_deny'
+  | 'user_override_allow'
+  | 'role_default'
+  | 'token_scope';
+
+export type EffortLevel = 'low' | 'medium' | 'high' | 'max';
+export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
+
+export interface CapabilityDefinition {
+  id: string;
+  category: CapabilityCategory;
+  categoryLabel: string;
+  label: string;
+  description: string;
+  riskLevel: RiskLevel;
+  botOnlyAllowed: boolean;
+  orgHardDenied?: boolean;
+  /** Optional local fallback role defaults for offline sandbox mode. */
+  roleDefaults?: Record<Role, boolean>;
+  denialHint?: string;
+}
+
+export interface OrgGovernancePolicy {
+  hardDeniedCapabilities: string[];
+  maxEffort?: EffortLevel | null;
+  monthlySpendCapCents?: number | null;
+  monthlyTokenCap?: number | null;
+  monthlyComputeCreditCap?: number | null;
+  mcpAllowlist: string[];
+  mcpDenylist: string[];
+  webDomainAllowlist: string[];
+  webDomainDenylist: string[];
+}
+
+export interface UserPolicyConstraints {
+  allowedProviders?: string[] | null;
+  allowedModels?: string[] | null;
+  maxEffort?: EffortLevel | null;
+  monthlySpendCapCents?: number | null;
+  monthlyTokenCap?: number | null;
+  monthlyComputeCreditCap?: number | null;
+  mcpAllowlist?: string[] | null;
+  mcpDenylist: string[];
+  webDomainAllowlist?: string[] | null;
+  webDomainDenylist: string[];
+}
+
+export interface UserPermissionOverrides {
+  capabilities: Record<string, OverrideDecision>;
+  constraints: UserPolicyConstraints;
+}
+
+export interface EffectiveCapability {
+  id: string;
+  allowed: boolean;
+  source: ResolutionSource;
+  state: OverrideState;
+  roleDefault: boolean;
+  userOverride?: OverrideDecision;
+  orgHardDenied: boolean;
+  seatTierBlocked: boolean;
+  explanation: string;
+}
+
+export interface EffectiveConstraints {
+  allowedProviders: string[];
+  allowedModels?: string[] | null;
+  maxEffort?: EffortLevel | null;
+  monthlySpendCapCents?: number | null;
+  monthlyTokenCap?: number | null;
+  monthlyComputeCreditCap?: number | null;
+  mcpAllowlist?: string[] | null;
+  mcpDenylist: string[];
+  webDomainAllowlist?: string[] | null;
+  webDomainDenylist: string[];
+}
+
+export interface EffectiveUserPolicy {
+  role: Role;
+  seatTier: SeatTier;
+  allowedCapabilities: string[];
+  capabilities: EffectiveCapability[];
+  constraints: EffectiveConstraints;
+}
+
+export interface UserPermissionsOut {
+  user: OrgUser;
+  overrides: UserPermissionOverrides;
+  effective: EffectiveUserPolicy;
+}
+
+export interface PermissionsCatalogOut {
+  capabilities: CapabilityDefinition[];
+  roles: Array<{ role: Role; allowedCapabilities: string[] }>;
+  seatTiers: Array<{
+    id: SeatTier;
+    label: string;
+    monthlyPriceCents: number;
+    description: string;
+  }>;
+  governancePolicy: OrgGovernancePolicy;
+}
+
+export interface PermissionsMatrixOut {
+  users: UserPermissionsOut[];
+  governancePolicy: OrgGovernancePolicy;
+}
+
+export interface UpdateUserPermissionsReq {
+  role?: Role;
+  seatTier?: SeatTier;
+  capabilities?: Record<string, OverrideState>;
+  constraints?: UserPolicyConstraints;
+  reason?: string;
+}
+
+export interface BulkPermissionsReq {
+  userIds: string[];
+  role?: Role;
+  seatTier?: SeatTier;
+  capabilityOverrides?: Record<string, OverrideState>;
+  resetOverrides?: boolean;
+  dryRun?: boolean;
+  reason?: string;
+}
+
+export interface CapabilityDiffEntry {
+  capability: string;
+  beforeAllowed: boolean;
+  afterAllowed: boolean;
+  beforeSource: ResolutionSource;
+  afterSource: ResolutionSource;
+}
+
+export interface BulkUserDiffOut {
+  userId: string;
+  email: string;
+  roleBefore: Role;
+  roleAfter: Role;
+  seatTierBefore: SeatTier;
+  seatTierAfter: SeatTier;
+  privilegesDropped: boolean;
+  diff: CapabilityDiffEntry[];
+}
+
+export interface BulkPermissionsOut {
+  dryRun: boolean;
+  updatedCount: number;
+  items: BulkUserDiffOut[];
+}
 
 export interface Principal {
   tenantId: string;
@@ -402,6 +577,7 @@ export interface OrgUser {
   email: string;
   displayName: string;
   role: Role;
+  seatTier?: SeatTier;
   status: 'active' | 'invited' | 'suspended';
   lastLoginAt: string | null;
 }

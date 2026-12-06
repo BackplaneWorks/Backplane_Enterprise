@@ -22,15 +22,20 @@ import type {
   NavTab,
   OrderEmailEvent,
   OrderRecord,
+  OrgGovernancePolicy,
   OrgUser,
   PendingApproval,
+  PermissionsCatalogOut,
   Principal,
   Role,
+  UserPermissionsOut,
 } from '../types/domain';
+import { EMPTY_GOVERNANCE_POLICY } from '../lib/permissions';
 
 const NAV_TABS: readonly NavTab[] = ['overview', 'codev', 'librarian', 'purchasing', 'workspace', 'admin'];
 const ADMIN_SECTIONS: readonly AdminSection[] = [
   'sso',
+  'permissions',
   'llm',
   'mcp',
   'gates',
@@ -120,6 +125,10 @@ interface SessionContextValue {
   openBoard: (boardId: string) => void;
   boardFocus: string | null;
   clearBoardFocus: () => void;
+  /** Open Admin → Permissions focused on one user. */
+  openUserPermissions: (userId: string) => void;
+  permissionFocusUserId: string | null;
+  clearPermissionFocus: () => void;
   toast: ToastMessage | null;
   notify: (kind: ToastMessage['kind'], text: string) => void;
   clearToast: () => void;
@@ -165,9 +174,14 @@ interface SessionContextValue {
   setIdps: React.Dispatch<React.SetStateAction<IdpConfig[]>>;
   users: OrgUser[];
   setUsers: React.Dispatch<React.SetStateAction<OrgUser[]>>;
+  permissionCatalog: PermissionsCatalogOut | null;
+  userPermissions: Record<string, UserPermissionsOut>;
+  setUserPermissions: React.Dispatch<React.SetStateAction<Record<string, UserPermissionsOut>>>;
+  governancePolicy: OrgGovernancePolicy;
+  setGovernancePolicy: React.Dispatch<React.SetStateAction<OrgGovernancePolicy>>;
   bridges: BridgeConfig[];
   setBridges: React.Dispatch<React.SetStateAction<BridgeConfig[]>>;
-  recordAudit: (action: string, target: string) => void;
+  recordAudit: (action: string, target: string, details?: unknown) => void;
 }
 
 type SandboxData = typeof import('../data/sandboxData');
@@ -202,6 +216,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [billing, setBilling] = useState<BillingSummary>(EMPTY_BILLING);
   const [idps, setIdps] = useState<IdpConfig[]>([]);
   const [users, setUsers] = useState<OrgUser[]>([]);
+  const [permissionCatalog, setPermissionCatalog] = useState<PermissionsCatalogOut | null>(null);
+  const [userPermissions, setUserPermissions] = useState<Record<string, UserPermissionsOut>>({});
+  const [governancePolicy, setGovernancePolicy] = useState<OrgGovernancePolicy>(EMPTY_GOVERNANCE_POLICY);
   const [bridges, setBridges] = useState<BridgeConfig[]>([]);
 
   const notify = useCallback((kind: ToastMessage['kind'], text: string) => {
@@ -230,6 +247,15 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [navigate],
   );
   const clearBoardFocus = useCallback(() => setBoardFocus(null), []);
+  const [permissionFocusUserId, setPermissionFocusUserId] = useState<string | null>(null);
+  const openUserPermissions = useCallback(
+    (userId: string) => {
+      setPermissionFocusUserId(userId);
+      navigate('admin', 'permissions');
+    },
+    [navigate],
+  );
+  const clearPermissionFocus = useCallback(() => setPermissionFocusUserId(null), []);
 
   // Keep the place across reloads and make back/forward work: `#/tab[/section]`.
   useEffect(() => {
@@ -275,11 +301,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setBilling(demo ? demo.INITIAL_BILLING : EMPTY_BILLING);
     setIdps(demo ? demo.INITIAL_IDPS : []);
     setUsers(demo ? demo.INITIAL_USERS : []);
+    setPermissionCatalog(null);
+    setUserPermissions(demo ? demo.INITIAL_USER_PERMISSIONS : {});
+    setGovernancePolicy(demo ? demo.INITIAL_GOVERNANCE_POLICY : EMPTY_GOVERNANCE_POLICY);
     setBridges(demo ? demo.INITIAL_BRIDGES : []);
   }, []);
 
   const recordAudit = useCallback(
-    (action: string, target: string) => {
+    (action: string, target: string, details?: unknown) => {
       if (!sandboxMode) {
         // Live: the server writes the hash-chained entry. Re-read it instead of
         // fabricating a local row that the chain would not contain.
@@ -304,6 +333,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           actorEmail: principal?.email ?? 'system@aeroworks.example',
           action,
           target,
+          ...(details !== undefined ? { details } : {}),
           prevHash,
           entryHash: pseudoHash,
         };
@@ -339,6 +369,18 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const admin = can('AdminManage');
     load('members', admin, api.listUsers, setUsers);
+    load('permissions catalog', admin, api.getPermissionCatalog, (cat) => {
+      setPermissionCatalog(cat);
+      if (cat.governancePolicy) setGovernancePolicy(cat.governancePolicy);
+    });
+    load('permissions matrix', admin, api.getPermissionMatrix, (res) => {
+      if (res.governancePolicy) setGovernancePolicy(res.governancePolicy);
+      const map: Record<string, UserPermissionsOut> = {};
+      for (const item of res.users ?? []) {
+        map[item.user.id] = item;
+      }
+      setUserPermissions(map);
+    });
     load('identity providers', admin, api.listIdps, setIdps);
     load('LLM policy', admin, api.getLlmPolicy, setLlmPolicy);
     load('MCP & skill policy', admin, api.getMcpSkillPolicy, setMcpSkillPolicy);
@@ -510,6 +552,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         openBoard,
         boardFocus,
         clearBoardFocus,
+        openUserPermissions,
+        permissionFocusUserId,
+        clearPermissionFocus,
         toast,
         notify,
         clearToast,
@@ -550,6 +595,11 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setIdps,
         users,
         setUsers,
+        permissionCatalog,
+        userPermissions,
+        setUserPermissions,
+        governancePolicy,
+        setGovernancePolicy,
         bridges,
         setBridges,
         recordAudit,
