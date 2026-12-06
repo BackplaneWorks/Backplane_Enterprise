@@ -5,34 +5,44 @@ import { useSession } from '../../context/SessionContext';
 import { auditAction, fmtTime, personName } from '../../lib/format';
 import {
   ALL_PROVIDERS,
-  CAPABILITY_BY_KEY,
+  buildUserPermissionsOut,
+  bulkResponseToDiffItems,
   CAPABILITY_CATALOG,
   CATEGORY_META,
   CATEGORY_ORDER,
-  computePermissionDiff,
-  createDefaultRecord,
+  computeUserDiff,
+  createDefaultOverrides,
   EFFORT_LABELS,
-  resolveAllEffective,
-  resolveEffectiveCapability,
+  isSensitiveRisk,
+  normalizeSeatTier,
+  resolveEffectivePolicyLocal,
   SEAT_TIER_LABELS,
+  simulateBulkDryRunLocal,
+  sourceDisplayLabel,
   wouldLockOutLastAdmin,
+  type PermissionDiffItem,
 } from '../../lib/permissions';
 import { roleLabel } from '../../lib/rbac';
 import type {
+  BulkPermissionsReq,
   CapabilityCategory,
   CapabilityDefinition,
+  CapabilityDiffEntry,
+  EffectiveCapability,
   EffortLevel,
   OrgUser,
   OverrideState,
   Role,
   SeatTier,
-  UserPermissionRecord,
+  UpdateUserPermissionsReq,
+  UserPermissionOverrides,
+  UserPermissionsOut,
 } from '../../types/domain';
 import { EffectiveInspector } from './EffectiveInspector';
 import { PermissionDiffModal } from './PermissionDiffModal';
 
 type SubMode = 'user' | 'matrix' | 'history';
-type RosterFilter = 'all' | 'overridden' | 'bot_only' | 'full' | 'admins';
+type RosterFilter = 'all' | 'overridden' | 'bot_only' | 'enterprise_full' | 'admins';
 type CapFilter = 'all' | 'overridden' | 'denied' | 'sensitive';
 
 const ROLE_OPTIONS: Array<[Role, string]> = [
@@ -59,21 +69,57 @@ const initialsOf = (user: OrgUser): string => {
 const message = (err: unknown, fallback: string) =>
   err instanceof Error ? err.message : fallback;
 
+interface DraftState {
+  role: Role;
+  seatTier: SeatTier;
+  overrides: UserPermissionOverrides;
+}
+
 export const PermissionsSection: React.FC = () => {
   const {
     principal,
     sandboxMode,
     users,
     setUsers,
+    permissionCatalog,
     userPermissions,
     setUserPermissions,
-    orgHardDenies,
+    governancePolicy,
     auditLogs,
     notify,
     recordAudit,
     permissionFocusUserId,
     clearPermissionFocus,
   } = useSession();
+
+  // Prefer live Rust catalog when loaded; fall back to exact 44-capability mirror in sandbox
+  const catalog: readonly CapabilityDefinition[] = useMemo(() => {
+    if (permissionCatalog?.capabilities?.length) {
+      return permissionCatalog.capabilities.map((srv) => {
+        const local = CAPABILITY_CATALOG.find((c) => c.id === srv.id);
+        return {
+          ...srv,
+          roleDefaults: local?.roleDefaults,
+          denialHint: local?.denialHint,
+        };
+      });
+    }
+    return CAPABILITY_CATALOG;
+  }, [permissionCatalog]);
+
+  const catalogById = useMemo(
+    () => new Map(catalog.map((c) => [c.id, c])),
+    [catalog],
+  );
+
+  const roleDefaultsMap = useMemo(() => {
+    if (!permissionCatalog?.roles?.length) return undefined;
+    const map = {} as Record<Role, Set<string>>;
+    for (const r of permissionCatalog.roles) {
+      map[r.role] = new Set(r.allowedCapabilities);
+    }
+    return map;
+  }, [permissionCatalog]);
 
   const [subMode, setSubMode] = useState<SubMode>('user');
   const [rosterQuery, setRosterQuery] = useState('');
@@ -85,30 +131,34 @@ export const PermissionsSection: React.FC = () => {
   const [historyQuery, setHistoryQuery] = useState('');
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
 
-  // Draft edits for the currently selected user (staged until Review & Save)
-  const [draft, setDraft] = useState<UserPermissionRecord | null>(null);
+  // Draft edits for selected user (staged until Review & Save)
+  const [draft, setDraft] = useState<DraftState | null>(null);
   const [showDiffModal, setShowDiffModal] = useState(false);
   const [saving, setSaving] = useState(false);
 
   // Effective Permission Inspector ("Why?")
-  const [inspectCapKey, setInspectCapKey] = useState<string | null>(null);
+  const [inspectCapId, setInspectCapId] = useState<string | null>(null);
 
   // Preview as User mode
   const [previewAsUser, setPreviewAsUser] = useState(false);
-  const [simulatedCapKey, setSimulatedCapKey] = useState<string>('tools:shell');
+  const [simulatedCapId, setSimulatedCapId] = useState<string>('tools.shell.exec');
 
-  // Bulk selection & bulk edit panel
+  // Bulk selection + two-step server dryRun diff preview
   const [bulkSelected, setBulkSelected] = useState<string[]>([]);
   const [showBulkPanel, setShowBulkPanel] = useState(false);
   const [bulkRole, setBulkRole] = useState<Role | ''>('');
   const [bulkSeatTier, setBulkSeatTier] = useState<SeatTier | ''>('');
-  const [bulkCapKey, setBulkCapKey] = useState<string>('tools:shell');
+  const [bulkCapId, setBulkCapId] = useState<string>('tools.shell.exec');
   const [bulkCapState, setBulkCapState] = useState<OverrideState | ''>('');
-  const [bulkReason, setBulkReason] = useState('');
+  const [bulkResetOverrides, setBulkResetOverrides] = useState(false);
+  const [bulkPreviewModal, setBulkPreviewModal] = useState<{
+    req: BulkPermissionsReq;
+    diffs: PermissionDiffItem[];
+  } | null>(null);
 
-  // Resolve record for any user (always falls back to clean defaults)
-  const savedRecordFor = (u: OrgUser): UserPermissionRecord =>
-    userPermissions[u.id] ?? createDefaultRecord(u);
+  const savedOutFor = (u: OrgUser): UserPermissionsOut =>
+    userPermissions[u.id] ??
+    buildUserPermissionsOut(u, createDefaultOverrides(), governancePolicy, catalog, roleDefaultsMap);
 
   // Focus a specific user when jumped from Members & SSO, or pick first user with overrides
   useEffect(() => {
@@ -120,7 +170,7 @@ export const PermissionsSection: React.FC = () => {
     }
     if (!selectedUserId && users.length > 0) {
       const preferred =
-        users.find((u) => Object.keys(userPermissions[u.id]?.overrides ?? {}).length > 0) ??
+        users.find((u) => Object.keys(userPermissions[u.id]?.overrides?.capabilities ?? {}).length > 0) ??
         users[0];
       setSelectedUserId(preferred.id);
     }
@@ -131,28 +181,66 @@ export const PermissionsSection: React.FC = () => {
     [users, selectedUserId],
   );
 
-  const savedSelectedRecord = useMemo(
-    () => (selectedUser ? savedRecordFor(selectedUser) : null),
+  const savedSelectedOut = useMemo(
+    () => (selectedUser ? savedOutFor(selectedUser) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [selectedUser, userPermissions],
+    [selectedUser, userPermissions, governancePolicy, catalog, roleDefaultsMap],
   );
 
-  // Sync draft when switching selected user or after save
+  // Sync draft when switching selected user or after server save
   useEffect(() => {
-    if (!savedSelectedRecord) {
+    if (!savedSelectedOut) {
       setDraft(null);
       return;
     }
-    setDraft(structuredClone(savedSelectedRecord));
-    setInspectCapKey(null);
-  }, [savedSelectedRecord]);
+    setDraft({
+      role: savedSelectedOut.user.role,
+      seatTier: normalizeSeatTier(savedSelectedOut.user.seatTier),
+      overrides: structuredClone(savedSelectedOut.overrides),
+    });
+    setInspectCapId(null);
+  }, [savedSelectedOut]);
 
-  const activeRecord = draft ?? savedSelectedRecord;
+  const savedBase: DraftState | null = useMemo(() => {
+    if (!savedSelectedOut) return null;
+    return {
+      role: savedSelectedOut.user.role,
+      seatTier: normalizeSeatTier(savedSelectedOut.user.seatTier),
+      overrides: savedSelectedOut.overrides,
+    };
+  }, [savedSelectedOut]);
+
+  const activeDraft = draft ?? savedBase;
 
   const pendingDiffs = useMemo(() => {
-    if (!savedSelectedRecord || !activeRecord) return [];
-    return computePermissionDiff(savedSelectedRecord, activeRecord, orgHardDenies);
-  }, [savedSelectedRecord, activeRecord, orgHardDenies]);
+    if (!savedBase || !activeDraft) return [];
+    return computeUserDiff(savedBase, activeDraft, governancePolicy, catalog, roleDefaultsMap);
+  }, [savedBase, activeDraft, governancePolicy, catalog, roleDefaultsMap]);
+
+  // Use server-authoritative `effective` when there are no local draft edits;
+  // recompute live preview locally while staging edits before save.
+  const effectiveMap = useMemo(() => {
+    const map = new Map<string, EffectiveCapability>();
+    if (!savedSelectedOut || !activeDraft) return map;
+    if (pendingDiffs.length === 0 && savedSelectedOut.effective.capabilities.length > 0) {
+      for (const eff of savedSelectedOut.effective.capabilities) {
+        map.set(eff.id, eff);
+      }
+      return map;
+    }
+    const localEff = resolveEffectivePolicyLocal(
+      activeDraft.role,
+      activeDraft.seatTier,
+      activeDraft.overrides,
+      governancePolicy,
+      catalog,
+      roleDefaultsMap,
+    );
+    for (const eff of localEff.capabilities) {
+      map.set(eff.id, eff);
+    }
+    return map;
+  }, [savedSelectedOut, activeDraft, pendingDiffs.length, governancePolicy, catalog, roleDefaultsMap]);
 
   // Summary stats
   const stats = useMemo(() => {
@@ -160,159 +248,183 @@ export const PermissionsSection: React.FC = () => {
     let usersWithOverrides = 0;
     let botOnlyCount = 0;
     for (const u of users) {
-      const rec = savedRecordFor(u);
-      const count = Object.keys(rec.overrides).length;
+      const rec = savedOutFor(u);
+      const count = Object.keys(rec.overrides.capabilities).length;
       if (count > 0) {
         totalOverrides += count;
         usersWithOverrides++;
       }
-      if (rec.seatTier === 'bot_only') botOnlyCount++;
+      if (normalizeSeatTier(rec.user.seatTier) === 'bot_only') botOnlyCount++;
     }
     return {
       totalUsers: users.length,
       totalOverrides,
       usersWithOverrides,
       botOnlyCount,
-      hardDenyCount: Object.keys(orgHardDenies).length,
+      hardDenyCount: governancePolicy.hardDeniedCapabilities.length,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [users, userPermissions, orgHardDenies]);
+  }, [users, userPermissions, governancePolicy]);
 
   // Filtered user roster
   const filteredUsers = useMemo(() => {
     const q = rosterQuery.trim().toLowerCase();
     return users.filter((u) => {
-      const rec = savedRecordFor(u);
-      if (rosterFilter === 'overridden' && Object.keys(rec.overrides).length === 0) return false;
-      if (rosterFilter === 'bot_only' && rec.seatTier !== 'bot_only') return false;
-      if (rosterFilter === 'full' && rec.seatTier !== 'full') return false;
-      if (rosterFilter === 'admins' && rec.role !== 'org_admin') return false;
+      const rec = savedOutFor(u);
+      const tier = normalizeSeatTier(rec.user.seatTier);
+      if (rosterFilter === 'overridden' && Object.keys(rec.overrides.capabilities).length === 0)
+        return false;
+      if (rosterFilter === 'bot_only' && tier !== 'bot_only') return false;
+      if (rosterFilter === 'enterprise_full' && tier !== 'enterprise_full') return false;
+      if (rosterFilter === 'admins' && rec.user.role !== 'org_admin') return false;
       if (!q) return true;
       return (
         u.email.toLowerCase().includes(q) ||
         u.displayName.toLowerCase().includes(q) ||
-        roleLabel(rec.role).toLowerCase().includes(q)
+        roleLabel(rec.user.role).toLowerCase().includes(q)
       );
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [users, userPermissions, rosterQuery, rosterFilter]);
 
-  const effectiveMap = useMemo(() => {
-    if (!activeRecord) return new Map();
-    return new Map(
-      resolveAllEffective(activeRecord, orgHardDenies).map((eff) => [eff.key, eff]),
-    );
-  }, [activeRecord, orgHardDenies]);
-
   const isLockedLastAdmin = useMemo(() => {
-    if (!selectedUser || !activeRecord) return false;
-    const hypothetical: UserPermissionRecord = {
-      ...activeRecord,
-      overrides: { ...activeRecord.overrides, 'admin:manage': 'deny' },
+    if (!selectedUser || !activeDraft) return false;
+    const hypothetical: UserPermissionOverrides = {
+      ...activeDraft.overrides,
+      capabilities: { ...activeDraft.overrides.capabilities, 'admin.manage': 'deny' },
     };
     return wouldLockOutLastAdmin(
       selectedUser.id,
+      activeDraft.role,
+      activeDraft.seatTier,
       hypothetical,
       users,
       userPermissions,
-      orgHardDenies,
+      governancePolicy,
+      catalog,
+      roleDefaultsMap,
     );
-  }, [selectedUser, activeRecord, users, userPermissions, orgHardDenies]);
+  }, [selectedUser, activeDraft, users, userPermissions, governancePolicy, catalog, roleDefaultsMap]);
 
   // Stage an override change in draft
-  const setCapOverride = (capKey: string, next: OverrideState) => {
+  const setCapOverride = (capId: string, next: OverrideState) => {
     if (!draft || !selectedUser) return;
-    if (capKey === 'admin:manage' && next === 'deny' && isLockedLastAdmin) {
-      notify('error', 'Cannot revoke admin:manage from the last active Org Admin.');
+    if (capId === 'admin.manage' && next === 'deny' && isLockedLastAdmin) {
+      notify('error', 'Cannot revoke admin.manage from the last active Org Admin.');
       return;
     }
-    const nextOverrides = { ...draft.overrides };
+    const nextCaps = { ...draft.overrides.capabilities };
     if (next === 'inherit') {
-      delete nextOverrides[capKey];
+      delete nextCaps[capId];
     } else {
-      nextOverrides[capKey] = next;
+      nextCaps[capId] = next;
     }
-    setDraft({ ...draft, overrides: nextOverrides });
+    setDraft({
+      ...draft,
+      overrides: { ...draft.overrides, capabilities: nextCaps },
+    });
   };
 
   const setDraftRole = (role: Role) => {
     if (!draft || !selectedUser) return;
-    const nextRec: UserPermissionRecord = { ...draft, role };
-    if (wouldLockOutLastAdmin(selectedUser.id, nextRec, users, userPermissions, orgHardDenies)) {
+    if (
+      wouldLockOutLastAdmin(
+        selectedUser.id,
+        role,
+        draft.seatTier,
+        draft.overrides,
+        users,
+        userPermissions,
+        governancePolicy,
+        catalog,
+        roleDefaultsMap,
+      )
+    ) {
       notify('error', 'Cannot demote the last active Org Admin.');
       return;
     }
-    setDraft(nextRec);
+    setDraft({ ...draft, role });
   };
 
   const setDraftSeatTier = (seatTier: SeatTier) => {
     if (!draft || !selectedUser) return;
-    const nextRec: UserPermissionRecord = { ...draft, seatTier };
-    if (wouldLockOutLastAdmin(selectedUser.id, nextRec, users, userPermissions, orgHardDenies)) {
+    if (
+      wouldLockOutLastAdmin(
+        selectedUser.id,
+        draft.role,
+        seatTier,
+        draft.overrides,
+        users,
+        userPermissions,
+        governancePolicy,
+        catalog,
+        roleDefaultsMap,
+      )
+    ) {
       notify('error', 'Cannot move the last active Org Admin to the Bot-Only tier.');
       return;
     }
-    setDraft(nextRec);
+    setDraft({ ...draft, seatTier });
   };
 
-  // Persist staged single-user changes
+  // Persist staged single-user changes using exact Rust `UpdateUserPermissionsReq`
   const handleConfirmSave = async (reason: string) => {
-    if (!selectedUser || !draft || !savedSelectedRecord) return;
-    if (wouldLockOutLastAdmin(selectedUser.id, draft, users, userPermissions, orgHardDenies)) {
-      notify('error', 'Blocked: cannot remove admin:manage from the last active Org Admin.');
+    if (!selectedUser || !draft || !savedBase) return;
+    if (
+      wouldLockOutLastAdmin(
+        selectedUser.id,
+        draft.role,
+        draft.seatTier,
+        draft.overrides,
+        users,
+        userPermissions,
+        governancePolicy,
+        catalog,
+        roleDefaultsMap,
+      )
+    ) {
+      notify('error', 'Blocked: cannot remove admin.manage from the last active Org Admin.');
       return;
     }
     setSaving(true);
     try {
-      const overridesPayload: Record<string, OverrideState> = {};
-      for (const cap of CAPABILITY_CATALOG) {
-        const beforeState: OverrideState = savedSelectedRecord.overrides[cap.key] ?? 'inherit';
-        const afterState: OverrideState = draft.overrides[cap.key] ?? 'inherit';
+      const capPatch: Record<string, OverrideState> = {};
+      for (const c of catalog) {
+        const beforeState: OverrideState = savedBase.overrides.capabilities[c.id] ?? 'inherit';
+        const afterState: OverrideState = draft.overrides.capabilities[c.id] ?? 'inherit';
         if (beforeState !== afterState) {
-          overridesPayload[cap.key] = afterState;
+          capPatch[c.id] = afterState;
         }
       }
 
-      const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
-      const nextMeta = { ...(draft.overrideMeta ?? {}) };
-      for (const [k, v] of Object.entries(overridesPayload)) {
-        if (v === 'inherit') {
-          delete nextMeta[k];
-        } else {
-          nextMeta[k] = {
-            updatedBy: principal?.email ?? 'admin@aeroworks.example',
-            updatedAt: nowStr,
-            ...(reason ? { reason } : {}),
-          };
-        }
-      }
-
-      let persisted: UserPermissionRecord = {
-        ...draft,
-        overrideMeta: nextMeta,
+      const payload: UpdateUserPermissionsReq = {
+        ...(draft.role !== savedBase.role ? { role: draft.role } : {}),
+        ...(draft.seatTier !== savedBase.seatTier ? { seatTier: draft.seatTier } : {}),
+        ...(Object.keys(capPatch).length > 0 ? { capabilities: capPatch } : {}),
+        constraints: draft.overrides.constraints,
+        ...(reason ? { reason } : {}),
       };
 
+      let persisted: UserPermissionsOut;
       if (!sandboxMode) {
-        persisted = await api.updateUserPermissions(selectedUser.id, {
-          overrides: overridesPayload,
-          quotas: draft.quotas,
-          seatTier: draft.seatTier,
-          role: draft.role,
-          reason: reason || undefined,
-        });
+        persisted = await api.updateUserPermissions(selectedUser.id, payload);
+      } else {
+        persisted = buildUserPermissionsOut(
+          { ...selectedUser, role: draft.role, seatTier: draft.seatTier },
+          draft.overrides,
+          governancePolicy,
+          catalog,
+          roleDefaultsMap,
+        );
       }
 
       setUserPermissions((prev) => ({ ...prev, [selectedUser.id]: persisted }));
       setUsers((prev) =>
-        prev.map((u) =>
-          u.id === selectedUser.id
-            ? { ...u, role: persisted.role, seatTier: persisted.seatTier }
-            : u,
-        ),
+        prev.map((u) => (u.id === selectedUser.id ? { ...u, ...persisted.user } : u)),
       );
-      recordAudit('permission.override_updated', selectedUser.email, {
+      recordAudit('user.permissions_updated', selectedUser.email, {
         reason: reason || 'Updated per-user permissions',
-        changes: pendingDiffs.map((d) => ({
+        diff: pendingDiffs.map((d) => ({
           capability: d.label,
           before: d.before,
           after: d.after,
@@ -330,33 +442,37 @@ export const PermissionsSection: React.FC = () => {
     }
   };
 
-  // Reset all overrides for selected user
+  // Reset all overrides for selected user (`DELETE /v1/admin/users/{id}/permissions`)
   const handleResetToRoleDefaults = async () => {
-    if (!selectedUser || !savedSelectedRecord) return;
-    const count = Object.keys(savedSelectedRecord.overrides).length;
+    if (!selectedUser || !savedSelectedOut) return;
+    const count = Object.keys(savedSelectedOut.overrides.capabilities).length;
     if (count === 0 && pendingDiffs.length === 0) return;
     setSaving(true);
     try {
-      let resetRec: UserPermissionRecord = {
-        ...savedSelectedRecord,
-        overrides: {},
-        overrideMeta: {},
-      };
+      let resetOut: UserPermissionsOut;
       if (!sandboxMode) {
-        resetRec = await api.resetUserPermissions(
-          selectedUser.id,
-          'Reset all per-user overrides to role defaults',
+        resetOut = await api.resetUserPermissions(selectedUser.id);
+      } else {
+        resetOut = buildUserPermissionsOut(
+          savedSelectedOut.user,
+          createDefaultOverrides(),
+          governancePolicy,
+          catalog,
+          roleDefaultsMap,
         );
       }
-      setUserPermissions((prev) => ({ ...prev, [selectedUser.id]: resetRec }));
-      setDraft(structuredClone(resetRec));
-      recordAudit('permission.reset', selectedUser.email, {
+      setUserPermissions((prev) => ({ ...prev, [selectedUser.id]: resetOut }));
+      setDraft({
+        role: resetOut.user.role,
+        seatTier: normalizeSeatTier(resetOut.user.seatTier),
+        overrides: structuredClone(resetOut.overrides),
+      });
+      recordAudit('user.permissions_reset', selectedUser.email, {
         reason: 'Reset all per-user overrides to role defaults',
-        clearedOverrides: Object.keys(savedSelectedRecord.overrides),
       });
       notify(
         'success',
-        `Reset ${personName(selectedUser.displayName, selectedUser.email)} to ${roleLabel(resetRec.role)} defaults.`,
+        `Reset ${personName(selectedUser.displayName, selectedUser.email)} to ${roleLabel(resetOut.user.role)} defaults.`,
       );
     } catch (err) {
       notify('error', message(err, 'Could not reset overrides'));
@@ -365,119 +481,135 @@ export const PermissionsSection: React.FC = () => {
     }
   };
 
-  // Bulk update handler
-  const handleApplyBulk = async (e: React.FormEvent) => {
+  // Step 1 of Bulk Edit: call `POST /v1/admin/permissions/bulk` with `dryRun: true`
+  // and open the Diff Preview Modal before applying!
+  const handlePreviewBulk = async (e: React.FormEvent) => {
     e.preventDefault();
     if (bulkSelected.length === 0) return;
-    if (!bulkRole && !bulkSeatTier && !bulkCapState) {
-      notify('error', 'Choose at least one role, seat tier, or capability override to apply.');
+    if (!bulkRole && !bulkSeatTier && !bulkCapState && !bulkResetOverrides) {
+      notify('error', 'Choose at least one role, seat tier, override, or reset option.');
       return;
     }
 
-    // Fail-closed check: never lock out last active admin
-    for (const uid of bulkSelected) {
-      const u = users.find((x) => x.id === uid);
-      if (!u) continue;
-      const cur = savedRecordFor(u);
-      const next: UserPermissionRecord = {
-        ...cur,
-        role: bulkRole || cur.role,
-        seatTier: bulkSeatTier || cur.seatTier,
-        overrides:
-          bulkCapState && bulkCapKey
-            ? bulkCapState === 'inherit'
-              ? Object.fromEntries(Object.entries(cur.overrides).filter(([k]) => k !== bulkCapKey))
-              : { ...cur.overrides, [bulkCapKey]: bulkCapState }
-            : cur.overrides,
-      };
-      if (wouldLockOutLastAdmin(uid, next, users, userPermissions, orgHardDenies)) {
-        notify('error', `Blocked: bulk update would revoke admin:manage from the last active Org Admin (${u.email}).`);
-        return;
-      }
-    }
+    const req: BulkPermissionsReq = {
+      userIds: bulkSelected,
+      ...(bulkRole ? { role: bulkRole } : {}),
+      ...(bulkSeatTier ? { seatTier: bulkSeatTier } : {}),
+      ...(bulkCapState && bulkCapId ? { capabilityOverrides: { [bulkCapId]: bulkCapState } } : {}),
+      ...(bulkResetOverrides ? { resetOverrides: true } : {}),
+      dryRun: true,
+    };
 
     setSaving(true);
     try {
-      const payload = {
-        userIds: bulkSelected,
-        ...(bulkRole ? { role: bulkRole } : {}),
-        ...(bulkSeatTier ? { seatTier: bulkSeatTier } : {}),
-        ...(bulkCapState && bulkCapKey ? { overrides: { [bulkCapKey]: bulkCapState } } : {}),
-        ...(bulkReason.trim() ? { reason: bulkReason.trim() } : {}),
-      };
+      const preview = sandboxMode
+        ? simulateBulkDryRunLocal(
+            req,
+            users,
+            userPermissions,
+            governancePolicy,
+            catalog,
+            roleDefaultsMap,
+          )
+        : await api.bulkUpdatePermissions(req);
 
+      const diffs = bulkResponseToDiffItems(preview, catalogById);
+      if (diffs.length === 0) {
+        notify('info', 'No effective permission changes would result for the selected members.');
+        return;
+      }
+      setBulkPreviewModal({ req: { ...req, dryRun: false }, diffs });
+    } catch (err) {
+      notify('error', message(err, 'Could not preview bulk changes'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Step 2 of Bulk Edit: commit after reviewing diff in PermissionDiffModal
+  const handleConfirmBulk = async (reason: string) => {
+    if (!bulkPreviewModal) return;
+    setSaving(true);
+    try {
+      const commitReq: BulkPermissionsReq = {
+        ...bulkPreviewModal.req,
+        dryRun: false,
+        ...(reason ? { reason } : {}),
+      };
       if (!sandboxMode) {
-        const res = await api.bulkUpdatePermissions(payload);
-        const byId = new Map(res.updated.map((r) => [r.userId, r]));
-        setUserPermissions((prev) => {
-          const next = { ...prev };
-          for (const [id, r] of byId) next[id] = r;
-          return next;
-        });
+        await api.bulkUpdatePermissions(commitReq);
+        const refreshed = await api.getPermissionMatrix();
+        const map: Record<string, UserPermissionsOut> = {};
+        for (const item of refreshed.users) map[item.user.id] = item;
+        setUserPermissions(map);
+        setUsers(refreshed.users.map((item) => item.user));
       } else {
-        const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
         setUserPermissions((prev) => {
           const next = { ...prev };
-          for (const uid of bulkSelected) {
+          for (const uid of commitReq.userIds) {
             const u = users.find((x) => x.id === uid);
             if (!u) continue;
-            const cur = prev[uid] ?? createDefaultRecord(u);
-            const overrides = { ...cur.overrides };
-            const overrideMeta = { ...(cur.overrideMeta ?? {}) };
-            if (bulkCapState && bulkCapKey) {
-              if (bulkCapState === 'inherit') {
-                delete overrides[bulkCapKey];
-                delete overrideMeta[bulkCapKey];
-              } else {
-                overrides[bulkCapKey] = bulkCapState;
-                overrideMeta[bulkCapKey] = {
-                  updatedBy: principal?.email ?? 'admin@aeroworks.example',
-                  updatedAt: nowStr,
-                  ...(bulkReason.trim() ? { reason: bulkReason.trim() } : {}),
-                };
+            const cur = prev[uid] ?? savedOutFor(u);
+            const nextCaps = commitReq.resetOverrides ? {} : { ...cur.overrides.capabilities };
+            if (commitReq.capabilityOverrides) {
+              for (const [k, v] of Object.entries(commitReq.capabilityOverrides)) {
+                if (v === 'inherit') delete nextCaps[k];
+                else nextCaps[k] = v;
               }
             }
-            next[uid] = {
-              ...cur,
-              role: bulkRole || cur.role,
-              seatTier: bulkSeatTier || cur.seatTier,
-              overrides,
-              overrideMeta,
+            const nextOverrides: UserPermissionOverrides = {
+              capabilities: nextCaps,
+              constraints: commitReq.resetOverrides
+                ? createDefaultOverrides().constraints
+                : cur.overrides.constraints,
             };
+            next[uid] = buildUserPermissionsOut(
+              {
+                ...cur.user,
+                role: commitReq.role ?? cur.user.role,
+                seatTier: commitReq.seatTier ?? normalizeSeatTier(cur.user.seatTier),
+              },
+              nextOverrides,
+              governancePolicy,
+              catalog,
+              roleDefaultsMap,
+            );
           }
           return next;
         });
+        if (commitReq.role || commitReq.seatTier) {
+          setUsers((prev) =>
+            prev.map((u) =>
+              commitReq.userIds.includes(u.id)
+                ? {
+                    ...u,
+                    role: commitReq.role ?? u.role,
+                    seatTier: commitReq.seatTier ?? u.seatTier,
+                  }
+                : u,
+            ),
+          );
+        }
       }
 
-      if (bulkRole || bulkSeatTier) {
-        setUsers((prev) =>
-          prev.map((u) =>
-            bulkSelected.includes(u.id)
-              ? {
-                  ...u,
-                  role: bulkRole || u.role,
-                  seatTier: bulkSeatTier || u.seatTier,
-                }
-              : u,
-          ),
-        );
-      }
-
-      recordAudit('permission.bulk_updated', `${bulkSelected.length} members`, {
-        reason: bulkReason.trim() || 'Bulk permission update',
-        userIds: bulkSelected,
-        ...(bulkRole ? { role: bulkRole } : {}),
-        ...(bulkSeatTier ? { seatTier: bulkSeatTier } : {}),
-        ...(bulkCapState ? { override: `${bulkCapKey}=${bulkCapState}` } : {}),
+      recordAudit('permissions.bulk_updated', `${commitReq.userIds.length} members`, {
+        reason: reason || 'Bulk permission update',
+        updatedCount: commitReq.userIds.length,
+        diff: bulkPreviewModal.diffs.map((d) => ({
+          capability: d.label,
+          before: d.before,
+          after: d.after,
+        })),
       });
 
-      notify('success', `Updated permissions for ${bulkSelected.length} members.`);
+      notify('success', `Applied bulk permission update to ${commitReq.userIds.length} members.`);
+      setBulkPreviewModal(null);
       setShowBulkPanel(false);
       setBulkSelected([]);
       setBulkRole('');
       setBulkSeatTier('');
       setBulkCapState('');
-      setBulkReason('');
+      setBulkResetOverrides(false);
     } catch (err) {
       notify('error', message(err, 'Bulk update failed'));
     } finally {
@@ -489,54 +621,57 @@ export const PermissionsSection: React.FC = () => {
   const groupedCaps = useMemo(() => {
     const q = capQuery.trim().toLowerCase();
     return CATEGORY_ORDER.map((cat) => {
-      const caps = CAPABILITY_CATALOG.filter((c) => {
+      const caps = catalog.filter((c) => {
         if (c.category !== cat) return false;
-        const eff = effectiveMap.get(c.key);
+        const eff = effectiveMap.get(c.id);
         if (capFilter === 'overridden' && eff?.state === 'inherit') return false;
         if (capFilter === 'denied' && eff?.allowed) return false;
-        if (capFilter === 'sensitive' && !c.sensitive) return false;
+        if (capFilter === 'sensitive' && !isSensitiveRisk(c.risk)) return false;
         if (!q) return true;
         return (
           c.label.toLowerCase().includes(q) ||
-          c.key.toLowerCase().includes(q) ||
+          c.id.toLowerCase().includes(q) ||
           c.description.toLowerCase().includes(q)
         );
       });
       return { category: cat, caps };
     }).filter((g) => g.caps.length > 0);
-  }, [capQuery, capFilter, effectiveMap]);
+  }, [catalog, capQuery, capFilter, effectiveMap]);
 
   // Matrix capabilities (filtered by category)
   const matrixCaps = useMemo(() => {
     if (matrixCategory === 'all') {
-      // High-signal subset across all 5 domains when viewing "All" so table stays crisp
-      const keyCaps = [
-        'llm:use',
-        'tools:shell',
-        'mcp:user_servers',
-        'web:fetch',
-        'boards:write',
-        'git:force_push',
-        'parts:release',
-        'machines:pair',
-        'bots:operate',
-        'files:external_share',
-        'secrets:manage',
-        'admin:manage',
+      const keyIds = [
+        'ai.llm.use',
+        'tools.shell.exec',
+        'tools.mcp.use',
+        'tools.web.fetch',
+        'boards.write',
+        'git.force_push',
+        'parts.release',
+        'machines.pair',
+        'compute.bots.operate',
+        'collab.files.share_external',
+        'secrets.manage',
+        'admin.manage',
       ];
-      return CAPABILITY_CATALOG.filter((c) => keyCaps.includes(c.key));
+      return catalog.filter((c) => keyIds.includes(c.id));
     }
-    return CAPABILITY_CATALOG.filter((c) => c.category === matrixCategory);
-  }, [matrixCategory]);
+    return catalog.filter((c) => c.category === matrixCategory);
+  }, [catalog, matrixCategory]);
 
-  // Permission-related audit entries
+  // Permission-related audit entries (matches Rust backend action names)
   const permissionAuditEntries = useMemo(() => {
     const q = historyQuery.trim().toLowerCase();
     return auditLogs.filter((entry) => {
       const isPerm =
-        entry.action.startsWith('permission.') ||
+        entry.action.startsWith('permission') ||
+        entry.action === 'user.permissions_updated' ||
+        entry.action === 'user.permissions_reset' ||
+        entry.action === 'user.seat_tier_changed' ||
         entry.action === 'user.role_changed' ||
-        entry.action === 'user.status_changed';
+        entry.action === 'user.status_changed' ||
+        entry.action === 'governance_policy.updated';
       if (!isPerm) return false;
       if (!q) return true;
       const detailsText = entry.details ? JSON.stringify(entry.details).toLowerCase() : '';
@@ -555,18 +690,10 @@ export const PermissionsSection: React.FC = () => {
     );
   };
 
-  const inspectCap: CapabilityDefinition | null = inspectCapKey
-    ? CAPABILITY_BY_KEY.get(inspectCapKey) ?? null
-    : null;
-  const inspectEff = inspectCap && activeRecord
-    ? resolveEffectiveCapability(inspectCap, activeRecord, orgHardDenies)
-    : null;
-
-  const simulatedCap = CAPABILITY_BY_KEY.get(simulatedCapKey) ?? CAPABILITY_CATALOG[0];
-  const simulatedEff =
-    activeRecord && simulatedCap
-      ? resolveEffectiveCapability(simulatedCap, activeRecord, orgHardDenies)
-      : null;
+  const inspectCap = inspectCapId ? catalogById.get(inspectCapId) ?? null : null;
+  const inspectEff = inspectCap ? effectiveMap.get(inspectCap.id) ?? null : null;
+  const simulatedCap = catalogById.get(simulatedCapId) ?? catalog[0];
+  const simulatedEff = simulatedCap ? effectiveMap.get(simulatedCap.id) ?? null : null;
 
   return (
     <div className="perm-root">
@@ -654,11 +781,11 @@ export const PermissionsSection: React.FC = () => {
         </div>
       </div>
 
-      {/* Inline Bulk Assignment Drawer */}
+      {/* Inline Bulk Assignment Drawer (Step 1 -> dryRun diff preview modal) */}
       {showBulkPanel && bulkSelected.length > 0 && (
         <Panel
           title={`Bulk update (${bulkSelected.length} members)`}
-          meta="Atomic & audited"
+          meta="Server dry-run preview before apply"
           actions={
             <button
               type="button"
@@ -669,7 +796,7 @@ export const PermissionsSection: React.FC = () => {
             </button>
           }
         >
-          <form className="panel-body stack" onSubmit={(e) => void handleApplyBulk(e)}>
+          <form className="panel-body stack" onSubmit={(e) => void handlePreviewBulk(e)}>
             <div className="form-grid three">
               <label className="field">
                 <span className="field-cap">Assign Base Role (optional)</span>
@@ -697,7 +824,7 @@ export const PermissionsSection: React.FC = () => {
                   onChange={(e) => setBulkSeatTier(e.target.value as SeatTier | '')}
                 >
                   <option value="">Keep current tiers</option>
-                  <option value="full">Full Enterprise Seat ($49/mo)</option>
+                  <option value="enterprise_full">Full Enterprise Seat ($49/mo)</option>
                   <option value="bot_only">Persistent Bot Tier ($5/mo)</option>
                 </select>
               </label>
@@ -708,12 +835,12 @@ export const PermissionsSection: React.FC = () => {
                   <select
                     aria-label="Bulk capability"
                     className="select"
-                    value={bulkCapKey}
-                    onChange={(e) => setBulkCapKey(e.target.value)}
+                    value={bulkCapId}
+                    onChange={(e) => setBulkCapId(e.target.value)}
                   >
-                    {CAPABILITY_CATALOG.map((c) => (
-                      <option key={c.key} value={c.key}>
-                        {c.label} ({c.key})
+                    {catalog.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.label} ({c.id})
                       </option>
                     ))}
                   </select>
@@ -733,15 +860,16 @@ export const PermissionsSection: React.FC = () => {
             </div>
 
             <div className="row">
-              <input
-                className="input"
-                aria-label="Bulk update reason"
-                placeholder="Audit reason for bulk change (e.g. Q4 security audit lock)…"
-                value={bulkReason}
-                onChange={(e) => setBulkReason(e.target.value)}
-              />
+              <label className="row tight">
+                <input
+                  type="checkbox"
+                  checked={bulkResetOverrides}
+                  onChange={(e) => setBulkResetOverrides(e.target.checked)}
+                />
+                <span className="sm dim">Reset existing per-user overrides first</span>
+              </label>
               <button type="submit" className="btn btn-primary btn-sm" disabled={saving}>
-                {saving ? 'Applying…' : `Apply to ${bulkSelected.length} members`}
+                {saving ? 'Computing preview…' : `Preview Changes (${bulkSelected.length})`}
               </button>
             </div>
           </form>
@@ -789,7 +917,7 @@ export const PermissionsSection: React.FC = () => {
                     ['all', 'All'],
                     ['overridden', 'Overridden'],
                     ['bot_only', 'Bot-Only'],
-                    ['full', 'Full Seat'],
+                    ['enterprise_full', 'Full Seat'],
                     ['admins', 'Admins'],
                   ] as Array<[RosterFilter, string]>
                 ).map(([id, label]) => (
@@ -812,8 +940,9 @@ export const PermissionsSection: React.FC = () => {
                 </Empty>
               ) : (
                 filteredUsers.map((u) => {
-                  const rec = savedRecordFor(u);
-                  const overrideCount = Object.keys(rec.overrides).length;
+                  const rec = savedOutFor(u);
+                  const tier = normalizeSeatTier(rec.user.seatTier);
+                  const overrideCount = Object.keys(rec.overrides.capabilities).length;
                   const active = selectedUser?.id === u.id;
                   const checked = bulkSelected.includes(u.id);
                   return (
@@ -842,9 +971,9 @@ export const PermissionsSection: React.FC = () => {
                           </span>
                           <span className="perm-user-email trunc">{u.email}</span>
                           <span className="perm-user-badges">
-                            <Tag>{roleLabel(rec.role)}</Tag>
-                            <Tag tone={rec.seatTier === 'bot_only' ? 'warn' : 'plain'}>
-                              {rec.seatTier === 'bot_only' ? 'Bot · $5' : 'Full · $49'}
+                            <Tag>{roleLabel(rec.user.role)}</Tag>
+                            <Tag tone={tier === 'bot_only' ? 'warn' : 'plain'}>
+                              {tier === 'bot_only' ? 'Bot · $5' : 'Full · $49'}
                             </Tag>
                             {overrideCount > 0 && (
                               <Tag tone="accent">
@@ -863,7 +992,7 @@ export const PermissionsSection: React.FC = () => {
 
           {/* Right Detail Editor */}
           <div className="perm-detail">
-            {!selectedUser || !activeRecord || !savedSelectedRecord ? (
+            {!selectedUser || !activeDraft || !savedSelectedOut ? (
               <Panel title="Per-User Permissions">
                 <Empty title="Select a member" icon="people" variant="compact">
                   Choose a member from the roster to inspect and customize their permissions.
@@ -871,30 +1000,32 @@ export const PermissionsSection: React.FC = () => {
               </Panel>
             ) : (
               <>
-                {/* Member Identity & Seat Header */}
-                <Panel
-                  title={
-                    <span className="row tight">
-                      <span>{personName(selectedUser.displayName, selectedUser.email)}</span>
-                      {selectedUser.id === principal?.userId && (
-                        <Tag tone="plain">You</Tag>
-                      )}
-                      <Status
-                        tone={
-                          selectedUser.status === 'active'
-                            ? 'ok'
-                            : selectedUser.status === 'invited'
-                              ? 'accent'
-                              : 'bad'
-                        }
-                      >
-                        {selectedUser.status}
-                      </Status>
-                    </span>
-                  }
-                  meta={selectedUser.email}
-                  actions={
-                    <>
+                {/* Member Identity & Seat Header (wraps cleanly on narrow screens) */}
+                <section className="panel">
+                  <header className="panel-head perm-panel-head">
+                    <div className="perm-member-head-id">
+                      <div className="row tight perm-wrap-row">
+                        <h3 className="panel-title break-soft">
+                          {personName(selectedUser.displayName, selectedUser.email)}
+                        </h3>
+                        {selectedUser.id === principal?.userId && <Tag tone="plain">You</Tag>}
+                        <Status
+                          tone={
+                            selectedUser.status === 'active'
+                              ? 'ok'
+                              : selectedUser.status === 'invited'
+                                ? 'accent'
+                                : 'bad'
+                          }
+                        >
+                          {selectedUser.status}
+                        </Status>
+                      </div>
+                      <div className="perm-member-head-email mono sm faint break">
+                        {selectedUser.email}
+                      </div>
+                    </div>
+                    <div className="row tight perm-wrap-row">
                       <button
                         type="button"
                         className={`btn btn-sm${previewAsUser ? ' btn-primary' : ''}`}
@@ -908,23 +1039,23 @@ export const PermissionsSection: React.FC = () => {
                         className="btn btn-sm"
                         disabled={
                           saving ||
-                          (Object.keys(savedSelectedRecord.overrides).length === 0 &&
-                            Object.keys(activeRecord.overrides).length === 0)
+                          (Object.keys(savedSelectedOut.overrides.capabilities).length === 0 &&
+                            Object.keys(activeDraft.overrides.capabilities).length === 0)
                         }
                         onClick={() => void handleResetToRoleDefaults()}
                       >
                         Reset to Role Default
                       </button>
-                    </>
-                  }
-                >
+                    </div>
+                  </header>
+
                   <div className="panel-body perm-user-head-grid">
                     <label className="field">
                       <span className="field-cap">Base Role</span>
                       <select
                         aria-label="Member base role"
                         className="select"
-                        value={activeRecord.role}
+                        value={activeDraft.role}
                         onChange={(e) => setDraftRole(e.target.value as Role)}
                       >
                         {ROLE_OPTIONS.map(([id, label]) => (
@@ -943,36 +1074,36 @@ export const PermissionsSection: React.FC = () => {
                       <div className="seg perm-seat-seg" role="group" aria-label="Seat tier">
                         <button
                           type="button"
-                          className={activeRecord.seatTier === 'full' ? 'on' : ''}
-                          aria-pressed={activeRecord.seatTier === 'full'}
-                          onClick={() => setDraftSeatTier('full')}
+                          className={activeDraft.seatTier === 'enterprise_full' ? 'on' : ''}
+                          aria-pressed={activeDraft.seatTier === 'enterprise_full'}
+                          onClick={() => setDraftSeatTier('enterprise_full')}
                         >
                           Full Enterprise · $49/mo
                         </button>
                         <button
                           type="button"
-                          className={activeRecord.seatTier === 'bot_only' ? 'on' : ''}
-                          aria-pressed={activeRecord.seatTier === 'bot_only'}
+                          className={activeDraft.seatTier === 'bot_only' ? 'on' : ''}
+                          aria-pressed={activeDraft.seatTier === 'bot_only'}
                           onClick={() => setDraftSeatTier('bot_only')}
                         >
                           Persistent Bot · $5/mo
                         </button>
                       </div>
                       <span className="field-hint">
-                        {activeRecord.seatTier === 'bot_only'
-                          ? 'Bot-Only seats are scoped to autonomous bots, AI models, and sandboxes.'
+                        {activeDraft.seatTier === 'bot_only'
+                          ? 'Bot-Only seats are scoped to autonomous bots, AI models, and read-only context.'
                           : 'Full seats unlock desktop pairing, boards, libraries, and admin workflows.'}
                       </span>
                     </div>
                   </div>
-                </Panel>
+                </section>
 
                 {/* Preview as User Interactive Simulator */}
                 {previewAsUser && simulatedCap && simulatedEff && (
                   <Panel
                     className="perm-preview-panel"
                     title={`Previewing as ${personName(selectedUser.displayName, selectedUser.email)}`}
-                    meta={`${roleLabel(activeRecord.role)} · ${SEAT_TIER_LABELS[activeRecord.seatTier].badge}`}
+                    meta={`${roleLabel(activeDraft.role)} · ${SEAT_TIER_LABELS[activeDraft.seatTier].badge}`}
                     actions={
                       <button
                         type="button"
@@ -989,12 +1120,18 @@ export const PermissionsSection: React.FC = () => {
                           <div className="field-cap">Visible Portal Surfaces</div>
                           <div className="perm-chip-row">
                             <Tag tone="ok">Overview</Tag>
-                            {effectiveMap.get('boards:read')?.allowed && <Tag tone="ok">Boards</Tag>}
-                            {effectiveMap.get('parts:read')?.allowed && <Tag tone="ok">Part Library</Tag>}
-                            {effectiveMap.get('orders:read')?.allowed && <Tag tone="ok">Purchasing</Tag>}
-                            {activeRecord.role !== 'external_reviewer' && <Tag tone="ok">Workspace</Tag>}
-                            {(effectiveMap.get('admin:manage')?.allowed ||
-                              effectiveMap.get('audit:read')?.allowed) && (
+                            {effectiveMap.get('boards.read')?.allowed && <Tag tone="ok">Boards</Tag>}
+                            {effectiveMap.get('parts.read')?.allowed && (
+                              <Tag tone="ok">Part Library</Tag>
+                            )}
+                            {effectiveMap.get('orders.read')?.allowed && (
+                              <Tag tone="ok">Purchasing</Tag>
+                            )}
+                            {activeDraft.role !== 'external_reviewer' && (
+                              <Tag tone="ok">Workspace</Tag>
+                            )}
+                            {(effectiveMap.get('admin.manage')?.allowed ||
+                              effectiveMap.get('audit.read')?.allowed) && (
                               <Tag tone="accent">Admin</Tag>
                             )}
                           </div>
@@ -1003,16 +1140,16 @@ export const PermissionsSection: React.FC = () => {
                           <div className="field-cap">Effective Quotas</div>
                           <div className="mono sm dim">
                             Spend:{' '}
-                            {activeRecord.quotas.monthlySpendCapCents !== null
-                              ? `$${(activeRecord.quotas.monthlySpendCapCents / 100).toFixed(0)}/mo`
+                            {activeDraft.overrides.constraints.monthlySpendCapCents != null
+                              ? `$${(activeDraft.overrides.constraints.monthlySpendCapCents / 100).toFixed(0)}/mo`
                               : 'Org default'}{' '}
                             · Effort:{' '}
-                            {activeRecord.quotas.effortCap
-                              ? EFFORT_LABELS[activeRecord.quotas.effortCap]
+                            {activeDraft.overrides.constraints.maxEffort
+                              ? EFFORT_LABELS[activeDraft.overrides.constraints.maxEffort]
                               : 'Org default'}{' '}
                             · Compute:{' '}
-                            {activeRecord.quotas.computeHoursCap !== null
-                              ? `${activeRecord.quotas.computeHoursCap}h/mo`
+                            {activeDraft.overrides.constraints.monthlyComputeCreditCap != null
+                              ? `${activeDraft.overrides.constraints.monthlyComputeCreditCap} cr/mo`
                               : 'Org default'}
                           </div>
                         </div>
@@ -1024,12 +1161,12 @@ export const PermissionsSection: React.FC = () => {
                           <select
                             aria-label="Simulate capability"
                             className="select"
-                            value={simulatedCapKey}
-                            onChange={(e) => setSimulatedCapKey(e.target.value)}
+                            value={simulatedCapId}
+                            onChange={(e) => setSimulatedCapId(e.target.value)}
                           >
-                            {CAPABILITY_CATALOG.map((c) => (
-                              <option key={c.key} value={c.key}>
-                                {c.label} ({c.key})
+                            {catalog.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.label} ({c.id})
                               </option>
                             ))}
                           </select>
@@ -1047,7 +1184,7 @@ export const PermissionsSection: React.FC = () => {
                           <p className="prose">
                             {simulatedEff.allowed
                               ? `${personName(selectedUser.displayName, selectedUser.email)} can perform "${simulatedCap.label}".`
-                              : simulatedCap.denialHint}
+                              : simulatedCap.denialHint ?? simulatedEff.explanation}
                           </p>
                         </div>
                       </div>
@@ -1061,7 +1198,7 @@ export const PermissionsSection: React.FC = () => {
                     type="search"
                     aria-label="Filter capabilities"
                     className="input perm-cap-search"
-                    placeholder="Filter capabilities by name or key (e.g. tools:shell, git:)…"
+                    placeholder="Filter capabilities by name or key (e.g. tools.shell, git.)…"
                     value={capQuery}
                     onChange={(e) => setCapQuery(e.target.value)}
                   />
@@ -1086,7 +1223,7 @@ export const PermissionsSection: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Grouped Capability Categories */}
+                {/* Grouped Capability Categories (6 Rust domains) */}
                 {groupedCaps.length === 0 ? (
                   <Panel title="Capabilities">
                     <Empty title="No capabilities match this filter" variant="compact">
@@ -1096,18 +1233,22 @@ export const PermissionsSection: React.FC = () => {
                 ) : (
                   groupedCaps.map(({ category, caps }) => {
                     const meta = CATEGORY_META[category];
-                    const allowedCount = caps.filter((c) => effectiveMap.get(c.key)?.allowed).length;
+                    const allowedCount = caps.filter((c) => effectiveMap.get(c.id)?.allowed).length;
                     const overrideCount = caps.filter(
-                      (c) => effectiveMap.get(c.key)?.state !== 'inherit',
+                      (c) => effectiveMap.get(c.id)?.state !== 'inherit',
                     ).length;
                     const collapsed = Boolean(collapsedCats[category]);
 
                     return (
-                      <Panel
-                        key={category}
-                        title={meta.label}
-                        meta={`${allowedCount}/${caps.length} allowed${overrideCount > 0 ? ` · ${overrideCount} overridden` : ''}`}
-                        actions={
+                      <section key={category} className="panel">
+                        <header className="panel-head perm-panel-head">
+                          <div className="perm-cat-head-text">
+                            <h3 className="panel-title">{meta.label}</h3>
+                            <span className="panel-meta">
+                              {allowedCount}/{caps.length} allowed
+                              {overrideCount > 0 ? ` · ${overrideCount} overridden` : ''}
+                            </span>
+                          </div>
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"
@@ -1120,33 +1261,26 @@ export const PermissionsSection: React.FC = () => {
                           >
                             {collapsed ? 'Expand' : 'Collapse'}
                           </button>
-                        }
-                      >
+                        </header>
                         {!collapsed && (
                           <div className="perm-cap-list">
                             {caps.map((cap) => {
-                              const eff = effectiveMap.get(cap.key);
+                              const eff = effectiveMap.get(cap.id);
                               if (!eff) return null;
                               const isOverridden = eff.state !== 'inherit';
                               const isBlockedAllow =
                                 eff.state === 'allow' &&
                                 !eff.allowed &&
-                                (eff.orgHardDenied || !eff.seatTierAllowed);
-                              const cannotAllow = eff.orgHardDenied || !eff.seatTierAllowed;
+                                (eff.orgHardDenied || eff.seatTierBlocked);
+                              const cannotAllow = eff.orgHardDenied || eff.seatTierBlocked;
                               const cannotDeny =
-                                isLockedLastAdmin && cap.key === 'admin:manage';
-                              const sourceLabel =
-                                eff.source === 'org_hard_deny'
-                                  ? 'Org hard-deny'
-                                  : eff.source === 'seat_tier'
-                                    ? 'Bot-only tier'
-                                    : eff.source === 'user_override'
-                                      ? 'User override'
-                                      : `${roleLabel(activeRecord.role)} default`;
+                                isLockedLastAdmin && cap.id === 'admin.manage';
+                              const sourceLabel = sourceDisplayLabel(eff.source, activeDraft.role);
+                              const sensitive = isSensitiveRisk(cap.risk);
 
                               return (
                                 <div
-                                  key={cap.key}
+                                  key={cap.id}
                                   className={`perm-cap-row${isOverridden ? ' overridden' : ''}${
                                     eff.orgHardDenied || isBlockedAllow ? ' locked' : ''
                                   }`}
@@ -1154,8 +1288,8 @@ export const PermissionsSection: React.FC = () => {
                                   <div className="perm-cap-info">
                                     <div className="perm-cap-title-row">
                                       <span className="cell-main">{cap.label}</span>
-                                      <code className="perm-cap-key">{cap.key}</code>
-                                      {cap.sensitive && <Tag tone="warn">Sensitive</Tag>}
+                                      <code className="perm-cap-key">{cap.id}</code>
+                                      {sensitive && <Tag tone="warn">{cap.risk}</Tag>}
                                       {isOverridden && !isBlockedAllow && (
                                         <Tag tone="accent">Overridden</Tag>
                                       )}
@@ -1167,7 +1301,7 @@ export const PermissionsSection: React.FC = () => {
                                       {eff.orgHardDenied && !isBlockedAllow && (
                                         <Tag tone="bad">Org hard-deny</Tag>
                                       )}
-                                      {!eff.orgHardDenied && !eff.seatTierAllowed && !isBlockedAllow && (
+                                      {!eff.orgHardDenied && eff.seatTierBlocked && !isBlockedAllow && (
                                         <Tag tone="warn">Full seat only</Tag>
                                       )}
                                     </div>
@@ -1200,7 +1334,7 @@ export const PermissionsSection: React.FC = () => {
                                         type="button"
                                         className={eff.state === 'inherit' ? 'on' : ''}
                                         aria-pressed={eff.state === 'inherit'}
-                                        onClick={() => setCapOverride(cap.key, 'inherit')}
+                                        onClick={() => setCapOverride(cap.id, 'inherit')}
                                       >
                                         Inherit ({eff.roleDefault ? 'Allow' : 'Deny'})
                                       </button>
@@ -1217,17 +1351,17 @@ export const PermissionsSection: React.FC = () => {
                                         disabled={cannotAllow && eff.state !== 'allow'}
                                         title={
                                           eff.orgHardDenied
-                                            ? `Org hard-deny: ${eff.orgHardDenyReason}`
-                                            : !eff.seatTierAllowed
+                                            ? 'Blocked by org hard-deny policy'
+                                            : eff.seatTierBlocked
                                               ? 'Unavailable on Bot-Only ($5/mo) tier'
                                               : undefined
                                         }
                                         onClick={() => {
                                           if (cannotAllow) {
-                                            setInspectCapKey(cap.key);
+                                            setInspectCapId(cap.id);
                                             return;
                                           }
-                                          setCapOverride(cap.key, 'allow');
+                                          setCapOverride(cap.id, 'allow');
                                         }}
                                       >
                                         {isBlockedAllow ? 'Allow (Blocked)' : 'Allow'}
@@ -1241,10 +1375,10 @@ export const PermissionsSection: React.FC = () => {
                                         disabled={cannotDeny}
                                         title={
                                           cannotDeny
-                                            ? 'Cannot revoke admin:manage from the last active Org Admin'
+                                            ? 'Cannot revoke admin.manage from the last active Org Admin'
                                             : undefined
                                         }
-                                        onClick={() => setCapOverride(cap.key, 'deny')}
+                                        onClick={() => setCapOverride(cap.id, 'deny')}
                                       >
                                         Deny
                                       </button>
@@ -1254,7 +1388,7 @@ export const PermissionsSection: React.FC = () => {
                                       type="button"
                                       className="btn btn-ghost btn-sm perm-why-btn"
                                       aria-label={`Explain ${cap.label}`}
-                                      onClick={() => setInspectCapKey(cap.key)}
+                                      onClick={() => setInspectCapId(cap.id)}
                                     >
                                       Why?
                                     </button>
@@ -1264,7 +1398,7 @@ export const PermissionsSection: React.FC = () => {
                             })}
                           </div>
                         )}
-                      </Panel>
+                      </section>
                     );
                   })
                 )}
@@ -1286,8 +1420,8 @@ export const PermissionsSection: React.FC = () => {
                           aria-label="Monthly AI Spend Cap"
                           placeholder="Inherit org default"
                           value={
-                            activeRecord.quotas.monthlySpendCapCents !== null
-                              ? String(activeRecord.quotas.monthlySpendCapCents / 100)
+                            activeDraft.overrides.constraints.monthlySpendCapCents != null
+                              ? String(activeDraft.overrides.constraints.monthlySpendCapCents / 100)
                               : ''
                           }
                           onChange={(e) => {
@@ -1296,10 +1430,13 @@ export const PermissionsSection: React.FC = () => {
                               prev
                                 ? {
                                     ...prev,
-                                    quotas: {
-                                      ...prev.quotas,
-                                      monthlySpendCapCents:
-                                        raw === '' ? null : Math.max(0, Math.round(Number(raw) * 100)),
+                                    overrides: {
+                                      ...prev.overrides,
+                                      constraints: {
+                                        ...prev.overrides.constraints,
+                                        monthlySpendCapCents:
+                                          raw === '' ? null : Math.max(0, Math.round(Number(raw) * 100)),
+                                      },
                                     },
                                   }
                                 : prev,
@@ -1313,16 +1450,19 @@ export const PermissionsSection: React.FC = () => {
                         <select
                           aria-label="Max Reasoning Effort"
                           className="select"
-                          value={activeRecord.quotas.effortCap ?? ''}
+                          value={activeDraft.overrides.constraints.maxEffort ?? ''}
                           onChange={(e) => {
                             const v = e.target.value as EffortLevel | '';
                             setDraft((prev) =>
                               prev
                                 ? {
                                     ...prev,
-                                    quotas: {
-                                      ...prev.quotas,
-                                      effortCap: v === '' ? null : v,
+                                    overrides: {
+                                      ...prev.overrides,
+                                      constraints: {
+                                        ...prev.overrides.constraints,
+                                        maxEffort: v === '' ? null : v,
+                                      },
                                     },
                                   }
                                 : prev,
@@ -1338,17 +1478,17 @@ export const PermissionsSection: React.FC = () => {
                       </label>
 
                       <label className="field">
-                        <span className="field-cap">Cloud Compute Cap (hours/mo)</span>
+                        <span className="field-cap">Compute Credit Cap (credits/mo)</span>
                         <input
                           type="number"
                           min={0}
                           step={5}
                           className="input mono"
-                          aria-label="Cloud Compute Cap"
+                          aria-label="Compute Credit Cap"
                           placeholder="Inherit org default"
                           value={
-                            activeRecord.quotas.computeHoursCap !== null
-                              ? String(activeRecord.quotas.computeHoursCap)
+                            activeDraft.overrides.constraints.monthlyComputeCreditCap != null
+                              ? String(activeDraft.overrides.constraints.monthlyComputeCreditCap)
                               : ''
                           }
                           onChange={(e) => {
@@ -1357,10 +1497,13 @@ export const PermissionsSection: React.FC = () => {
                               prev
                                 ? {
                                     ...prev,
-                                    quotas: {
-                                      ...prev.quotas,
-                                      computeHoursCap:
-                                        raw === '' ? null : Math.max(0, Number(raw)),
+                                    overrides: {
+                                      ...prev.overrides,
+                                      constraints: {
+                                        ...prev.overrides.constraints,
+                                        monthlyComputeCreditCap:
+                                          raw === '' ? null : Math.max(0, Math.round(Number(raw))),
+                                      },
                                     },
                                   }
                                 : prev,
@@ -1371,10 +1514,12 @@ export const PermissionsSection: React.FC = () => {
                     </div>
 
                     <div className="field">
-                      <span className="field-cap">Allowed AI Providers (leave all unchecked to inherit org policy)</span>
+                      <span className="field-cap">
+                        Allowed AI Providers (leave all unchecked to inherit org policy)
+                      </span>
                       <div className="perm-chip-row">
                         {ALL_PROVIDERS.map((prov) => {
-                          const list = activeRecord.quotas.allowedProviders;
+                          const list = activeDraft.overrides.constraints.allowedProviders ?? null;
                           const on = list !== null && list.includes(prov);
                           return (
                             <button
@@ -1385,15 +1530,18 @@ export const PermissionsSection: React.FC = () => {
                               onClick={() => {
                                 setDraft((prev) => {
                                   if (!prev) return prev;
-                                  const cur = prev.quotas.allowedProviders ?? [];
+                                  const cur = prev.overrides.constraints.allowedProviders ?? [];
                                   const next = cur.includes(prov)
                                     ? cur.filter((p) => p !== prov)
                                     : [...cur, prov];
                                   return {
                                     ...prev,
-                                    quotas: {
-                                      ...prev.quotas,
-                                      allowedProviders: next.length === 0 ? null : next,
+                                    overrides: {
+                                      ...prev.overrides,
+                                      constraints: {
+                                        ...prev.overrides.constraints,
+                                        allowedProviders: next.length === 0 ? null : next,
+                                      },
                                     },
                                   };
                                 });
@@ -1412,20 +1560,24 @@ export const PermissionsSection: React.FC = () => {
                         <input
                           className="input mono"
                           placeholder="e.g. st.com, ti.com, digikey.com"
-                          value={activeRecord.quotas.webDomainAllowlist.join(', ')}
-                          onChange={(e) =>
+                          value={(activeDraft.overrides.constraints.webDomainAllowlist ?? []).join(', ')}
+                          onChange={(e) => {
+                            const list = parseList(e.target.value);
                             setDraft((prev) =>
                               prev
                                 ? {
                                     ...prev,
-                                    quotas: {
-                                      ...prev.quotas,
-                                      webDomainAllowlist: parseList(e.target.value),
+                                    overrides: {
+                                      ...prev.overrides,
+                                      constraints: {
+                                        ...prev.overrides.constraints,
+                                        webDomainAllowlist: list.length ? list : null,
+                                      },
                                     },
                                   }
                                 : prev,
-                            )
-                          }
+                            );
+                          }}
                         />
                       </label>
 
@@ -1434,15 +1586,18 @@ export const PermissionsSection: React.FC = () => {
                         <input
                           className="input mono"
                           placeholder="e.g. pastebin.com, *"
-                          value={activeRecord.quotas.webDomainDenylist.join(', ')}
+                          value={activeDraft.overrides.constraints.webDomainDenylist.join(', ')}
                           onChange={(e) =>
                             setDraft((prev) =>
                               prev
                                 ? {
                                     ...prev,
-                                    quotas: {
-                                      ...prev.quotas,
-                                      webDomainDenylist: parseList(e.target.value),
+                                    overrides: {
+                                      ...prev.overrides,
+                                      constraints: {
+                                        ...prev.overrides.constraints,
+                                        webDomainDenylist: parseList(e.target.value),
+                                      },
                                     },
                                   }
                                 : prev,
@@ -1458,20 +1613,24 @@ export const PermissionsSection: React.FC = () => {
                         <input
                           className="input mono"
                           placeholder="e.g. pcbparts, backplane"
-                          value={activeRecord.quotas.mcpServerAllowlist.join(', ')}
-                          onChange={(e) =>
+                          value={(activeDraft.overrides.constraints.mcpAllowlist ?? []).join(', ')}
+                          onChange={(e) => {
+                            const list = parseList(e.target.value);
                             setDraft((prev) =>
                               prev
                                 ? {
                                     ...prev,
-                                    quotas: {
-                                      ...prev.quotas,
-                                      mcpServerAllowlist: parseList(e.target.value),
+                                    overrides: {
+                                      ...prev.overrides,
+                                      constraints: {
+                                        ...prev.overrides.constraints,
+                                        mcpAllowlist: list.length ? list : null,
+                                      },
                                     },
                                   }
                                 : prev,
-                            )
-                          }
+                            );
+                          }}
                         />
                       </label>
 
@@ -1480,15 +1639,18 @@ export const PermissionsSection: React.FC = () => {
                         <input
                           className="input mono"
                           placeholder="e.g. untrusted-mcp"
-                          value={activeRecord.quotas.mcpServerDenylist.join(', ')}
+                          value={activeDraft.overrides.constraints.mcpDenylist.join(', ')}
                           onChange={(e) =>
                             setDraft((prev) =>
                               prev
                                 ? {
                                     ...prev,
-                                    quotas: {
-                                      ...prev.quotas,
-                                      mcpServerDenylist: parseList(e.target.value),
+                                    overrides: {
+                                      ...prev.overrides,
+                                      constraints: {
+                                        ...prev.overrides.constraints,
+                                        mcpDenylist: parseList(e.target.value),
+                                      },
                                     },
                                   }
                                 : prev,
@@ -1516,7 +1678,13 @@ export const PermissionsSection: React.FC = () => {
                         type="button"
                         className="btn btn-sm"
                         disabled={saving}
-                        onClick={() => setDraft(structuredClone(savedSelectedRecord))}
+                        onClick={() =>
+                          setDraft({
+                            role: savedSelectedOut.user.role,
+                            seatTier: normalizeSeatTier(savedSelectedOut.user.seatTier),
+                            overrides: structuredClone(savedSelectedOut.overrides),
+                          })
+                        }
                       >
                         Discard
                       </button>
@@ -1578,7 +1746,10 @@ export const PermissionsSection: React.FC = () => {
               <span className="perm-cell-badge ov-deny">✕</span> Override Deny
             </span>
             <span className="perm-legend-item">
-              <span className="perm-cell-badge org-lock">⊘</span> Org Hard-Deny / Bot Tier
+              <span className="perm-cell-badge org-lock">⊘</span> Org Hard-Deny
+            </span>
+            <span className="perm-legend-item">
+              <span className="perm-cell-badge bot-lock">B⊘</span> Bot-Only Tier ($5)
             </span>
           </div>
 
@@ -1588,16 +1759,18 @@ export const PermissionsSection: React.FC = () => {
                 <tr>
                   <th className="perm-sticky-col">Member</th>
                   {matrixCaps.map((cap) => (
-                    <th key={cap.key} title={`${cap.label} (${cap.key})`}>
+                    <th key={cap.id} title={`${cap.label} (${cap.id})`}>
                       <div className="perm-matrix-th">{cap.label}</div>
-                      <div className="mono sm faint">{cap.key}</div>
+                      <div className="perm-matrix-id mono faint">{cap.id}</div>
                     </th>
                   ))}
                 </tr>
               </thead>
               <tbody>
                 {filteredUsers.map((u) => {
-                  const rec = savedRecordFor(u);
+                  const rec = savedOutFor(u);
+                  const tier = normalizeSeatTier(rec.user.seatTier);
+                  const effById = new Map(rec.effective.capabilities.map((e) => [e.id, e]));
                   return (
                     <tr key={u.id}>
                       <td className="perm-sticky-col">
@@ -1608,10 +1781,10 @@ export const PermissionsSection: React.FC = () => {
                             checked={bulkSelected.includes(u.id)}
                             onChange={() => toggleBulkUser(u.id)}
                           />
-                          <div>
+                          <div className="perm-matrix-member">
                             <button
                               type="button"
-                              className="perm-link-btn"
+                              className="perm-link-btn break-soft"
                               onClick={() => {
                                 setSelectedUserId(u.id);
                                 setSubMode('user');
@@ -1620,45 +1793,48 @@ export const PermissionsSection: React.FC = () => {
                               {personName(u.displayName, u.email)}
                             </button>
                             <div className="cell-sub">
-                              {roleLabel(rec.role)} · {rec.seatTier === 'bot_only' ? '$5 Bot' : '$49 Full'}
+                              {roleLabel(rec.user.role)} · {tier === 'bot_only' ? '$5 Bot' : '$49 Full'}
                             </div>
                           </div>
                         </div>
                       </td>
                       {matrixCaps.map((cap) => {
-                        const eff = resolveEffectiveCapability(cap, rec, orgHardDenies);
+                        const eff = effById.get(cap.id);
+                        if (!eff) return <td key={cap.id} className="perm-matrix-td">—</td>;
                         const cls =
-                          eff.source === 'org_hard_deny' || eff.source === 'seat_tier'
+                          eff.source === 'org_hard_deny'
                             ? 'org-lock'
-                            : eff.source === 'user_override'
-                              ? eff.allowed
+                            : eff.source === 'seat_tier'
+                              ? 'bot-lock'
+                              : eff.source === 'user_override_allow'
                                 ? 'ov-allow'
-                                : 'ov-deny'
-                              : eff.allowed
-                                ? 'role-allow'
-                                : 'role-deny';
+                                : eff.source === 'user_override_deny'
+                                  ? 'ov-deny'
+                                  : eff.allowed
+                                    ? 'role-allow'
+                                    : 'role-deny';
                         const sym =
                           eff.source === 'org_hard_deny'
                             ? '⊘'
                             : eff.source === 'seat_tier'
                               ? 'B⊘'
-                              : eff.source === 'user_override'
-                                ? eff.allowed
-                                  ? '✓+'
-                                  : '✕'
-                                : eff.allowed
-                                  ? '✓'
-                                  : '·';
+                              : eff.source === 'user_override_allow'
+                                ? '✓+'
+                                : eff.source === 'user_override_deny'
+                                  ? '✕'
+                                  : eff.allowed
+                                    ? '✓'
+                                    : '·';
                         return (
-                          <td key={cap.key} className="perm-matrix-td">
+                          <td key={cap.id} className="perm-matrix-td">
                             <button
                               type="button"
                               className={`perm-cell-btn ${cls}`}
-                              title={`${personName(u.displayName, u.email)} · ${cap.key}: ${eff.reason}`}
+                              title={`${personName(u.displayName, u.email)} · ${cap.id}: ${eff.explanation}`}
                               onClick={() => {
                                 setSelectedUserId(u.id);
                                 setSubMode('user');
-                                setInspectCapKey(cap.key);
+                                setInspectCapId(cap.id);
                               }}
                             >
                               {sym}
@@ -1719,27 +1895,41 @@ export const PermissionsSection: React.FC = () => {
                         ? (entry.details as Record<string, unknown>)
                         : null;
                     const reason = typeof d?.reason === 'string' ? d.reason : null;
-                    const changes = Array.isArray(d?.changes)
-                      ? (d.changes as Array<{ capability: string; before: string; after: string }>)
-                      : [];
+                    const rawDiff = Array.isArray(d?.diff) ? d.diff : [];
                     return (
                       <tr key={entry.seq}>
                         <td className="num dim shrink">#{entry.seq}</td>
                         <td className="dim nowrap">{fmtTime(entry.timestamp)}</td>
-                        <td className="mono sm">{entry.actorEmail ?? 'system'}</td>
+                        <td className="mono sm break">{entry.actorEmail ?? 'system'}</td>
                         <td className="cell-main">{auditAction(entry.action)}</td>
-                        <td className="mono sm">{entry.target}</td>
+                        <td className="mono sm break">{entry.target}</td>
                         <td>
                           {reason && <div className="prose sm">{reason}</div>}
-                          {changes.length > 0 && (
+                          {rawDiff.length > 0 && (
                             <div className="perm-history-diffs">
-                              {changes.map((c, idx) => (
-                                <span key={idx} className="perm-history-chip">
-                                  <code>{c.capability}</code>{' '}
-                                  <span className="faint">{c.before}</span> →{' '}
-                                  <span className="c-accent">{c.after}</span>
-                                </span>
-                              ))}
+                              {rawDiff.map((item, idx) => {
+                                const row = item as Partial<CapabilityDiffEntry> & {
+                                  before?: string;
+                                  after?: string;
+                                };
+                                const beforeText =
+                                  row.before ??
+                                  (typeof row.allowedBefore === 'boolean'
+                                    ? `${row.allowedBefore ? 'Allow' : 'Deny'}`
+                                    : '');
+                                const afterText =
+                                  row.after ??
+                                  (typeof row.allowedAfter === 'boolean'
+                                    ? `${row.allowedAfter ? 'Allow' : 'Deny'}`
+                                    : '');
+                                return (
+                                  <span key={idx} className="perm-history-chip">
+                                    <code>{row.capability ?? 'change'}</code>{' '}
+                                    <span className="faint">{beforeText}</span> →{' '}
+                                    <span className="c-accent">{afterText}</span>
+                                  </span>
+                                );
+                              })}
                             </div>
                           )}
                         </td>
@@ -1754,21 +1944,20 @@ export const PermissionsSection: React.FC = () => {
       )}
 
       {/* Effective Permission Inspector Modal */}
-      {inspectCap && inspectEff && selectedUser && activeRecord && (
+      {inspectCap && inspectEff && selectedUser && activeDraft && (
         <EffectiveInspector
           user={selectedUser}
-          record={activeRecord}
+          role={activeDraft.role}
+          seatTier={activeDraft.seatTier}
           capability={inspectCap}
           effective={inspectEff}
           isLockedLastAdmin={isLockedLastAdmin}
-          onSetOverride={(state) => {
-            setCapOverride(inspectCap.key, state);
-          }}
-          onClose={() => setInspectCapKey(null)}
+          onSetOverride={(state) => setCapOverride(inspectCap.id, state)}
+          onClose={() => setInspectCapId(null)}
         />
       )}
 
-      {/* Review & Save Diff Preview Modal */}
+      {/* Single-User Review & Save Diff Preview Modal */}
       {showDiffModal && selectedUser && (
         <PermissionDiffModal
           title={`Update ${personName(selectedUser.displayName, selectedUser.email)}`}
@@ -1777,6 +1966,18 @@ export const PermissionsSection: React.FC = () => {
           busy={saving}
           onConfirm={handleConfirmSave}
           onCancel={() => setShowDiffModal(false)}
+        />
+      )}
+
+      {/* Bulk Edit Server Dry-Run Diff Preview Modal */}
+      {bulkPreviewModal && (
+        <PermissionDiffModal
+          title={`Confirm Bulk Update (${bulkPreviewModal.req.userIds.length} members)`}
+          subtitle={`Server dry-run preview · ${bulkPreviewModal.diffs.length} effective change${bulkPreviewModal.diffs.length === 1 ? '' : 's'}`}
+          diffs={bulkPreviewModal.diffs}
+          busy={saving}
+          onConfirm={handleConfirmBulk}
+          onCancel={() => setBulkPreviewModal(null)}
         />
       )}
     </div>

@@ -1,14 +1,21 @@
 import type {
+  BulkPermissionsOut,
+  BulkPermissionsReq,
   CapabilityCategory,
   CapabilityDefinition,
   EffectiveCapability,
+  EffectiveUserPolicy,
   EffortLevel,
+  OrgGovernancePolicy,
   OrgUser,
   OverrideState,
+  ResolutionSource,
+  RiskLevel,
   Role,
   SeatTier,
-  UserPermissionQuotas,
-  UserPermissionRecord,
+  UserPermissionOverrides,
+  UserPermissionsOut,
+  UserPolicyConstraints,
 } from '../types/domain';
 
 export const CATEGORY_META: Record<
@@ -20,7 +27,7 @@ export const CATEGORY_META: Record<
     shortLabel: 'AI & Models',
     description: 'Model access, reasoning effort ceilings, and provider routing.',
   },
-  tools_exec: {
+  tools_execution: {
     label: 'Tools & Execution',
     shortLabel: 'Tools & Exec',
     description: 'Shell execution, file writes, MCP servers, custom skills, and web fetch.',
@@ -28,29 +35,35 @@ export const CATEGORY_META: Record<
   git_code: {
     label: 'Git & Code Governance',
     shortLabel: 'Git & Code',
-    description: 'Repositories, branch pushes, merges, PRs, boards, and part library releases.',
+    description: 'Repositories, pushes, force-push protection, branch merges, and pull requests.',
   },
-  machines_cloud: {
-    label: 'Machines, Remote & Cloud',
+  machines_compute: {
+    label: 'Machines, Remote & Cloud Compute',
     shortLabel: 'Cloud & Bots',
-    description: 'Machine pairing, remote access, browser relay, cloud hubs, and persistent bots.',
+    description: 'Machine pairing, remote /far access, managed browser, Cloud Hubs, and bots.',
   },
-  data_governance: {
-    label: 'Data, Secrets & Governance',
-    shortLabel: 'Data & Admin',
-    description: 'Shared rooms, external sharing, secrets vault, purchasing, audit, and org admin.',
+  data_secrets_collab: {
+    label: 'Data, Secrets & Collaboration',
+    shortLabel: 'Data & Secrets',
+    description: 'Shared rooms, external sharing, vault secrets, and secret injection.',
+  },
+  hardware_admin: {
+    label: 'Hardware, Orders & Org Admin',
+    shortLabel: 'Hardware & Admin',
+    description: 'Part library, boards, ECOs, orders, mail, audit logs, billing, and org admin.',
   },
 };
 
 export const CATEGORY_ORDER: readonly CapabilityCategory[] = [
   'ai_models',
-  'tools_exec',
+  'tools_execution',
   'git_code',
-  'machines_cloud',
-  'data_governance',
+  'machines_compute',
+  'data_secrets_collab',
+  'hardware_admin',
 ];
 
-const ALL_ROLES = (
+const R = (
   org_admin: boolean,
   engineer: boolean,
   librarian: boolean,
@@ -64,373 +77,117 @@ const ALL_ROLES = (
   external_reviewer,
 });
 
+const cap = (
+  id: string,
+  category: CapabilityCategory,
+  label: string,
+  description: string,
+  risk: RiskLevel,
+  allowedOnBotOnly: boolean,
+  roleDefaults: Record<Role, boolean>,
+  denialHint: string,
+): CapabilityDefinition => ({
+  id,
+  category,
+  categoryLabel: CATEGORY_META[category].label,
+  label,
+  description,
+  risk,
+  allowedOnBotOnly,
+  roleDefaults,
+  denialHint,
+});
+
+/**
+ * Exact 44-capability catalog mirroring `crates/bp-ent-core/src/user_policy.rs`.
+ * In live mode, `GET /v1/admin/permissions/catalog` hydrates the server catalog;
+ * this list serves as the deterministic fallback for sandbox & offline tests.
+ */
 export const CAPABILITY_CATALOG: readonly CapabilityDefinition[] = [
-  // ---- AI Providers & Models ----
-  {
-    key: 'llm:use',
-    category: 'ai_models',
-    label: 'Use AI models',
-    description: 'Invoke approved LLM providers and models through the org policy.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, true, false, false),
-    denialHint: 'AI model access is disabled for your account by organization policy.',
-  },
-  {
-    key: 'llm:high_effort',
-    category: 'ai_models',
-    label: 'High / max reasoning effort',
-    description: 'Allow high-effort and extended-thinking model runs.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, false, false, false),
-    denialHint: 'Extended reasoning effort is capped for your account. Switch to standard effort.',
-  },
-  {
-    key: 'llm:external_providers',
-    category: 'ai_models',
-    label: 'Non-ZDR external providers',
-    description: 'Use providers outside the org Zero-Data-Retention allowlist.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(false, false, false, false, false),
-    denialHint: 'External non-ZDR model providers are blocked by organization policy.',
-  },
+  // ---- AI Providers & Models (3) ----
+  cap('ai.llm.use', 'ai_models', 'Use AI models', 'Invoke approved LLM providers and models through org policy.', 'low', true, R(true, true, true, false, false), 'AI model access is disabled for your account by organization policy.'),
+  cap('ai.models.high_effort', 'ai_models', 'High / max reasoning effort', 'Allow high-effort and extended-thinking model runs.', 'medium', true, R(true, true, false, false, false), 'Extended reasoning effort is capped for your account.'),
+  cap('ai.models.external_providers', 'ai_models', 'Non-ZDR external providers', 'Route to hosted providers outside self-hosted/ZDR boundaries.', 'high', false, R(true, true, true, false, false), 'External model providers are blocked by organization policy.'),
 
-  // ---- Tools & Execution ----
-  {
-    key: 'tools:shell',
-    category: 'tools_exec',
-    label: 'Shell & command execution',
-    description: 'Run terminal commands and scripts inside workspaces and sandboxes.',
-    sensitive: true,
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, false, false, false),
-    denialHint: 'Shell execution is denied for your account by your organization administrator.',
-  },
-  {
-    key: 'tools:file_write',
-    category: 'tools_exec',
-    label: 'File write & delete',
-    description: 'Create, modify, or delete files in repositories and local workspaces.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, true, false, false),
-    denialHint: 'File modification is restricted to read-only for your account.',
-  },
-  {
-    key: 'mcp:user_servers',
-    category: 'tools_exec',
-    label: 'Custom MCP servers',
-    description: 'Connect user-configured MCP tool servers beyond org defaults.',
-    sensitive: true,
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, false, false, false),
-    denialHint: 'User-configured MCP servers are blocked by organization policy.',
-  },
-  {
-    key: 'skills:custom',
-    category: 'tools_exec',
-    label: 'Install & run custom skills',
-    description: 'Add or execute non-bundled agent skills and skill scripts.',
-    sensitive: true,
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, false, false, false),
-    denialHint: 'Installing or running custom skills is disabled for your account.',
-  },
-  {
-    key: 'web:fetch',
-    category: 'tools_exec',
-    label: 'Web search & HTTP fetch',
-    description: 'Query external documentation, datasheets, and URLs via webpolicy.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, true, true, false),
-    denialHint: 'Outbound web search and fetch are disabled for your account.',
-  },
+  // ---- Tools & Execution (9) ----
+  cap('tools.shell.exec', 'tools_execution', 'Shell & command execution', 'Run terminal commands and scripts inside workspaces.', 'critical', false, R(true, true, false, false, false), 'Shell execution is denied for your account by your organization administrator.'),
+  cap('tools.files.write', 'tools_execution', 'File write & edit', 'Create or modify files in repositories and local workspaces.', 'medium', false, R(true, true, true, false, false), 'File modification is restricted to read-only for your account.'),
+  cap('tools.files.delete', 'tools_execution', 'File delete', 'Delete files or directories from repositories and workspaces.', 'high', false, R(true, true, false, false, false), 'File deletion is disabled for your account.'),
+  cap('tools.mcp.use', 'tools_execution', 'Use approved MCP servers', 'Call tools exposed by org-approved MCP servers.', 'medium', true, R(true, true, true, true, false), 'MCP server tool calls are disabled for your account.'),
+  cap('tools.mcp.register_personal', 'tools_execution', 'Register custom MCP servers', 'Connect personal or external MCP servers beyond org defaults.', 'high', false, R(true, true, false, false, false), 'Registering personal MCP servers is blocked by organization policy.'),
+  cap('tools.skills.run', 'tools_execution', 'Run agent skills', 'Execute bundled and approved organization agent skills.', 'low', true, R(true, true, true, true, false), 'Running agent skills is disabled for your account.'),
+  cap('tools.skills.install', 'tools_execution', 'Install custom skills', 'Install non-bundled or git-sourced agent skills and scripts.', 'high', false, R(true, true, false, false, false), 'Installing custom skills is disabled for your account.'),
+  cap('tools.web.search', 'tools_execution', 'Web search', 'Search external documentation and component catalogs.', 'low', true, R(true, true, true, true, false), 'Outbound web search is disabled for your account.'),
+  cap('tools.web.fetch', 'tools_execution', 'Web HTTP fetch', 'Fetch external URLs and datasheets governed by webpolicy.', 'medium', true, R(true, true, true, true, false), 'Outbound web fetch is disabled for your account.'),
 
-  // ---- Git & Code Governance ----
-  {
-    key: 'boards:read',
-    category: 'git_code',
-    label: 'Read boards & repos',
-    description: 'View schematics, PCB layouts, revisions, and source repositories.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, true, true, true),
-    denialHint: 'Repository and board read access is not enabled for your account.',
-  },
-  {
-    key: 'boards:comment',
-    category: 'git_code',
-    label: 'Review & pin comments',
-    description: 'Post pin-drop design comments and review feedback.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, true, true, true),
-    denialHint: 'Commenting on boards and reviews is disabled for your account.',
-  },
-  {
-    key: 'boards:write',
-    category: 'git_code',
-    label: 'Edit boards & open ECOs',
-    description: 'Push design revisions and create Engineering Change Orders.',
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, true, false, false, false),
-    denialHint: 'Editing boards and opening ECOs requires Full Seat write permission.',
-  },
-  {
-    key: 'git:push',
-    category: 'git_code',
-    label: 'Git push to branches',
-    description: 'Push commits to non-protected feature and working branches.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, false, false, false),
-    denialHint: 'Git push is disabled for your account.',
-  },
-  {
-    key: 'git:pr_create',
-    category: 'git_code',
-    label: 'Create pull requests',
-    description: 'Open pull requests and submit changes for review.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, true, false, false),
-    denialHint: 'Pull request creation is disabled for your account.',
-  },
-  {
-    key: 'git:merge',
-    category: 'git_code',
-    label: 'Merge branches & PRs',
-    description: 'Merge approved branches into main or release branches.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, true, false, false, false),
-    denialHint: 'Merging into protected branches is restricted for your account.',
-  },
-  {
-    key: 'git:force_push',
-    category: 'git_code',
-    label: 'Force-push git history',
-    description: 'Rewrite remote branch history with force-push.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(false, false, false, false, false),
-    denialHint: 'Force-push is permanently blocked by organization policy.',
-  },
-  {
-    key: 'parts:read',
-    category: 'git_code',
-    label: 'Read part library',
-    description: 'Browse the private KiCad HTTP part library and footprints.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, true, true, false),
-    denialHint: 'Part library read access is not enabled for your account.',
-  },
-  {
-    key: 'parts:write',
-    category: 'git_code',
-    label: 'Create & edit draft parts',
-    description: 'Add symbols, footprints, and draft components to the library.',
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, true, true, false, false),
-    denialHint: 'Editing library parts is not enabled for your account.',
-  },
-  {
-    key: 'parts:release',
-    category: 'git_code',
-    label: 'Release & obsolete parts',
-    description: 'Promote parts to Released status or mark parts Obsolete.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, false, true, false, false),
-    denialHint: 'Releasing parts requires Librarian or an explicit per-user grant.',
-  },
+  // ---- Git & Code Governance (5) ----
+  cap('git.repo.read', 'git_code', 'Read repositories', 'Clone and browse organization git repositories.', 'low', true, R(true, true, true, true, true), 'Repository read access is not enabled for your account.'),
+  cap('git.push', 'git_code', 'Git push to branches', 'Push commits to non-protected feature and working branches.', 'medium', false, R(true, true, false, false, false), 'Git push is disabled for your account.'),
+  cap('git.force_push', 'git_code', 'Force-push git history', 'Rewrite remote branch history with force-push.', 'critical', false, R(false, false, false, false, false), 'Force-push is permanently blocked by organization policy.'),
+  cap('git.branch.merge', 'git_code', 'Merge branches & PRs', 'Merge approved pull requests into protected branches.', 'high', false, R(true, true, false, false, false), 'Merging into protected branches is restricted for your account.'),
+  cap('git.pr.create', 'git_code', 'Create pull requests', 'Open pull requests and submit code changes for review.', 'low', false, R(true, true, true, false, false), 'Pull request creation is disabled for your account.'),
 
-  // ---- Machines, Remote & Cloud Compute ----
-  {
-    key: 'machines:pair',
-    category: 'machines_cloud',
-    label: 'Pair desktop machines',
-    description: 'Link local workstations and lab machines to the org relay.',
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, true, true, false, false),
-    denialHint: 'Machine pairing requires a Full Enterprise seat and pairing permission.',
-  },
-  {
-    key: 'remote:far',
-    category: 'machines_cloud',
-    label: 'Remote /far access',
-    description: 'Connect to paired remote machines over the encrypted /far tunnel.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, true, false, false, false),
-    denialHint: 'Remote /far access is disabled for your account.',
-  },
-  {
-    key: 'remote:browser',
-    category: 'machines_cloud',
-    label: 'Remote managed browser',
-    description: 'Launch and drive hosted browser sessions for web research and testing.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, false, false, false),
-    denialHint: 'Remote browser automation is disabled for your account.',
-  },
-  {
-    key: 'vm:use',
-    category: 'machines_cloud',
-    label: 'Use assigned Cloud Hub',
-    description: 'Wake, connect to, and work inside assigned cloud MicroVMs.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, true, false, false),
-    denialHint: 'Cloud Hub access is disabled for your account.',
-  },
-  {
-    key: 'vm:manage',
-    category: 'machines_cloud',
-    label: 'Provision & manage Cloud Hubs',
-    description: 'Create, reassign, toggle always-on, and delete org Cloud Hubs.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, false, false, false, false),
-    denialHint: 'Cloud Hub fleet management requires Org Admin or explicit grant.',
-  },
-  {
-    key: 'bots:operate',
-    category: 'machines_cloud',
-    label: 'Operate persistent bots',
-    description: 'Start, stop, and interact with persistent cloud bots.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, false, false, false),
-    denialHint: 'Persistent bot operation is disabled for your account.',
-  },
-  {
-    key: 'bots:manage',
-    category: 'machines_cloud',
-    label: 'Publish & edit org bots',
-    description: 'Create, configure, and publish shared organization bots.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, false, false, false, false),
-    denialHint: 'Publishing shared bots requires Full Seat and BotsManage permission.',
-  },
-  {
-    key: 'bots:grant',
-    category: 'machines_cloud',
-    label: 'Grant bot capabilities',
-    description: 'Approve elevated capability grants for autonomous bots.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, false, false, false, false),
-    denialHint: 'Granting bot capabilities requires interactive Org Admin approval.',
-  },
+  // ---- Machines, Remote & Cloud Compute (8) ----
+  cap('machines.pair', 'machines_compute', 'Pair desktop machines', 'Link local workstations and lab machines to the org relay.', 'high', false, R(true, true, true, false, false), 'Machine pairing requires a Full Enterprise seat and pairing permission.'),
+  cap('machines.remote_far', 'machines_compute', 'Remote /far access', 'Connect to paired remote machines over the encrypted /far tunnel.', 'high', false, R(true, true, false, false, false), 'Remote /far access is disabled for your account.'),
+  cap('machines.remote_browser', 'machines_compute', 'Remote managed browser', 'Launch and drive hosted browser sessions for testing and research.', 'medium', false, R(true, true, false, false, false), 'Remote browser automation is disabled for your account.'),
+  cap('compute.vm.use', 'machines_compute', 'Use assigned Cloud Hub', 'Wake and connect to assigned cloud MicroVMs.', 'medium', false, R(true, true, true, false, false), 'Cloud Hub access is disabled for your account.'),
+  cap('compute.vm.manage', 'machines_compute', 'Provision & manage Cloud Hubs', 'Create, reassign, toggle always-on, and delete org Cloud Hubs.', 'high', false, R(true, false, false, false, false), 'Cloud Hub fleet management requires Org Admin or explicit grant.'),
+  cap('compute.bots.operate', 'machines_compute', 'Operate persistent bots', 'Start, stop, and interact with persistent cloud bots.', 'medium', true, R(true, true, false, false, false), 'Persistent bot operation is disabled for your account.'),
+  cap('compute.bots.manage', 'machines_compute', 'Publish & edit org bots', 'Create, configure, and publish shared organization bots.', 'high', false, R(true, false, false, false, false), 'Publishing shared bots requires Full Seat and BotsManage permission.'),
+  cap('compute.bots.grant', 'machines_compute', 'Grant bot capabilities', 'Approve elevated capability grants for autonomous bots.', 'critical', false, R(true, false, false, false, false), 'Granting bot capabilities requires interactive Org Admin approval.'),
 
-  // ---- Data, Secrets & Governance ----
-  {
-    key: 'rooms:shared',
-    category: 'data_governance',
-    label: 'Shared rooms & swarms',
-    description: 'Participate in multi-user rooms and collaborative agent swarms.',
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, true, true, false),
-    denialHint: 'Shared rooms and swarm collaboration are disabled for your account.',
-  },
-  {
-    key: 'files:external_share',
-    category: 'data_governance',
-    label: 'External file & artifact share',
-    description: 'Generate public or external share links for files and artifacts.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(false, false, false, false, false),
-    denialHint: 'External file sharing is hard-disabled across this organization.',
-  },
-  {
-    key: 'secrets:read',
-    category: 'data_governance',
-    label: 'Read & inject vault secrets',
-    description: 'Use personal vault secrets and org secrets shared with your role.',
-    sensitive: true,
-    botOnlyAllowed: true,
-    roleDefaults: ALL_ROLES(true, true, true, true, false),
-    denialHint: 'Secret vault access is disabled for your account.',
-  },
-  {
-    key: 'secrets:manage',
-    category: 'data_governance',
-    label: 'Manage org secrets',
-    description: 'Create, rotate, share, and delete organization-wide secrets.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, false, false, false, false),
-    denialHint: 'Managing organization secrets requires Org Admin or explicit grant.',
-  },
-  {
-    key: 'orders:read',
-    category: 'data_governance',
-    label: 'View orders & BOM pricing',
-    description: 'Read fabrication orders, BOMs, and vendor quotes.',
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, true, false, true, false),
-    denialHint: 'Order and BOM visibility is not enabled for your account.',
-  },
-  {
-    key: 'orders:approve',
-    category: 'data_governance',
-    label: 'Approve purchase orders',
-    description: 'Approve and release fabrication purchase orders.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, false, false, true, false),
-    denialHint: 'Purchase order approval requires Purchasing or Org Admin permission.',
-  },
-  {
-    key: 'audit:read',
-    category: 'data_governance',
-    label: 'Read audit log',
-    description: 'Inspect the hash-chained organization audit trail.',
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, false, false, false, false),
-    denialHint: 'Audit log access is restricted to Org Admins and granted auditors.',
-  },
-  {
-    key: 'audit:export',
-    category: 'data_governance',
-    label: 'Export audit logs',
-    description: 'Download CSV/JSON exports of the immutable audit log.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, false, false, false, false),
-    denialHint: 'Exporting audit logs is disabled for your account.',
-  },
-  {
-    key: 'billing:manage',
-    category: 'data_governance',
-    label: 'Manage billing & seats',
-    description: 'Change subscription plans, seat counts, and payment methods.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, false, false, false, false),
-    denialHint: 'Billing management is restricted to authorized billing administrators.',
-  },
-  {
-    key: 'admin:manage',
-    category: 'data_governance',
-    label: 'Organization & member admin',
-    description: 'Manage SSO, roles, per-user permissions, policies, and encryption keys.',
-    sensitive: true,
-    botOnlyAllowed: false,
-    roleDefaults: ALL_ROLES(true, false, false, false, false),
-    denialHint: 'Organization administration requires an active Org Admin session.',
-  },
+  // ---- Data, Secrets & Collaboration (5) ----
+  cap('collab.rooms.use', 'data_secrets_collab', 'Shared rooms & swarms', 'Participate in multi-user rooms and collaborative agent swarms.', 'low', true, R(true, true, true, true, false), 'Shared rooms and swarm collaboration are disabled for your account.'),
+  cap('collab.files.share_external', 'data_secrets_collab', 'External file & artifact share', 'Generate public or external share links for files and artifacts.', 'critical', false, R(false, false, false, false, false), 'External file sharing is hard-disabled across this organization.'),
+  cap('secrets.read', 'data_secrets_collab', 'Read vault secrets', 'Use personal vault secrets and org secrets shared with your role.', 'high', true, R(true, true, true, true, false), 'Secret vault read access is disabled for your account.'),
+  cap('secrets.inject', 'data_secrets_collab', 'Inject secrets into runs', 'Inject vaulted credentials into sandboxed command environments.', 'high', true, R(true, true, false, false, false), 'Secret injection into runtime commands is disabled for your account.'),
+  cap('secrets.manage', 'data_secrets_collab', 'Manage org secrets', 'Create, rotate, share, and delete organization-wide secrets.', 'critical', false, R(true, false, false, false, false), 'Managing organization secrets requires Org Admin or explicit grant.'),
+
+  // ---- Hardware, Orders & Org Admin (14) ----
+  cap('parts.read', 'hardware_admin', 'Read part library', 'Browse the private KiCad HTTP part library and footprints.', 'low', true, R(true, true, true, true, false), 'Part library read access is not enabled for your account.'),
+  cap('parts.write', 'hardware_admin', 'Create & edit draft parts', 'Add symbols, footprints, and draft components to the library.', 'medium', false, R(true, true, true, false, false), 'Editing library parts is not enabled for your account.'),
+  cap('parts.release', 'hardware_admin', 'Release & obsolete parts', 'Promote parts to Released status or mark parts Obsolete.', 'high', false, R(true, false, true, false, false), 'Releasing parts requires Librarian or an explicit per-user grant.'),
+  cap('boards.read', 'hardware_admin', 'Read boards & schematics', 'View schematics, PCB layouts, and revision diffs.', 'low', true, R(true, true, true, true, true), 'Board read access is not enabled for your account.'),
+  cap('boards.comment', 'hardware_admin', 'Review & pin comments', 'Post pin-drop design comments and review feedback.', 'low', true, R(true, true, true, true, true), 'Commenting on boards is disabled for your account.'),
+  cap('boards.write', 'hardware_admin', 'Edit boards & open ECOs', 'Push design revisions and create Engineering Change Orders.', 'high', false, R(true, true, false, false, false), 'Editing boards and opening ECOs requires Full Seat write permission.'),
+  cap('orders.read', 'hardware_admin', 'View orders & BOM pricing', 'Read fabrication orders, BOMs, and vendor quotes.', 'low', false, R(true, true, false, true, false), 'Order and BOM visibility is not enabled for your account.'),
+  cap('orders.write', 'hardware_admin', 'Draft orders & quotes', 'Create draft fabrication orders and request vendor quotes.', 'medium', false, R(true, true, false, true, false), 'Drafting fabrication orders is not enabled for your account.'),
+  cap('orders.approve', 'hardware_admin', 'Approve purchase orders', 'Approve and release fabrication purchase orders.', 'critical', false, R(true, false, false, true, false), 'Purchase order approval requires Purchasing or Org Admin permission.'),
+  cap('mail.manage', 'hardware_admin', 'Manage order mailboxes', 'Connect mailboxes and sync vendor order status emails.', 'high', false, R(true, false, false, true, false), 'Mailbox management is restricted for your account.'),
+  cap('audit.read', 'hardware_admin', 'Read audit log', 'Inspect the hash-chained organization audit trail.', 'medium', false, R(true, false, false, false, false), 'Audit log access is restricted to Org Admins and granted auditors.'),
+  cap('audit.export', 'hardware_admin', 'Export audit logs', 'Download CSV/JSON exports of the immutable audit log.', 'high', false, R(true, false, false, false, false), 'Exporting audit logs is disabled for your account.'),
+  cap('billing.manage', 'hardware_admin', 'Manage billing & seats', 'Change subscription plans, seat counts, and payment methods.', 'critical', false, R(true, false, false, false, false), 'Billing management is restricted to authorized billing administrators.'),
+  cap('admin.manage', 'hardware_admin', 'Organization & member admin', 'Manage SSO, roles, per-user permissions, policies, and encryption keys.', 'critical', false, R(true, false, false, false, false), 'Organization administration requires an active Org Admin session.'),
 ];
 
-export const CAPABILITY_BY_KEY: ReadonlyMap<string, CapabilityDefinition> = new Map(
-  CAPABILITY_CATALOG.map((c) => [c.key, c]),
+export const CAPABILITY_BY_ID: ReadonlyMap<string, CapabilityDefinition> = new Map(
+  CAPABILITY_CATALOG.map((c) => [c.id, c]),
 );
 
-export const DEFAULT_QUOTAS: UserPermissionQuotas = {
+export const EMPTY_GOVERNANCE_POLICY: OrgGovernancePolicy = {
+  hardDeniedCapabilities: [],
+  maxEffort: null,
   monthlySpendCapCents: null,
-  effortCap: null,
-  computeHoursCap: null,
-  allowedProviders: null,
+  monthlyTokenCap: null,
+  monthlyComputeCreditCap: null,
+  mcpAllowlist: [],
+  mcpDenylist: [],
   webDomainAllowlist: [],
   webDomainDenylist: [],
-  mcpServerAllowlist: [],
-  mcpServerDenylist: [],
+};
+
+export const EMPTY_CONSTRAINTS: UserPolicyConstraints = {
+  allowedProviders: null,
+  allowedModels: null,
+  maxEffort: null,
+  monthlySpendCapCents: null,
+  monthlyTokenCap: null,
+  monthlyComputeCreditCap: null,
+  mcpAllowlist: null,
+  mcpDenylist: [],
+  webDomainAllowlist: null,
+  webDomainDenylist: [],
 };
 
 export const ALL_PROVIDERS = [
@@ -450,7 +207,7 @@ export const EFFORT_LABELS: Record<EffortLevel, string> = {
 };
 
 export const SEAT_TIER_LABELS: Record<SeatTier, { name: string; price: string; badge: string }> = {
-  full: {
+  enterprise_full: {
     name: 'Full Enterprise Seat',
     price: '$49/mo',
     badge: 'Full · $49/mo',
@@ -462,110 +219,196 @@ export const SEAT_TIER_LABELS: Record<SeatTier, { name: string; price: string; b
   },
 };
 
-export function createDefaultRecord(user: OrgUser): UserPermissionRecord {
+export function normalizeSeatTier(raw?: string | null): SeatTier {
+  return raw === 'bot_only' ? 'bot_only' : 'enterprise_full';
+}
+
+export function isSensitiveRisk(risk: RiskLevel): boolean {
+  return risk === 'high' || risk === 'critical';
+}
+
+export function sourceDisplayLabel(source: ResolutionSource, role: Role): string {
+  switch (source) {
+    case 'org_hard_deny':
+      return 'Org hard-deny';
+    case 'seat_tier':
+      return 'Bot-only tier';
+    case 'user_override_allow':
+      return 'User override (Allow)';
+    case 'user_override_deny':
+      return 'User override (Deny)';
+    case 'token_scope':
+      return 'Token scope';
+    case 'role_default':
+      return `${role.replace('_', ' ')} default`;
+  }
+}
+
+export function createDefaultOverrides(): UserPermissionOverrides {
   return {
-    userId: user.id,
-    role: user.role,
-    seatTier: user.seatTier ?? 'full',
-    overrides: {},
-    overrideMeta: {},
-    quotas: { ...DEFAULT_QUOTAS },
+    capabilities: {},
+    constraints: { ...EMPTY_CONSTRAINTS, mcpDenylist: [], webDomainDenylist: [] },
   };
 }
 
 /**
- * Fail-closed precedence engine:
- * 1. Org Hard-Deny (always wins; cannot be bypassed by per-user allow)
- * 2. Seat Tier (`bot_only` $5/mo cannot enable full-seat-only capabilities)
- * 3. Per-User Override (`allow` | `deny`)
- * 4. Role Default (fail-closed false if unknown)
+ * Mirrors Rust `user_policy::resolve_effective_policy` fail-closed precedence:
+ * 1. Org hard-deny
+ * 2. Seat tier (`bot_only` $5/mo blocks non-bot capabilities)
+ * 3. Per-user override (`allow` | `deny`)
+ * 4. Role default (fail-closed false if unknown)
  */
-export function resolveEffectiveCapability(
-  cap: CapabilityDefinition,
-  record: UserPermissionRecord,
-  orgHardDenies: Record<string, string>,
+export function resolveEffectiveCapabilityLocal(
+  capDef: CapabilityDefinition,
+  role: Role,
+  seatTier: SeatTier,
+  overrides: UserPermissionOverrides,
+  governancePolicy: OrgGovernancePolicy,
+  roleDefaultsMap?: Record<Role, Set<string>>,
 ): EffectiveCapability {
-  const roleDefault = cap.roleDefaults[record.role] ?? false;
-  const override = record.overrides[cap.key];
-  const state: OverrideState = override ?? 'inherit';
-  const meta = record.overrideMeta?.[cap.key];
-  const hardDenyReason = orgHardDenies[cap.key];
-  const orgHardDenied = Boolean(hardDenyReason);
-  const seatTierAllowed = record.seatTier === 'full' || cap.botOnlyAllowed;
+  const roleDefault = roleDefaultsMap
+    ? roleDefaultsMap[role]?.has(capDef.id) ?? false
+    : capDef.roleDefaults?.[role] ?? false;
+  const userOverride = overrides.capabilities[capDef.id];
+  const state: OverrideState = userOverride ?? 'inherit';
+  const orgHardDenied =
+    Boolean(capDef.orgHardDenied) ||
+    governancePolicy.hardDeniedCapabilities.includes(capDef.id);
+  const seatTierBlocked = seatTier === 'bot_only' && !capDef.allowedOnBotOnly;
 
   if (orgHardDenied) {
     return {
-      key: cap.key,
+      id: capDef.id,
       allowed: false,
-      state,
       source: 'org_hard_deny',
+      state,
       roleDefault,
+      ...(userOverride ? { userOverride } : {}),
       orgHardDenied: true,
-      orgHardDenyReason: hardDenyReason,
-      seatTierAllowed,
-      reason: `Blocked by organization hard-deny: ${hardDenyReason.replace(/\.$/, '')}. Per-user allow overrides cannot bypass this rule.`,
-      updatedBy: meta?.updatedBy ?? null,
-      updatedAt: meta?.updatedAt ?? null,
-      overrideReason: meta?.reason ?? null,
+      seatTierBlocked,
+      explanation: `Denied by organization hard-deny policy. Per-user allow overrides cannot bypass this rule.`,
     };
   }
 
-  if (!seatTierAllowed) {
+  if (seatTierBlocked) {
     return {
-      key: cap.key,
+      id: capDef.id,
       allowed: false,
-      state,
       source: 'seat_tier',
+      state,
       roleDefault,
+      ...(userOverride ? { userOverride } : {}),
       orgHardDenied: false,
-      seatTierAllowed: false,
-      reason: `Unavailable on the Persistent Bot tier ($5/mo). Upgrade this member to a Full Enterprise seat ($49/mo) to enable ${cap.label}.`,
-      updatedBy: meta?.updatedBy ?? null,
-      updatedAt: meta?.updatedAt ?? null,
-      overrideReason: meta?.reason ?? null,
+      seatTierBlocked: true,
+      explanation: `Blocked by Persistent Bot-Only tier ($5/mo). Upgrade to Enterprise Full ($49/mo) to enable ${capDef.label}.`,
     };
   }
 
-  if (override === 'allow' || override === 'deny') {
-    const allowed = override === 'allow';
-    const who = meta?.updatedBy ? ` by ${meta.updatedBy}` : '';
-    const why = meta?.reason ? ` ("${meta.reason}")` : '';
+  if (userOverride === 'deny') {
     return {
-      key: cap.key,
-      allowed,
-      state,
-      source: 'user_override',
+      id: capDef.id,
+      allowed: false,
+      source: 'user_override_deny',
+      state: 'deny',
       roleDefault,
+      userOverride: 'deny',
       orgHardDenied: false,
-      seatTierAllowed: true,
-      reason: `Explicitly ${allowed ? 'allowed' : 'denied'} by per-user override${who}${why}, overriding the ${record.role.replace('_', ' ')} default (${roleDefault ? 'Allow' : 'Deny'}).`,
-      updatedBy: meta?.updatedBy ?? null,
-      updatedAt: meta?.updatedAt ?? null,
-      overrideReason: meta?.reason ?? null,
+      seatTierBlocked: false,
+      explanation: `Explicitly denied by per-user override, overriding the ${role.replace('_', ' ')} default (${roleDefault ? 'Allow' : 'Deny'}).`,
+    };
+  }
+
+  if (userOverride === 'allow') {
+    return {
+      id: capDef.id,
+      allowed: true,
+      source: 'user_override_allow',
+      state: 'allow',
+      roleDefault,
+      userOverride: 'allow',
+      orgHardDenied: false,
+      seatTierBlocked: false,
+      explanation: `Explicitly allowed by per-user override, overriding the ${role.replace('_', ' ')} default (${roleDefault ? 'Allow' : 'Deny'}).`,
     };
   }
 
   return {
-    key: cap.key,
+    id: capDef.id,
     allowed: roleDefault,
-    state: 'inherit',
     source: 'role_default',
+    state: 'inherit',
     roleDefault,
     orgHardDenied: false,
-    seatTierAllowed: true,
-    reason: `Inherited from ${record.role.replace('_', ' ')} role default (${roleDefault ? 'Allow' : 'Deny'}).`,
-    updatedBy: null,
-    updatedAt: null,
-    overrideReason: null,
+    seatTierBlocked: false,
+    explanation: `Inherited from ${role.replace('_', ' ')} role default (${roleDefault ? 'Allow' : 'Deny'}).`,
   };
 }
 
-export function resolveAllEffective(
-  record: UserPermissionRecord,
-  orgHardDenies: Record<string, string>,
+export function resolveEffectivePolicyLocal(
+  role: Role,
+  seatTier: SeatTier,
+  overrides: UserPermissionOverrides,
+  governancePolicy: OrgGovernancePolicy,
   catalog: readonly CapabilityDefinition[] = CAPABILITY_CATALOG,
-): EffectiveCapability[] {
-  return catalog.map((cap) => resolveEffectiveCapability(cap, record, orgHardDenies));
+  roleDefaultsMap?: Record<Role, Set<string>>,
+): EffectiveUserPolicy {
+  const capabilities = catalog.map((c) =>
+    resolveEffectiveCapabilityLocal(c, role, seatTier, overrides, governancePolicy, roleDefaultsMap),
+  );
+  const allowedCapabilities = capabilities.filter((c) => c.allowed).map((c) => c.id);
+  return {
+    role,
+    seatTier,
+    allowedCapabilities,
+    capabilities,
+    constraints: {
+      allowedProviders: overrides.constraints.allowedProviders ?? ['anthropic', 'openai', 'google'],
+      allowedModels: overrides.constraints.allowedModels ?? null,
+      maxEffort: overrides.constraints.maxEffort ?? governancePolicy.maxEffort ?? null,
+      monthlySpendCapCents:
+        overrides.constraints.monthlySpendCapCents ?? governancePolicy.monthlySpendCapCents ?? null,
+      monthlyTokenCap:
+        overrides.constraints.monthlyTokenCap ?? governancePolicy.monthlyTokenCap ?? null,
+      monthlyComputeCreditCap:
+        overrides.constraints.monthlyComputeCreditCap ??
+        governancePolicy.monthlyComputeCreditCap ??
+        null,
+      mcpAllowlist: overrides.constraints.mcpAllowlist ?? null,
+      mcpDenylist: [
+        ...new Set([...governancePolicy.mcpDenylist, ...overrides.constraints.mcpDenylist]),
+      ],
+      webDomainAllowlist: overrides.constraints.webDomainAllowlist ?? null,
+      webDomainDenylist: [
+        ...new Set([
+          ...governancePolicy.webDomainDenylist,
+          ...overrides.constraints.webDomainDenylist,
+        ]),
+      ],
+    },
+  };
+}
+
+export function buildUserPermissionsOut(
+  user: OrgUser,
+  overrides: UserPermissionOverrides,
+  governancePolicy: OrgGovernancePolicy,
+  catalog: readonly CapabilityDefinition[] = CAPABILITY_CATALOG,
+  roleDefaultsMap?: Record<Role, Set<string>>,
+): UserPermissionsOut {
+  const seatTier = normalizeSeatTier(user.seatTier);
+  const effective = resolveEffectivePolicyLocal(
+    user.role,
+    seatTier,
+    overrides,
+    governancePolicy,
+    catalog,
+    roleDefaultsMap,
+  );
+  return {
+    user: { ...user, seatTier },
+    overrides,
+    effective,
+  };
 }
 
 export interface PermissionDiffItem {
@@ -579,11 +422,12 @@ export interface PermissionDiffItem {
   privilegeGain: boolean;
 }
 
-export function computePermissionDiff(
-  before: UserPermissionRecord,
-  after: UserPermissionRecord,
-  orgHardDenies: Record<string, string>,
+export function computeUserDiff(
+  before: { role: Role; seatTier: SeatTier; overrides: UserPermissionOverrides },
+  after: { role: Role; seatTier: SeatTier; overrides: UserPermissionOverrides },
+  governancePolicy: OrgGovernancePolicy,
   catalog: readonly CapabilityDefinition[] = CAPABILITY_CATALOG,
+  roleDefaultsMap?: Record<Role, Set<string>>,
 ): PermissionDiffItem[] {
   const diffs: PermissionDiffItem[] = [];
 
@@ -608,143 +452,161 @@ export function computePermissionDiff(
       before: SEAT_TIER_LABELS[before.seatTier].badge,
       after: SEAT_TIER_LABELS[after.seatTier].badge,
       sensitive: false,
-      privilegeDrop: before.seatTier === 'full' && after.seatTier === 'bot_only',
-      privilegeGain: before.seatTier === 'bot_only' && after.seatTier === 'full',
+      privilegeDrop: before.seatTier === 'enterprise_full' && after.seatTier === 'bot_only',
+      privilegeGain: before.seatTier === 'bot_only' && after.seatTier === 'enterprise_full',
     });
   }
 
-  for (const cap of catalog) {
-    const bState: OverrideState = before.overrides[cap.key] ?? 'inherit';
-    const aState: OverrideState = after.overrides[cap.key] ?? 'inherit';
+  for (const c of catalog) {
+    const bState: OverrideState = before.overrides.capabilities[c.id] ?? 'inherit';
+    const aState: OverrideState = after.overrides.capabilities[c.id] ?? 'inherit';
     if (bState !== aState) {
-      const bEff = resolveEffectiveCapability(cap, before, orgHardDenies);
-      const aEff = resolveEffectiveCapability(cap, after, orgHardDenies);
+      const bEff = resolveEffectiveCapabilityLocal(
+        c,
+        before.role,
+        before.seatTier,
+        before.overrides,
+        governancePolicy,
+        roleDefaultsMap,
+      );
+      const aEff = resolveEffectiveCapabilityLocal(
+        c,
+        after.role,
+        after.seatTier,
+        after.overrides,
+        governancePolicy,
+        roleDefaultsMap,
+      );
       diffs.push({
-        id: `cap:${cap.key}`,
-        label: `${cap.label} (${cap.key})`,
-        category: CATEGORY_META[cap.category].shortLabel,
+        id: `cap:${c.id}`,
+        label: `${c.label} (${c.id})`,
+        category: CATEGORY_META[c.category]?.shortLabel ?? c.category,
         before: `${bState} → ${bEff.allowed ? 'Allow' : 'Deny'}`,
         after: `${aState} → ${aEff.allowed ? 'Allow' : 'Deny'}`,
-        sensitive: Boolean(cap.sensitive) && aEff.allowed,
+        sensitive: isSensitiveRisk(c.risk) && aEff.allowed,
         privilegeDrop: bEff.allowed && !aEff.allowed,
         privilegeGain: !bEff.allowed && aEff.allowed,
       });
     }
   }
 
-  const fmtCents = (c: number | null) => (c === null ? 'Org default' : `$${(c / 100).toFixed(2)}/mo`);
-  if (before.quotas.monthlySpendCapCents !== after.quotas.monthlySpendCapCents) {
+  const bc = before.overrides.constraints;
+  const ac = after.overrides.constraints;
+  const fmtCents = (v?: number | null) =>
+    v === undefined || v === null ? 'Org default' : `$${(v / 100).toFixed(2)}/mo`;
+
+  if ((bc.monthlySpendCapCents ?? null) !== (ac.monthlySpendCapCents ?? null)) {
     diffs.push({
       id: 'quota:spend',
       label: 'Monthly AI Spend Cap',
       category: 'Quotas',
-      before: fmtCents(before.quotas.monthlySpendCapCents),
-      after: fmtCents(after.quotas.monthlySpendCapCents),
+      before: fmtCents(bc.monthlySpendCapCents),
+      after: fmtCents(ac.monthlySpendCapCents),
       sensitive: false,
       privilegeDrop:
-        after.quotas.monthlySpendCapCents !== null &&
-        (before.quotas.monthlySpendCapCents === null ||
-          after.quotas.monthlySpendCapCents < before.quotas.monthlySpendCapCents),
+        ac.monthlySpendCapCents != null &&
+        (bc.monthlySpendCapCents == null || ac.monthlySpendCapCents < bc.monthlySpendCapCents),
       privilegeGain:
-        after.quotas.monthlySpendCapCents === null ||
-        (before.quotas.monthlySpendCapCents !== null &&
-          after.quotas.monthlySpendCapCents > before.quotas.monthlySpendCapCents),
+        ac.monthlySpendCapCents == null ||
+        (bc.monthlySpendCapCents != null && ac.monthlySpendCapCents > bc.monthlySpendCapCents),
     });
   }
 
-  if (before.quotas.effortCap !== after.quotas.effortCap) {
+  if ((bc.maxEffort ?? null) !== (ac.maxEffort ?? null)) {
     diffs.push({
       id: 'quota:effort',
       label: 'Max Reasoning Effort',
       category: 'Quotas',
-      before: before.quotas.effortCap ? EFFORT_LABELS[before.quotas.effortCap] : 'Org default',
-      after: after.quotas.effortCap ? EFFORT_LABELS[after.quotas.effortCap] : 'Org default',
+      before: bc.maxEffort ? EFFORT_LABELS[bc.maxEffort] : 'Org default',
+      after: ac.maxEffort ? EFFORT_LABELS[ac.maxEffort] : 'Org default',
       sensitive: false,
-      privilegeDrop: after.quotas.effortCap !== null && after.quotas.effortCap !== 'max',
-      privilegeGain: after.quotas.effortCap === null || after.quotas.effortCap === 'max',
+      privilegeDrop: ac.maxEffort != null && ac.maxEffort !== 'max',
+      privilegeGain: ac.maxEffort == null || ac.maxEffort === 'max',
     });
   }
 
-  if (before.quotas.computeHoursCap !== after.quotas.computeHoursCap) {
+  if ((bc.monthlyComputeCreditCap ?? null) !== (ac.monthlyComputeCreditCap ?? null)) {
     diffs.push({
       id: 'quota:compute',
-      label: 'Monthly Cloud Compute Cap',
+      label: 'Monthly Compute Credit Cap',
       category: 'Quotas',
-      before: before.quotas.computeHoursCap === null ? 'Org default' : `${before.quotas.computeHoursCap} h/mo`,
-      after: after.quotas.computeHoursCap === null ? 'Org default' : `${after.quotas.computeHoursCap} h/mo`,
+      before:
+        bc.monthlyComputeCreditCap == null ? 'Org default' : `${bc.monthlyComputeCreditCap} cr/mo`,
+      after:
+        ac.monthlyComputeCreditCap == null ? 'Org default' : `${ac.monthlyComputeCreditCap} cr/mo`,
       sensitive: false,
       privilegeDrop:
-        after.quotas.computeHoursCap !== null &&
-        (before.quotas.computeHoursCap === null ||
-          after.quotas.computeHoursCap < before.quotas.computeHoursCap),
+        ac.monthlyComputeCreditCap != null &&
+        (bc.monthlyComputeCreditCap == null ||
+          ac.monthlyComputeCreditCap < bc.monthlyComputeCreditCap),
       privilegeGain: false,
     });
   }
 
-  const listEq = (a: string[] | null, b: string[] | null) =>
+  const listEq = (a?: string[] | null, b?: string[] | null) =>
     JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
 
-  if (!listEq(before.quotas.allowedProviders, after.quotas.allowedProviders)) {
+  if (!listEq(bc.allowedProviders, ac.allowedProviders)) {
     diffs.push({
       id: 'quota:providers',
       label: 'Allowed AI Providers',
       category: 'Quotas',
-      before: before.quotas.allowedProviders ? before.quotas.allowedProviders.join(', ') : 'Org default',
-      after: after.quotas.allowedProviders ? after.quotas.allowedProviders.join(', ') : 'Org default',
+      before: bc.allowedProviders?.length ? bc.allowedProviders.join(', ') : 'Org default',
+      after: ac.allowedProviders?.length ? ac.allowedProviders.join(', ') : 'Org default',
       sensitive: false,
-      privilegeDrop: Boolean(after.quotas.allowedProviders),
+      privilegeDrop: Boolean(ac.allowedProviders?.length),
       privilegeGain: false,
     });
   }
 
-  if (!listEq(before.quotas.webDomainAllowlist, after.quotas.webDomainAllowlist)) {
+  if (!listEq(bc.webDomainAllowlist, ac.webDomainAllowlist)) {
     diffs.push({
       id: 'quota:webAllow',
       label: 'Web Domain Allowlist',
       category: 'Web Policy',
-      before: before.quotas.webDomainAllowlist.join(', ') || 'None (inherit)',
-      after: after.quotas.webDomainAllowlist.join(', ') || 'None (inherit)',
+      before: bc.webDomainAllowlist?.join(', ') || 'Org default',
+      after: ac.webDomainAllowlist?.join(', ') || 'Org default',
       sensitive: false,
-      privilegeDrop: false,
+      privilegeDrop: Boolean(ac.webDomainAllowlist?.length),
       privilegeGain: false,
     });
   }
 
-  if (!listEq(before.quotas.webDomainDenylist, after.quotas.webDomainDenylist)) {
+  if (!listEq(bc.webDomainDenylist, ac.webDomainDenylist)) {
     diffs.push({
       id: 'quota:webDeny',
       label: 'Web Domain Denylist',
       category: 'Web Policy',
-      before: before.quotas.webDomainDenylist.join(', ') || 'None',
-      after: after.quotas.webDomainDenylist.join(', ') || 'None',
+      before: bc.webDomainDenylist.join(', ') || 'None',
+      after: ac.webDomainDenylist.join(', ') || 'None',
       sensitive: false,
-      privilegeDrop: after.quotas.webDomainDenylist.length > before.quotas.webDomainDenylist.length,
+      privilegeDrop: ac.webDomainDenylist.length > bc.webDomainDenylist.length,
       privilegeGain: false,
     });
   }
 
-  if (!listEq(before.quotas.mcpServerAllowlist, after.quotas.mcpServerAllowlist)) {
+  if (!listEq(bc.mcpAllowlist, ac.mcpAllowlist)) {
     diffs.push({
       id: 'quota:mcpAllow',
       label: 'MCP Server Allowlist',
       category: 'Tools & Exec',
-      before: before.quotas.mcpServerAllowlist.join(', ') || 'Org default',
-      after: after.quotas.mcpServerAllowlist.join(', ') || 'Org default',
+      before: bc.mcpAllowlist?.join(', ') || 'Org default',
+      after: ac.mcpAllowlist?.join(', ') || 'Org default',
       sensitive: false,
-      privilegeDrop: false,
+      privilegeDrop: Boolean(ac.mcpAllowlist?.length),
       privilegeGain: false,
     });
   }
 
-  if (!listEq(before.quotas.mcpServerDenylist, after.quotas.mcpServerDenylist)) {
+  if (!listEq(bc.mcpDenylist, ac.mcpDenylist)) {
     diffs.push({
       id: 'quota:mcpDeny',
       label: 'MCP Server Denylist',
       category: 'Tools & Exec',
-      before: before.quotas.mcpServerDenylist.join(', ') || 'None',
-      after: after.quotas.mcpServerDenylist.join(', ') || 'None',
+      before: bc.mcpDenylist.join(', ') || 'None',
+      after: ac.mcpDenylist.join(', ') || 'None',
       sensitive: false,
-      privilegeDrop: after.quotas.mcpServerDenylist.length > before.quotas.mcpServerDenylist.length,
+      privilegeDrop: ac.mcpDenylist.length > bc.mcpDenylist.length,
       privilegeGain: false,
     });
   }
@@ -753,23 +615,176 @@ export function computePermissionDiff(
 }
 
 /**
- * Guard against removing `admin:manage` from the last active Org Admin in the tenant.
+ * Convert server `BulkPermissionsOut` (from `dryRun: true`) into diff modal items.
+ */
+export function bulkResponseToDiffItems(
+  res: BulkPermissionsOut,
+  catalogMap: ReadonlyMap<string, CapabilityDefinition> = CAPABILITY_BY_ID,
+): PermissionDiffItem[] {
+  const out: PermissionDiffItem[] = [];
+  for (const item of res.items) {
+    if (item.roleBefore !== item.roleAfter) {
+      out.push({
+        id: `bulk:${item.userId}:role`,
+        label: `${item.email} · Base Role`,
+        category: 'Bulk Identity',
+        before: item.roleBefore,
+        after: item.roleAfter,
+        sensitive: item.roleAfter === 'org_admin' || item.roleBefore === 'org_admin',
+        privilegeDrop: item.privilegesDropped,
+        privilegeGain: item.roleAfter === 'org_admin' && item.roleBefore !== 'org_admin',
+      });
+    }
+    if (item.seatTierBefore !== item.seatTierAfter) {
+      out.push({
+        id: `bulk:${item.userId}:tier`,
+        label: `${item.email} · Seat Tier`,
+        category: 'Bulk Tier',
+        before: SEAT_TIER_LABELS[item.seatTierBefore].badge,
+        after: SEAT_TIER_LABELS[item.seatTierAfter].badge,
+        sensitive: false,
+        privilegeDrop: item.seatTierBefore === 'enterprise_full' && item.seatTierAfter === 'bot_only',
+        privilegeGain: item.seatTierBefore === 'bot_only' && item.seatTierAfter === 'enterprise_full',
+      });
+    }
+    for (const d of item.diff) {
+      const def = catalogMap.get(d.capability);
+      out.push({
+        id: `bulk:${item.userId}:${d.capability}`,
+        label: `${item.email} · ${def?.label ?? d.capability} (${d.capability})`,
+        category: def ? CATEGORY_META[def.category].shortLabel : 'Bulk Capability',
+        before: `${d.allowedBefore ? 'Allow' : 'Deny'} (${d.sourceBefore.replace(/_/g, ' ')})`,
+        after: `${d.allowedAfter ? 'Allow' : 'Deny'} (${d.sourceAfter.replace(/_/g, ' ')})`,
+        sensitive: Boolean(def && isSensitiveRisk(def.risk) && d.allowedAfter),
+        privilegeDrop: d.allowedBefore && !d.allowedAfter,
+        privilegeGain: !d.allowedBefore && d.allowedAfter,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Local sandbox simulation of `POST /v1/admin/permissions/bulk` with `dryRun: true`.
+ */
+export function simulateBulkDryRunLocal(
+  req: BulkPermissionsReq,
+  users: OrgUser[],
+  records: Record<string, UserPermissionsOut>,
+  governancePolicy: OrgGovernancePolicy,
+  catalog: readonly CapabilityDefinition[] = CAPABILITY_CATALOG,
+  roleDefaultsMap?: Record<Role, Set<string>>,
+): BulkPermissionsOut {
+  const items = req.userIds
+    .map((uid) => {
+      const u = users.find((x) => x.id === uid);
+      if (!u) return null;
+      const cur =
+        records[uid] ??
+        buildUserPermissionsOut(u, createDefaultOverrides(), governancePolicy, catalog, roleDefaultsMap);
+      const roleBefore = cur.user.role;
+      const roleAfter = req.role ?? roleBefore;
+      const tierBefore = normalizeSeatTier(cur.user.seatTier);
+      const tierAfter = req.seatTier ?? tierBefore;
+      const nextCaps = req.resetOverrides ? {} : { ...cur.overrides.capabilities };
+      if (req.capabilityOverrides) {
+        for (const [k, v] of Object.entries(req.capabilityOverrides)) {
+          if (v === 'inherit') delete nextCaps[k];
+          else nextCaps[k] = v;
+        }
+      }
+      const nextOverrides: UserPermissionOverrides = {
+        capabilities: nextCaps,
+        constraints: req.resetOverrides
+          ? { ...EMPTY_CONSTRAINTS, mcpDenylist: [], webDomainDenylist: [] }
+          : cur.overrides.constraints,
+      };
+      const effAfter = resolveEffectivePolicyLocal(
+        roleAfter,
+        tierAfter,
+        nextOverrides,
+        governancePolicy,
+        catalog,
+        roleDefaultsMap,
+      );
+      const diff = cur.effective.capabilities
+        .map((b) => {
+          const a = effAfter.capabilities.find((x) => x.id === b.id);
+          if (!a || (b.allowed === a.allowed && b.source === a.source)) return null;
+          return {
+            capability: b.id,
+            allowedBefore: b.allowed,
+            allowedAfter: a.allowed,
+            sourceBefore: b.source,
+            sourceAfter: a.source,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+      const privilegesDropped =
+        diff.some((d) => d.allowedBefore && !d.allowedAfter) || roleBefore !== roleAfter;
+      return {
+        userId: u.id,
+        email: u.email,
+        roleBefore,
+        roleAfter,
+        seatTierBefore: tierBefore,
+        seatTierAfter: tierAfter,
+        privilegesDropped,
+        diff,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
+  return {
+    dryRun: Boolean(req.dryRun),
+    updatedCount: items.length,
+    items,
+  };
+}
+
+/**
+ * Guard against removing `admin.manage` from the last active Org Admin in the tenant.
  */
 export function wouldLockOutLastAdmin(
   targetUserId: string,
-  nextRecord: UserPermissionRecord,
+  nextRole: Role,
+  nextSeatTier: SeatTier,
+  nextOverrides: UserPermissionOverrides,
   users: OrgUser[],
-  records: Record<string, UserPermissionRecord>,
-  orgHardDenies: Record<string, string>,
+  records: Record<string, UserPermissionsOut>,
+  governancePolicy: OrgGovernancePolicy,
+  catalog: readonly CapabilityDefinition[] = CAPABILITY_CATALOG,
+  roleDefaultsMap?: Record<Role, Set<string>>,
 ): boolean {
-  const adminCap = CAPABILITY_BY_KEY.get('admin:manage');
+  const adminCap = catalog.find((c) => c.id === 'admin.manage') ?? CAPABILITY_BY_ID.get('admin.manage');
   if (!adminCap) return false;
   let remainingAdmins = 0;
   for (const u of users) {
     if (u.status !== 'active') continue;
-    const rec = u.id === targetUserId ? nextRecord : records[u.id] ?? createDefaultRecord(u);
-    const eff = resolveEffectiveCapability(adminCap, rec, orgHardDenies);
-    if (eff.allowed) remainingAdmins++;
+    if (u.id === targetUserId) {
+      const eff = resolveEffectiveCapabilityLocal(
+        adminCap,
+        nextRole,
+        nextSeatTier,
+        nextOverrides,
+        governancePolicy,
+        roleDefaultsMap,
+      );
+      if (eff.allowed) remainingAdmins++;
+    } else {
+      const rec = records[u.id];
+      const allowed = rec
+        ? rec.effective.allowedCapabilities.includes('admin.manage')
+        : resolveEffectiveCapabilityLocal(
+            adminCap,
+            u.role,
+            normalizeSeatTier(u.seatTier),
+            createDefaultOverrides(),
+            governancePolicy,
+            roleDefaultsMap,
+          ).allowed;
+      if (allowed) remainingAdmins++;
+    }
   }
   return remainingAdmins === 0;
 }

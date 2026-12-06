@@ -22,12 +22,15 @@ import type {
   NavTab,
   OrderEmailEvent,
   OrderRecord,
+  OrgGovernancePolicy,
   OrgUser,
   PendingApproval,
+  PermissionsCatalogOut,
   Principal,
   Role,
-  UserPermissionRecord,
+  UserPermissionsOut,
 } from '../types/domain';
+import { EMPTY_GOVERNANCE_POLICY } from '../lib/permissions';
 
 const NAV_TABS: readonly NavTab[] = ['overview', 'codev', 'librarian', 'purchasing', 'workspace', 'admin'];
 const ADMIN_SECTIONS: readonly AdminSection[] = [
@@ -171,10 +174,11 @@ interface SessionContextValue {
   setIdps: React.Dispatch<React.SetStateAction<IdpConfig[]>>;
   users: OrgUser[];
   setUsers: React.Dispatch<React.SetStateAction<OrgUser[]>>;
-  userPermissions: Record<string, UserPermissionRecord>;
-  setUserPermissions: React.Dispatch<React.SetStateAction<Record<string, UserPermissionRecord>>>;
-  orgHardDenies: Record<string, string>;
-  setOrgHardDenies: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  permissionCatalog: PermissionsCatalogOut | null;
+  userPermissions: Record<string, UserPermissionsOut>;
+  setUserPermissions: React.Dispatch<React.SetStateAction<Record<string, UserPermissionsOut>>>;
+  governancePolicy: OrgGovernancePolicy;
+  setGovernancePolicy: React.Dispatch<React.SetStateAction<OrgGovernancePolicy>>;
   bridges: BridgeConfig[];
   setBridges: React.Dispatch<React.SetStateAction<BridgeConfig[]>>;
   recordAudit: (action: string, target: string, details?: unknown) => void;
@@ -212,8 +216,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [billing, setBilling] = useState<BillingSummary>(EMPTY_BILLING);
   const [idps, setIdps] = useState<IdpConfig[]>([]);
   const [users, setUsers] = useState<OrgUser[]>([]);
-  const [userPermissions, setUserPermissions] = useState<Record<string, UserPermissionRecord>>({});
-  const [orgHardDenies, setOrgHardDenies] = useState<Record<string, string>>({});
+  const [permissionCatalog, setPermissionCatalog] = useState<PermissionsCatalogOut | null>(null);
+  const [userPermissions, setUserPermissions] = useState<Record<string, UserPermissionsOut>>({});
+  const [governancePolicy, setGovernancePolicy] = useState<OrgGovernancePolicy>(EMPTY_GOVERNANCE_POLICY);
   const [bridges, setBridges] = useState<BridgeConfig[]>([]);
 
   const notify = useCallback((kind: ToastMessage['kind'], text: string) => {
@@ -296,8 +301,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setBilling(demo ? demo.INITIAL_BILLING : EMPTY_BILLING);
     setIdps(demo ? demo.INITIAL_IDPS : []);
     setUsers(demo ? demo.INITIAL_USERS : []);
+    setPermissionCatalog(null);
     setUserPermissions(demo ? demo.INITIAL_USER_PERMISSIONS : {});
-    setOrgHardDenies(demo ? demo.INITIAL_ORG_HARD_DENIES : {});
+    setGovernancePolicy(demo ? demo.INITIAL_GOVERNANCE_POLICY : EMPTY_GOVERNANCE_POLICY);
     setBridges(demo ? demo.INITIAL_BRIDGES : []);
   }, []);
 
@@ -363,11 +369,15 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const admin = can('AdminManage');
     load('members', admin, api.listUsers, setUsers);
-    load('permissions', admin, api.getPermissionMatrix, (res) => {
-      setOrgHardDenies(res.orgHardDenies ?? {});
-      const map: Record<string, UserPermissionRecord> = {};
+    load('permissions catalog', admin, api.getPermissionCatalog, (cat) => {
+      setPermissionCatalog(cat);
+      if (cat.governancePolicy) setGovernancePolicy(cat.governancePolicy);
+    });
+    load('permissions matrix', admin, api.getPermissionMatrix, (res) => {
+      if (res.governancePolicy) setGovernancePolicy(res.governancePolicy);
+      const map: Record<string, UserPermissionsOut> = {};
       for (const item of res.users ?? []) {
-        map[item.user.id] = item.record;
+        map[item.user.id] = item;
       }
       setUserPermissions(map);
     });
@@ -585,10 +595,11 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setIdps,
         users,
         setUsers,
+        permissionCatalog,
         userPermissions,
         setUserPermissions,
-        orgHardDenies,
-        setOrgHardDenies,
+        governancePolicy,
+        setGovernancePolicy,
         bridges,
         setBridges,
         recordAudit,

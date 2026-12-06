@@ -11,12 +11,14 @@ import type {
   EffectiveCapability,
   OrgUser,
   OverrideState,
-  UserPermissionRecord,
+  Role,
+  SeatTier,
 } from '../../types/domain';
 
 interface EffectiveInspectorProps {
   user: OrgUser;
-  record: UserPermissionRecord;
+  role: Role;
+  seatTier: SeatTier;
   capability: CapabilityDefinition;
   effective: EffectiveCapability;
   isLockedLastAdmin: boolean;
@@ -30,13 +32,17 @@ interface EffectiveInspectorProps {
  */
 export const EffectiveInspector: React.FC<EffectiveInspectorProps> = ({
   user,
-  record,
+  role,
+  seatTier,
   capability,
   effective,
   isLockedLastAdmin,
   onSetOverride,
   onClose,
 }) => {
+  const isOverrideSource =
+    effective.source === 'user_override_allow' || effective.source === 'user_override_deny';
+
   const layers = [
     {
       step: '01',
@@ -45,25 +51,25 @@ export const EffectiveInspector: React.FC<EffectiveInspectorProps> = ({
       status: effective.orgHardDenied ? 'DENY (LOCKED)' : 'No hard-deny',
       tone: effective.orgHardDenied ? ('bad' as const) : ('idle' as const),
       detail: effective.orgHardDenied
-        ? `${effective.orgHardDenyReason ?? 'Disabled organization-wide.'} Per-user allow overrides cannot bypass this rule.`
+        ? 'Disabled organization-wide in governance policy. Per-user allow overrides cannot bypass this rule.'
         : 'This capability is not hard-blocked at the organization level.',
     },
     {
       step: '02',
-      name: `Seat Tier (${SEAT_TIER_LABELS[record.seatTier].badge})`,
+      name: `Seat Tier (${SEAT_TIER_LABELS[seatTier].badge})`,
       active: effective.source === 'seat_tier',
-      status: effective.seatTierAllowed ? 'Permitted by tier' : 'DENY (BOT TIER)',
-      tone: effective.seatTierAllowed ? ('idle' as const) : ('warn' as const),
-      detail: effective.seatTierAllowed
-        ? record.seatTier === 'full'
+      status: effective.seatTierBlocked ? 'DENY (BOT TIER)' : 'Permitted by tier',
+      tone: effective.seatTierBlocked ? ('warn' as const) : ('idle' as const),
+      detail: effective.seatTierBlocked
+        ? 'Requires a Full Enterprise seat ($49/mo). Upgrade the member tier to unlock.'
+        : seatTier === 'enterprise_full'
           ? 'Full Enterprise seat ($49/mo) supports all workspace capabilities.'
-          : 'This capability is included in the Persistent Bot tier ($5/mo).'
-        : 'Requires a Full Enterprise seat ($49/mo). Upgrade the user tier to unlock.',
+          : 'This capability is included in the Persistent Bot tier ($5/mo).',
     },
     {
       step: '03',
       name: 'Per-User Override',
-      active: effective.source === 'user_override',
+      active: isOverrideSource,
       status:
         effective.state === 'inherit'
           ? 'Not set (inherit)'
@@ -79,26 +85,28 @@ export const EffectiveInspector: React.FC<EffectiveInspectorProps> = ({
       detail:
         effective.state === 'inherit'
           ? 'No per-user override is active; evaluation falls through to role default.'
-          : `Explicitly set to ${effective.state.toUpperCase()}${
-              effective.updatedBy ? ` by ${effective.updatedBy}` : ''
-            }${effective.updatedAt ? ` on ${effective.updatedAt}` : ''}${
-              effective.overrideReason ? ` — "${effective.overrideReason}"` : ''
+          : `Explicitly configured to ${effective.state.toUpperCase()}${
+              effective.orgHardDenied || effective.seatTierBlocked
+                ? ' (currently superseded by higher-precedence deny above)'
+                : ''
             }.`,
     },
     {
       step: '04',
-      name: `Role Default (${roleLabel(record.role)})`,
+      name: `Role Default (${roleLabel(role)})`,
       active: effective.source === 'role_default',
       status: effective.roleDefault ? 'ALLOW (DEFAULT)' : 'DENY (DEFAULT)',
       tone: effective.roleDefault ? ('ok' as const) : ('idle' as const),
-      detail: `${roleLabel(record.role)} ${
+      detail: `${roleLabel(role)} ${
         effective.roleDefault ? 'grants' : 'does not grant'
-      } ${capability.key} by default. Unknown capabilities fail closed.`,
+      } ${capability.id} by default. Unknown capabilities fail closed.`,
     },
   ];
 
-  const cannotAllow = effective.orgHardDenied || !effective.seatTierAllowed;
-  const cannotDeny = isLockedLastAdmin && capability.key === 'admin:manage';
+  const cannotAllow = effective.orgHardDenied || effective.seatTierBlocked;
+  const cannotDeny = isLockedLastAdmin && capability.id === 'admin.manage';
+  const denialCopy =
+    capability.denialHint ?? `${capability.label} is not permitted for your account.`;
 
   return (
     <div
@@ -112,11 +120,11 @@ export const EffectiveInspector: React.FC<EffectiveInspectorProps> = ({
     >
       <div className="modal perm-modal">
         <header className="modal-head">
-          <div>
+          <div className="perm-modal-head-text">
             <div className="eyebrow">Effective Permission Inspector</div>
-            <h2 className="modal-title">
+            <h2 className="modal-title break-soft">
               {capability.label}{' '}
-              <code className="perm-code-inline">{capability.key}</code>
+              <code className="perm-code-inline">{capability.id}</code>
             </h2>
           </div>
           <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
@@ -128,8 +136,8 @@ export const EffectiveInspector: React.FC<EffectiveInspectorProps> = ({
           <div className="perm-inspect-summary">
             <div className="perm-inspect-who">
               <span className="dim">Member</span>
-              <strong>{personName(user.displayName, user.email)}</strong>
-              <span className="faint mono sm">{user.email}</span>
+              <strong className="break-soft">{personName(user.displayName, user.email)}</strong>
+              <span className="faint mono sm break">{user.email}</span>
             </div>
             <div className="perm-inspect-verdict">
               <span className="dim">Effective decision</span>
@@ -137,14 +145,24 @@ export const EffectiveInspector: React.FC<EffectiveInspectorProps> = ({
                 <Status tone={effective.allowed ? 'ok' : 'bad'}>
                   {effective.allowed ? 'Allowed' : 'Denied'}
                 </Status>
-                <Tag tone={effective.source === 'user_override' ? 'accent' : effective.source === 'org_hard_deny' ? 'bad' : 'plain'}>
+                <Tag
+                  tone={
+                    isOverrideSource
+                      ? 'accent'
+                      : effective.source === 'org_hard_deny'
+                        ? 'bad'
+                        : effective.source === 'seat_tier'
+                          ? 'warn'
+                          : 'plain'
+                  }
+                >
                   {effective.source.replace(/_/g, ' ')}
                 </Tag>
               </div>
             </div>
           </div>
 
-          <p className="prose dim">{effective.reason}</p>
+          <p className="prose dim">{effective.explanation}</p>
 
           <div className="perm-ladder" aria-label="Evaluation precedence chain">
             <div className="field-cap">Fail-closed precedence order (first match wins)</div>
@@ -170,12 +188,15 @@ export const EffectiveInspector: React.FC<EffectiveInspectorProps> = ({
 
           {!effective.allowed && (
             <div className="perm-denial-preview" role="region" aria-label="User-facing denial message">
-              <div className="field-cap">What {personName(user.displayName, user.email)} sees if attempted</div>
+              <div className="field-cap">
+                What {personName(user.displayName, user.email)} sees if attempted
+              </div>
               <div className="perm-denial-box">
                 <Status tone="bad">Blocked by policy</Status>
-                <p className="prose">{capability.denialHint}</p>
-                <span className="mono sm faint">
-                  capability={capability.key} · source={effective.source} · category={CATEGORY_META[capability.category].shortLabel}
+                <p className="prose">{denialCopy}</p>
+                <span className="mono sm faint break">
+                  capability={capability.id} · source={effective.source} · category=
+                  {CATEGORY_META[capability.category]?.shortLabel ?? capability.category}
                 </span>
               </div>
             </div>
@@ -183,7 +204,7 @@ export const EffectiveInspector: React.FC<EffectiveInspectorProps> = ({
 
           <div className="perm-inspect-actions">
             <span className="field-cap">Quick override</span>
-            <div className="seg" role="group" aria-label={`Set override for ${capability.key}`}>
+            <div className="seg" role="group" aria-label={`Set override for ${capability.id}`}>
               <button
                 type="button"
                 className={effective.state === 'inherit' ? 'on' : ''}
@@ -198,7 +219,7 @@ export const EffectiveInspector: React.FC<EffectiveInspectorProps> = ({
                 title={
                   effective.orgHardDenied
                     ? 'Cannot override an org hard-deny'
-                    : !effective.seatTierAllowed
+                    : effective.seatTierBlocked
                       ? 'Upgrade to Full Enterprise Seat ($49/mo) first'
                       : undefined
                 }
@@ -210,7 +231,11 @@ export const EffectiveInspector: React.FC<EffectiveInspectorProps> = ({
                 type="button"
                 className={effective.state === 'deny' ? 'on' : ''}
                 disabled={cannotDeny}
-                title={cannotDeny ? 'Cannot revoke admin:manage from the last active Org Admin' : undefined}
+                title={
+                  cannotDeny
+                    ? 'Cannot revoke admin.manage from the last active Org Admin'
+                    : undefined
+                }
                 onClick={() => onSetOverride('deny')}
               >
                 Deny

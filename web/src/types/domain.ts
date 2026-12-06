@@ -40,99 +40,171 @@ export type AdminSection =
   | 'billing'
   | 'audit';
 
-export type SeatTier = 'full' | 'bot_only';
+export type SeatTier = 'enterprise_full' | 'bot_only';
 
 export type CapabilityCategory =
   | 'ai_models'
-  | 'tools_exec'
+  | 'tools_execution'
   | 'git_code'
-  | 'machines_cloud'
-  | 'data_governance';
+  | 'machines_compute'
+  | 'data_secrets_collab'
+  | 'hardware_admin';
 
 export type OverrideState = 'inherit' | 'allow' | 'deny';
+export type OverrideDecision = 'allow' | 'deny';
 
-export type EffectiveSource =
+export type ResolutionSource =
   | 'org_hard_deny'
   | 'seat_tier'
-  | 'user_override'
-  | 'role_default';
+  | 'user_override_deny'
+  | 'user_override_allow'
+  | 'role_default'
+  | 'token_scope';
 
 export type EffortLevel = 'low' | 'medium' | 'high' | 'max';
+export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
 
 export interface CapabilityDefinition {
-  key: string;
+  id: string;
   category: CapabilityCategory;
+  categoryLabel: string;
   label: string;
   description: string;
-  sensitive?: boolean;
-  botOnlyAllowed: boolean;
-  roleDefaults: Record<Role, boolean>;
-  denialHint: string;
+  risk: RiskLevel;
+  allowedOnBotOnly: boolean;
+  orgHardDenied?: boolean;
+  /** Optional local fallback role defaults for offline sandbox mode. */
+  roleDefaults?: Record<Role, boolean>;
+  denialHint?: string;
 }
 
-export interface UserPermissionQuotas {
-  monthlySpendCapCents: number | null;
-  effortCap: EffortLevel | null;
-  computeHoursCap: number | null;
-  allowedProviders: string[] | null;
+export interface OrgGovernancePolicy {
+  hardDeniedCapabilities: string[];
+  maxEffort?: EffortLevel | null;
+  monthlySpendCapCents?: number | null;
+  monthlyTokenCap?: number | null;
+  monthlyComputeCreditCap?: number | null;
+  mcpAllowlist: string[];
+  mcpDenylist: string[];
   webDomainAllowlist: string[];
   webDomainDenylist: string[];
-  mcpServerAllowlist: string[];
-  mcpServerDenylist: string[];
 }
 
-export interface OverrideMeta {
-  updatedBy: string;
-  updatedAt: string;
-  reason?: string;
+export interface UserPolicyConstraints {
+  allowedProviders?: string[] | null;
+  allowedModels?: string[] | null;
+  maxEffort?: EffortLevel | null;
+  monthlySpendCapCents?: number | null;
+  monthlyTokenCap?: number | null;
+  monthlyComputeCreditCap?: number | null;
+  mcpAllowlist?: string[] | null;
+  mcpDenylist: string[];
+  webDomainAllowlist?: string[] | null;
+  webDomainDenylist: string[];
 }
 
-export interface UserPermissionRecord {
-  userId: string;
-  role: Role;
-  seatTier: SeatTier;
-  overrides: Record<string, 'allow' | 'deny'>;
-  overrideMeta?: Record<string, OverrideMeta>;
-  quotas: UserPermissionQuotas;
+export interface UserPermissionOverrides {
+  capabilities: Record<string, OverrideDecision>;
+  constraints: UserPolicyConstraints;
 }
 
 export interface EffectiveCapability {
-  key: string;
+  id: string;
   allowed: boolean;
+  source: ResolutionSource;
   state: OverrideState;
-  source: EffectiveSource;
   roleDefault: boolean;
+  userOverride?: OverrideDecision;
   orgHardDenied: boolean;
-  orgHardDenyReason?: string;
-  seatTierAllowed: boolean;
-  reason: string;
-  updatedBy?: string | null;
-  updatedAt?: string | null;
-  overrideReason?: string | null;
+  seatTierBlocked: boolean;
+  explanation: string;
 }
 
-export interface UserPermissionUpdatePayload {
-  overrides: Record<string, OverrideState>;
-  quotas?: Partial<UserPermissionQuotas>;
-  seatTier?: SeatTier;
+export interface EffectiveConstraints {
+  allowedProviders: string[];
+  allowedModels?: string[] | null;
+  maxEffort?: EffortLevel | null;
+  monthlySpendCapCents?: number | null;
+  monthlyTokenCap?: number | null;
+  monthlyComputeCreditCap?: number | null;
+  mcpAllowlist?: string[] | null;
+  mcpDenylist: string[];
+  webDomainAllowlist?: string[] | null;
+  webDomainDenylist: string[];
+}
+
+export interface EffectiveUserPolicy {
+  role: Role;
+  seatTier: SeatTier;
+  allowedCapabilities: string[];
+  capabilities: EffectiveCapability[];
+  constraints: EffectiveConstraints;
+}
+
+export interface UserPermissionsOut {
+  user: OrgUser;
+  overrides: UserPermissionOverrides;
+  effective: EffectiveUserPolicy;
+}
+
+export interface PermissionsCatalogOut {
+  capabilities: CapabilityDefinition[];
+  roles: Array<{ role: Role; allowedCapabilities: string[] }>;
+  seatTiers: Array<{
+    id: SeatTier;
+    label: string;
+    monthlyPriceCents: number;
+    description: string;
+  }>;
+  governancePolicy: OrgGovernancePolicy;
+}
+
+export interface PermissionsMatrixOut {
+  users: UserPermissionsOut[];
+  governancePolicy: OrgGovernancePolicy;
+}
+
+export interface UpdateUserPermissionsReq {
   role?: Role;
+  seatTier?: SeatTier;
+  capabilities?: Record<string, OverrideState>;
+  constraints?: UserPolicyConstraints;
   reason?: string;
 }
 
-export interface BulkPermissionUpdatePayload {
+export interface BulkPermissionsReq {
   userIds: string[];
   role?: Role;
   seatTier?: SeatTier;
-  overrides?: Record<string, OverrideState>;
+  capabilityOverrides?: Record<string, OverrideState>;
+  resetOverrides?: boolean;
+  dryRun?: boolean;
   reason?: string;
 }
 
-export interface PermissionMatrixResponse {
-  orgHardDenies: Record<string, string>;
-  users: Array<{
-    user: OrgUser;
-    record: UserPermissionRecord;
-  }>;
+export interface CapabilityDiffEntry {
+  capability: string;
+  allowedBefore: boolean;
+  allowedAfter: boolean;
+  sourceBefore: ResolutionSource;
+  sourceAfter: ResolutionSource;
+}
+
+export interface BulkUserDiffOut {
+  userId: string;
+  email: string;
+  roleBefore: Role;
+  roleAfter: Role;
+  seatTierBefore: SeatTier;
+  seatTierAfter: SeatTier;
+  privilegesDropped: boolean;
+  diff: CapabilityDiffEntry[];
+}
+
+export interface BulkPermissionsOut {
+  dryRun: boolean;
+  updatedCount: number;
+  items: BulkUserDiffOut[];
 }
 
 export interface Principal {

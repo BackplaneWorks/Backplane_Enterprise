@@ -235,7 +235,7 @@ try {
   await snap('04-bot-tier-blocked-dark.png');
   await clickByText('.perm-cap-toolbar button', 'All');
 
-  // 5. Sensitive Diff Preview Modal (stage secrets:manage -> Allow on Liam Ortiz)
+  // 5. Sensitive Diff Preview Modal (stage secrets.manage -> Allow on Liam Ortiz)
   await clickByText('.perm-user-btn', 'Liam Ortiz');
   await evalJs(`(() => {
     const grp = document.querySelector('[aria-label="Manage org secrets permission"]');
@@ -247,8 +247,11 @@ try {
   await snap('05-diff-modal-sensitive-dark.png');
   await clickByText('.modal button', 'Apply 1 change');
   await sleep(250);
+  // Dismiss toast so subsequent captures are unobstructed
+  await evalJs(`(() => { const d = [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Dismiss'); if (d) d.click(); })()`);
+  await sleep(150);
 
-  // 6. Org Matrix + Bulk Selection & Bulk Edit panel
+  // 6. Org Matrix + Multi-Select Bulk Edit with distinct B⊘ legend & wrapped headers
   await clickByText('button[role="tab"]', 'Org Matrix');
   await sleep(200);
   await evalJs(`(() => {
@@ -260,18 +263,40 @@ try {
   await clickByText('.perm-bulk-pill button', 'Bulk Edit');
   await snap('06-org-matrix-bulk-dark.png');
 
+  // 6b. Bulk Edit Server Dry-Run Diff Preview Modal
+  await evalJs(`(() => {
+    const sel = document.querySelector('select[aria-label="Bulk capability decision"]');
+    if (sel) {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setter.call(sel, 'allow');
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  })()`);
+  await sleep(150);
+  await clickByText('button', 'Preview Changes');
+  await snap('06b-bulk-dryrun-diff-modal-dark.png');
+  await clickByText('.modal button', 'Cancel');
+  await sleep(150);
+
   // 7. Searchable Permission Change Audit History (Light theme verification!)
   await clickByText('.perm-bulk-pill button', 'Clear');
   await setTheme('light');
   await clickByText('button[role="tab"]', 'Change History');
   await snap('07-audit-history-light.png');
 
-  // 8. Narrow / Mobile Viewport (390x844, Dark theme)
+  // 8. Narrow / Mobile Viewport (390x844, Dark theme) with LONG identity & zero clipped text
   await setTheme('dark');
   await setViewport(390, 844, true);
   await clickByText('button[role="tab"]', 'Per-User Editor');
+  await clickByText('.perm-user-btn', 'Alexandria Montgomery-Vance');
   await clickByText('.perm-cap-toolbar button', 'Overridden');
-  await snap('08-mobile-narrow-390.png');
+  await evalJs(`(() => { const h = document.querySelector('.perm-detail'); if (h) h.scrollIntoView({ block: 'start' }); })()`);
+  await sleep(200);
+  await snap('08-mobile-narrow-long-identity-390.png');
+
+  // 9. Long-identity Effective Permission Inspector dialog on narrow 390px viewport
+  await clickAria('Explain External file & artifact share');
+  await snap('09-inspector-long-identity-390.png');
 } finally {
   ws.close();
   chrome.kill();

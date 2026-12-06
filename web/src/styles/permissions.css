@@ -6,6 +6,32 @@
   flex-direction: column;
   gap: 14px;
   min-width: 0;
+  padding-bottom: 64px;
+}
+
+.perm-panel-head {
+  height: auto !important;
+  min-height: 34px;
+  padding: 8px 12px !important;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.perm-member-head-id,
+.perm-cat-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.perm-wrap-row {
+  flex-wrap: wrap !important;
+}
+
+.perm-member-head-email {
+  font-size: 11.5px;
 }
 
 .perm-toolbar {
@@ -399,15 +425,29 @@
 
 .perm-matrix-tbl th {
   vertical-align: bottom;
-  min-width: 104px;
-  padding: 8px 10px;
+  min-width: 88px;
+  max-width: 112px;
+  padding: 8px 8px;
+  white-space: normal;
 }
 
 .perm-matrix-th {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--text);
   font-weight: 500;
-  white-space: nowrap;
+  line-height: 1.25;
+  white-space: normal;
+}
+
+.perm-matrix-id {
+  font-size: 9.5px;
+  line-height: 1.2;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
+
+.perm-matrix-member {
+  min-width: 0;
 }
 
 .perm-sticky-col {
@@ -416,6 +456,7 @@
   z-index: 2;
   background: var(--panel);
   min-width: 210px;
+  max-width: 240px;
   border-right: 1px solid var(--line);
 }
 
@@ -485,9 +526,20 @@
 }
 
 .org-lock {
-  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  background: color-mix(in srgb, var(--bad) 14%, transparent);
+  color: var(--bad);
+  border-color: var(--bad-line);
+}
+
+.bot-lock {
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
   color: var(--warn);
   border-color: var(--warn-line);
+}
+
+.perm-modal-head-text {
+  min-width: 0;
+  flex: 1;
 }
 
 /* Effective Inspector & Diff Modal */
@@ -687,6 +739,17 @@
 }
 
 @media (max-width: 720px) {
+  .perm-panel-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .perm-member-head-id,
+  .perm-cat-head-text {
+    flex: none;
+    width: 100%;
+  }
+
   .perm-user-head-grid,
   .perm-preview-grid,
   .perm-sim-row {

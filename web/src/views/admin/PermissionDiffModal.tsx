@@ -45,10 +45,10 @@ export const PermissionDiffModal: React.FC<PermissionDiffModalProps> = ({
     >
       <form className="modal perm-modal" onSubmit={(e) => void handleSubmit(e)}>
         <header className="modal-head">
-          <div>
+          <div className="perm-modal-head-text">
             <div className="eyebrow">Review Permission Changes</div>
-            <h2 className="modal-title">{title}</h2>
-            <div className="cell-sub">{subtitle}</div>
+            <h2 className="modal-title break-soft">{title}</h2>
+            <div className="cell-sub break">{subtitle}</div>
           </div>
           <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={onCancel}>
             Cancel

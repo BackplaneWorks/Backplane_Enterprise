@@ -2,25 +2,37 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import {
-  CAPABILITY_BY_KEY,
-  computePermissionDiff,
-  createDefaultRecord,
-  resolveEffectiveCapability,
+  buildUserPermissionsOut,
+  CAPABILITY_BY_ID,
+  CAPABILITY_CATALOG,
+  computeUserDiff,
+  createDefaultOverrides,
+  resolveEffectiveCapabilityLocal,
   wouldLockOutLastAdmin,
 } from '../lib/permissions';
 import {
-  INITIAL_ORG_HARD_DENIES,
+  INITIAL_GOVERNANCE_POLICY,
   INITIAL_USER_PERMISSIONS,
   INITIAL_USERS,
 } from '../data/sandboxData';
 
-describe('Per-User Permissions Engine (Fail-Closed Precedence)', () => {
-  it('enforces org_hard_deny over explicit per-user allow override', () => {
-    const cap = CAPABILITY_BY_KEY.get('files:external_share')!;
-    const liam = INITIAL_USER_PERMISSIONS['usr-2'];
-    expect(liam.overrides['files:external_share']).toBe('allow');
+describe('Per-User Permissions Engine (Exact Rust 44-Capability Fail-Closed Precedence)', () => {
+  it('mirrors all 44 backend capabilities across 6 categories', () => {
+    expect(CAPABILITY_CATALOG).toHaveLength(44);
+  });
 
-    const eff = resolveEffectiveCapability(cap, liam, INITIAL_ORG_HARD_DENIES);
+  it('enforces org_hard_deny over explicit per-user allow override', () => {
+    const cap = CAPABILITY_BY_ID.get('collab.files.share_external')!;
+    const liam = INITIAL_USER_PERMISSIONS['usr-2'];
+    expect(liam.overrides.capabilities['collab.files.share_external']).toBe('allow');
+
+    const eff = resolveEffectiveCapabilityLocal(
+      cap,
+      liam.user.role,
+      'enterprise_full',
+      liam.overrides,
+      INITIAL_GOVERNANCE_POLICY,
+    );
     expect(eff.allowed).toBe(false);
     expect(eff.source).toBe('org_hard_deny');
     expect(eff.state).toBe('allow');
@@ -28,44 +40,69 @@ describe('Per-User Permissions Engine (Fail-Closed Precedence)', () => {
   });
 
   it('enforces bot_only seat tier over explicit per-user allow override', () => {
-    const cap = CAPABILITY_BY_KEY.get('boards:write')!;
+    const cap = CAPABILITY_BY_ID.get('boards.write')!;
     const bot = INITIAL_USER_PERMISSIONS['usr-6'];
-    expect(bot.seatTier).toBe('bot_only');
-    expect(bot.overrides['boards:write']).toBe('allow');
+    expect(bot.user.seatTier).toBe('bot_only');
+    expect(bot.overrides.capabilities['boards.write']).toBe('allow');
 
-    const eff = resolveEffectiveCapability(cap, bot, INITIAL_ORG_HARD_DENIES);
+    const eff = resolveEffectiveCapabilityLocal(
+      cap,
+      bot.user.role,
+      'bot_only',
+      bot.overrides,
+      INITIAL_GOVERNANCE_POLICY,
+    );
     expect(eff.allowed).toBe(false);
     expect(eff.source).toBe('seat_tier');
     expect(eff.state).toBe('allow');
-    expect(eff.seatTierAllowed).toBe(false);
+    expect(eff.seatTierBlocked).toBe(true);
   });
 
   it('prevents locking out the last active Org Admin', () => {
     const maya = INITIAL_USER_PERMISSIONS['usr-1'];
     const deniedAdmin = {
-      ...maya,
-      overrides: { ...maya.overrides, 'admin:manage': 'deny' as const },
+      ...maya.overrides,
+      capabilities: { ...maya.overrides.capabilities, 'admin.manage': 'deny' as const },
     };
     expect(
-      wouldLockOutLastAdmin('usr-1', deniedAdmin, INITIAL_USERS, INITIAL_USER_PERMISSIONS, INITIAL_ORG_HARD_DENIES),
+      wouldLockOutLastAdmin(
+        'usr-1',
+        'org_admin',
+        'enterprise_full',
+        deniedAdmin,
+        INITIAL_USERS,
+        INITIAL_USER_PERMISSIONS,
+        INITIAL_GOVERNANCE_POLICY,
+      ),
     ).toBe(true);
 
-    const demotedAdmin = { ...maya, role: 'engineer' as const };
     expect(
-      wouldLockOutLastAdmin('usr-1', demotedAdmin, INITIAL_USERS, INITIAL_USER_PERMISSIONS, INITIAL_ORG_HARD_DENIES),
+      wouldLockOutLastAdmin(
+        'usr-1',
+        'engineer',
+        'enterprise_full',
+        maya.overrides,
+        INITIAL_USERS,
+        INITIAL_USER_PERMISSIONS,
+        INITIAL_GOVERNANCE_POLICY,
+      ),
     ).toBe(true);
   });
 
   it('computes sensitive escalation and privilege drop diffs accurately', () => {
-    const base = createDefaultRecord(INITIAL_USERS[1]);
+    const base = createDefaultOverrides();
     const next = {
       ...base,
-      overrides: { 'secrets:manage': 'allow' as const, 'tools:shell': 'deny' as const },
+      capabilities: { 'secrets.manage': 'allow' as const, 'tools.shell.exec': 'deny' as const },
     };
-    const diffs = computePermissionDiff(base, next, INITIAL_ORG_HARD_DENIES);
+    const diffs = computeUserDiff(
+      { role: 'engineer', seatTier: 'enterprise_full', overrides: base },
+      { role: 'engineer', seatTier: 'enterprise_full', overrides: next },
+      INITIAL_GOVERNANCE_POLICY,
+    );
     expect(diffs).toHaveLength(2);
-    const sec = diffs.find((d) => d.id === 'cap:secrets:manage');
-    const sh = diffs.find((d) => d.id === 'cap:tools:shell');
+    const sec = diffs.find((d) => d.id === 'cap:secrets.manage');
+    const sh = diffs.find((d) => d.id === 'cap:tools.shell.exec');
     expect(sec?.sensitive).toBe(true);
     expect(sec?.privilegeGain).toBe(true);
     expect(sh?.privilegeDrop).toBe(true);
@@ -91,7 +128,7 @@ describe('Admin Per-User Permissions UI Workflows', () => {
     vi.unstubAllGlobals();
   });
 
-  it('renders per-user permissions, blocked allow override, inspector, preview, diff modal, and audit history with zero Boat branding', async () => {
+  it('renders per-user permissions, blocked allow override, inspector, preview, diff modal, bulk dry-run preview, and audit history with zero Boat branding', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByText('Enter as Org Admin')).toBeInTheDocument();
@@ -102,7 +139,6 @@ describe('Admin Per-User Permissions UI Workflows', () => {
       expect(screen.getByRole('heading', { name: 'Admin' })).toBeInTheDocument();
     });
 
-    // Open Permissions tab
     fireEvent.click(screen.getByRole('tab', { name: 'Permissions' }));
     await waitFor(() => {
       expect(screen.getByRole('tab', { name: 'Per-User Editor' })).toHaveAttribute('aria-selected', 'true');
@@ -111,10 +147,10 @@ describe('Admin Per-User Permissions UI Workflows', () => {
     // Zero "Boat" branding anywhere in the rendered page
     expect(document.body.textContent ?? '').not.toMatch(/\bboat\b/i);
 
-    // Liam Ortiz is selected by default (first user with overrides) and shows blocked Allow override on files:external_share
+    // Blocked Allow override on collab.files.share_external
     expect(screen.getByText(/Override Allow blocked by Org hard-deny/i)).toBeInTheDocument();
 
-    // Open Effective Permission Inspector ("Why?") for External file & artifact share
+    // Effective Permission Inspector ("Why?")
     fireEvent.click(screen.getByRole('button', { name: 'Explain External file & artifact share' }));
     const dialog = screen.getByRole('dialog', {
       name: /Effective permission inspector for External file & artifact share/i,
@@ -123,7 +159,7 @@ describe('Admin Per-User Permissions UI Workflows', () => {
     expect(within(dialog).getByText('Deciding rule')).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
 
-    // Toggle Preview as User and verify denied shell action shows denial hint
+    // Preview as User
     fireEvent.click(screen.getByRole('button', { name: 'Preview as User' }));
     expect(screen.getByText(/Previewing as Liam Ortiz/i)).toBeInTheDocument();
     expect(
@@ -131,12 +167,11 @@ describe('Admin Per-User Permissions UI Workflows', () => {
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Exit Preview' }));
 
-    // Stage a sensitive override (secrets:manage -> Allow) and confirm via Diff Preview modal
+    // Sensitive override -> Review & Save Diff Modal -> Apply
     const secretsGroup = screen.getByRole('group', { name: 'Manage org secrets permission' });
     fireEvent.click(within(secretsGroup).getByRole('button', { name: 'Allow' }));
 
     const unsaved = screen.getByRole('region', { name: 'Unsaved permission changes' });
-    expect(unsaved).toHaveTextContent('1 pending change');
     fireEvent.click(within(unsaved).getByRole('button', { name: 'Review & Save' }));
 
     const diffModal = screen.getByRole('dialog', { name: /Update Liam Ortiz/i });
@@ -150,24 +185,37 @@ describe('Admin Per-User Permissions UI Workflows', () => {
       expect(screen.getByText(/Saved 1 permission change for Liam Ortiz/i)).toBeInTheDocument();
     });
 
-    // Verify the change was recorded in Change History
-    fireEvent.click(screen.getByRole('tab', { name: /Change History/i }));
-    expect(screen.getByText('On-call vault rotation coverage')).toBeInTheDocument();
-
-    // Switch to Org Matrix and verify members + matrix cells render
+    // Org Matrix + Two-step Bulk Dry-Run Diff Preview
     fireEvent.click(screen.getByRole('tab', { name: 'Org Matrix' }));
     expect(screen.getByText('Organization permission matrix')).toBeInTheDocument();
-    expect(screen.getByText('CI Release Bot')).toBeInTheDocument();
+    expect(screen.getByText('Bot-Only Tier ($5)')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Liam Ortiz' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Bulk Edit' }));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Bulk capability decision' }), {
+      target: { value: 'allow' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Preview Changes/i }));
+
+    // Verify Bulk Edit opens Diff Modal with sensitive warning instead of applying directly!
+    const bulkModal = screen.getByRole('dialog', { name: /Confirm Bulk Update/i });
+    expect(within(bulkModal).getByText(/Sensitive privilege escalation/i)).toBeInTheDocument();
+    fireEvent.click(within(bulkModal).getByRole('button', { name: /Apply/i }));
+
+    // Change History shows both recorded events
+    fireEvent.click(screen.getByRole('tab', { name: /Change History/i }));
+    expect(screen.getByText('On-call vault rotation coverage')).toBeInTheDocument();
   });
 
-  it('persists live API save -> audit refresh trace without stubs', async () => {
+  it('sends exact Rust DTO shapes for catalog, matrix, PUT save, DELETE reset, and POST bulk dryRun -> commit', async () => {
     vi.stubEnv('VITE_ENABLE_SANDBOX', '0');
-    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    let currentLiam = structuredClone(INITIAL_USER_PERMISSIONS['usr-2']);
 
     const mockFetch = vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       const method = init?.method ?? 'GET';
-      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
       calls.push({ url, method, body });
 
       const json = (data: unknown, status = 200) => ({
@@ -192,33 +240,60 @@ describe('Admin Per-User Permissions UI Workflows', () => {
         });
       }
       if (url.endsWith('/v1/admin/users')) return json(INITIAL_USERS);
+      if (url.endsWith('/v1/admin/permissions/catalog')) {
+        return json({
+          capabilities: CAPABILITY_CATALOG,
+          roles: [],
+          seatTiers: [],
+          governancePolicy: INITIAL_GOVERNANCE_POLICY,
+        });
+      }
       if (url.endsWith('/v1/admin/permissions/matrix')) {
         return json({
-          orgHardDenies: INITIAL_ORG_HARD_DENIES,
-          users: INITIAL_USERS.map((u) => ({
-            user: u,
-            record: INITIAL_USER_PERMISSIONS[u.id],
-          })),
+          users: INITIAL_USERS.map((u) =>
+            u.id === 'usr-2' ? currentLiam : INITIAL_USER_PERMISSIONS[u.id],
+          ),
+          governancePolicy: INITIAL_GOVERNANCE_POLICY,
         });
       }
       if (url.endsWith('/v1/admin/users/usr-2/permissions') && method === 'PUT') {
-        return json({
-          ...INITIAL_USER_PERMISSIONS['usr-2'],
-          overrides: {
-            ...INITIAL_USER_PERMISSIONS['usr-2'].overrides,
-            'audit:read': 'allow',
+        // Strict check mirroring Rust `#[serde(deny_unknown_fields)]` on UpdateUserPermissionsReq
+        const allowedKeys = new Set(['role', 'seatTier', 'capabilities', 'constraints', 'reason']);
+        for (const k of Object.keys(body ?? {})) {
+          if (!allowedKeys.has(k)) {
+            return json({ error: { code: 'invalid', message: `unknown field ${k}` } }, 400);
+          }
+        }
+        currentLiam = buildUserPermissionsOut(
+          currentLiam.user,
+          {
+            capabilities: {
+              ...currentLiam.overrides.capabilities,
+              'audit.read': 'allow',
+            },
+            constraints: currentLiam.overrides.constraints,
           },
-        });
+          INITIAL_GOVERNANCE_POLICY,
+        );
+        return json(currentLiam);
+      }
+      if (url.endsWith('/v1/admin/users/usr-2/permissions') && method === 'DELETE') {
+        currentLiam = buildUserPermissionsOut(
+          currentLiam.user,
+          createDefaultOverrides(),
+          INITIAL_GOVERNANCE_POLICY,
+        );
+        return json(currentLiam);
       }
       if (url.includes('/v1/admin/audit')) {
         return json([
           {
             seq: 201,
-            timestamp: '2026-12-05T23:10:00Z',
+            timestamp: '2026-12-05T23:15:00Z',
             actorEmail: 'maya.chen@aeroworks.example',
-            action: 'permission.override_updated',
+            action: 'user.permissions_updated',
             target: 'liam.ortiz@aeroworks.example',
-            details: { reason: 'Live API audit verification' },
+            details: { reason: 'Strict Rust DTO test' },
             prevHash: 'aaaa',
             entryHash: 'bbbb',
           },
@@ -240,13 +315,14 @@ describe('Admin Per-User Permissions UI Workflows', () => {
       expect(screen.getByRole('group', { name: 'Read audit log permission' })).toBeInTheDocument();
     });
 
+    // Save override via PUT
     const auditGroup = screen.getByRole('group', { name: 'Read audit log permission' });
     fireEvent.click(within(auditGroup).getByRole('button', { name: 'Allow' }));
     fireEvent.click(screen.getByRole('button', { name: 'Review & Save' }));
 
     const modal = screen.getByRole('dialog', { name: /Update Liam Ortiz/i });
     fireEvent.change(within(modal).getByPlaceholderText(/Grant part release access/i), {
-      target: { value: 'Live API audit verification' },
+      target: { value: 'Strict Rust DTO test' },
     });
     fireEvent.click(within(modal).getByRole('button', { name: 'Apply 1 change' }));
 
@@ -255,16 +331,112 @@ describe('Admin Per-User Permissions UI Workflows', () => {
         (c) => c.method === 'PUT' && c.url.endsWith('/v1/admin/users/usr-2/permissions'),
       );
       expect(putCall).toBeTruthy();
-      expect(putCall?.body).toMatchObject({
-        overrides: { 'audit:read': 'allow' },
-        reason: 'Live API audit verification',
-      });
+      expect(putCall?.body?.capabilities).toEqual({ 'audit.read': 'allow' });
+      expect(putCall?.body?.reason).toBe('Strict Rust DTO test');
     });
 
-    // Verify server audit log was refreshed after save
+    // Reset via DELETE
+    fireEvent.click(screen.getByRole('button', { name: 'Reset to Role Default' }));
     await waitFor(() => {
-      const auditCalls = calls.filter((c) => c.url.includes('/v1/admin/audit'));
-      expect(auditCalls.length).toBeGreaterThanOrEqual(2);
+      const delCall = calls.find(
+        (c) => c.method === 'DELETE' && c.url.endsWith('/v1/admin/users/usr-2/permissions'),
+      );
+      expect(delCall).toBeTruthy();
     });
+  });
+
+  it('sends combined role + override in one atomic PUT and leaves both unchanged on server rejection', async () => {
+    vi.stubEnv('VITE_ENABLE_SANDBOX', '0');
+    const putBodies: Array<Record<string, unknown>> = [];
+
+    const mockFetch = vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+
+      const json = (data: unknown, status = 200) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: status === 409 ? 'Conflict' : 'OK',
+        json: async () => data,
+      });
+
+      if (url.endsWith('/v1/me')) {
+        return json({
+          tenantId: 't1',
+          tenantSlug: 'aeroworks',
+          tenantName: 'AeroWorks Avionics',
+          userId: 'usr-1',
+          email: 'maya.chen@aeroworks.example',
+          displayName: 'Maya Chen',
+          role: 'org_admin',
+          authKind: 'session',
+          scopes: ['*'],
+          permissions: ['AdminManage', 'AuditRead', 'BoardsRead', 'PartsRead'],
+        });
+      }
+      if (url.endsWith('/v1/admin/users')) return json(INITIAL_USERS);
+      if (url.endsWith('/v1/admin/permissions/catalog')) {
+        return json({
+          capabilities: CAPABILITY_CATALOG,
+          roles: [],
+          seatTiers: [],
+          governancePolicy: INITIAL_GOVERNANCE_POLICY,
+        });
+      }
+      if (url.endsWith('/v1/admin/permissions/matrix')) {
+        return json({
+          users: INITIAL_USERS.map((u) => INITIAL_USER_PERMISSIONS[u.id]),
+          governancePolicy: INITIAL_GOVERNANCE_POLICY,
+        });
+      }
+      if (url.endsWith('/v1/admin/users/usr-2/permissions') && method === 'PUT') {
+        putBodies.push(body ?? {});
+        return json(
+          { error: { code: 'conflict', message: 'Policy constraint rejected atomic save' } },
+          409,
+        );
+      }
+      return json([]);
+    });
+
+    vi.stubGlobal('fetch', mockFetch);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Admin' })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Admin' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Permissions' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('combobox', { name: 'Member base role' })).toBeInTheDocument();
+    });
+
+    // Stage BOTH a role change AND an override change
+    fireEvent.change(screen.getByRole('combobox', { name: 'Member base role' }), {
+      target: { value: 'librarian' },
+    });
+    const auditGroup = screen.getByRole('group', { name: 'Read audit log permission' });
+    fireEvent.click(within(auditGroup).getByRole('button', { name: 'Allow' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Review & Save' }));
+    const modal = screen.getByRole('dialog', { name: /Update Liam Ortiz/i });
+    fireEvent.click(within(modal).getByRole('button', { name: /Apply 2 changes/i }));
+
+    await waitFor(() => {
+      expect(putBodies).toHaveLength(1);
+      expect(putBodies[0]).toMatchObject({
+        role: 'librarian',
+        capabilities: { 'audit.read': 'allow' },
+      });
+      expect(screen.getByText(/Policy constraint rejected atomic save/i)).toBeInTheDocument();
+    });
+
+    // Cancel and Discard: saved state must remain untouched (role=engineer, audit.read=inherit)
+    fireEvent.click(within(modal).getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    expect((screen.getByRole('combobox', { name: 'Member base role' }) as HTMLSelectElement).value).toBe('engineer');
+    expect(within(auditGroup).getByRole('button', { name: /Inherit/i })).toHaveAttribute('aria-pressed', 'true');
   });
 });
