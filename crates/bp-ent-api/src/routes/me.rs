@@ -8,7 +8,8 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bp_ent_core::policy::{self, LlmDecision, LlmProvider};
 use bp_ent_core::rbac::Scopes;
-use bp_ent_core::{audit, auth, AuthKind, Error, Permission, Principal, Result, Role, TenantId, UserId};
+use bp_ent_core::user_policy::{self, Capability, EffectiveUserPolicy, OrgGovernancePolicy};
+use bp_ent_core::{audit, auth, AuthKind, Error, Permission, Principal, Result, Role, SeatTier, TenantId, UserId};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::time::Duration;
@@ -36,9 +37,15 @@ struct MeOut {
     auth_kind: &'static str,
     /// Token scopes as stored (`*` or `parts:read`…).
     scopes: Vec<String>,
-    /// What this credential can actually do: role ∩ scopes. The portal
+    /// What this credential can actually do: effective policy ∩ scopes. The portal
     /// renders from this; the server enforces it on every route regardless.
     permissions: Vec<Permission>,
+    /// Assigned seat tier (`enterprise_full` $49/mo or `bot_only` $5/mo).
+    seat_tier: SeatTier,
+    /// Full effective capabilities resolved for this user and credential.
+    effective_capabilities: Vec<Capability>,
+    /// Number of explicit per-user capability overrides active on this user.
+    override_count: usize,
     /// True if this principal can query `/v1/admin/approvals` without 403.
     can_view_approvals: bool,
 }
@@ -58,12 +65,22 @@ async fn me(State(st): State<ApiState>, p: Principal) -> Result<Json<MeOut>> {
         .bind(p.user_id.0)
         .fetch_one(&mut *tx)
         .await?;
+    let (llm_policy, gates) = policy::load(&mut tx, p.tenant_id).await?;
+    let org_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+    let overrides = user_policy::load_user_overrides(&mut tx, p.tenant_id, p.user_id).await?;
+    let effective = user_policy::resolve_effective_policy(
+        &org_policy,
+        &llm_policy,
+        p.role,
+        p.seat_tier,
+        &overrides,
+        Some(&p.scopes),
+    );
     let can_view_approvals = if p.auth == AuthKind::DeviceToken {
         false
     } else if p.can(Permission::AdminManage) {
         true
     } else {
-        let (_, gates) = policy::load(&mut tx, p.tenant_id).await?;
         policy::ApprovalGates::GATES
             .iter()
             .any(|g| gates.rule(g).map(|r| r.approvers.contains(&p.role)).unwrap_or(false))
@@ -79,6 +96,9 @@ async fn me(State(st): State<ApiState>, p: Principal) -> Result<Json<MeOut>> {
         auth_kind: auth_kind_str(p.auth),
         scopes: p.scopes.to_strings(),
         permissions: Permission::ALL.into_iter().filter(|x| p.can(*x)).collect(),
+        seat_tier: p.seat_tier,
+        effective_capabilities: effective.allowed_capabilities,
+        override_count: overrides.capabilities.len(),
         can_view_approvals,
     }))
 }
@@ -164,8 +184,8 @@ async fn create_token(State(st): State<ApiState>, p: Principal, Json(req): Json<
             let mut perms = Vec::new();
             for s in &list {
                 let perm = Permission::from_scope(s).ok_or_else(|| Error::invalid(format!("unknown scope {s}")))?;
-                // Asking for a scope the role lacks is an error, not a silent no-op.
-                if !p.role.has(perm) {
+                // Asking for a scope the user's effective policy lacks is an error, not a silent no-op.
+                if !p.can(perm) {
                     return Err(Error::Forbidden);
                 }
                 perms.push(perm);
@@ -214,10 +234,13 @@ struct PolicyOut {
     llm_policy: policy::LlmPolicy,
     approval_gates: policy::ApprovalGates,
     mcp_skill_policy: policy::McpSkillPolicy,
+    seat_tier: SeatTier,
+    governance_policy: OrgGovernancePolicy,
+    effective_policy: EffectiveUserPolicy,
 }
 
-/// The org's governance policy, readable by every member so clients can
-/// explain a refusal before attempting the action.
+/// The org's governance policy and the caller's resolved per-user effective policy,
+/// readable by every member so clients can enforce and explain refusals locally.
 async fn get_policy(State(st): State<ApiState>, p: Principal) -> Result<Json<PolicyOut>> {
     if p.auth == AuthKind::DeviceToken {
         return Err(Error::Forbidden);
@@ -225,7 +248,24 @@ async fn get_policy(State(st): State<ApiState>, p: Principal) -> Result<Json<Pol
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
     let (llm_policy, approval_gates) = policy::load(&mut tx, p.tenant_id).await?;
     let mcp_skill_policy = policy::load_mcp_skill_policy(&mut tx, p.tenant_id).await?;
-    Ok(Json(PolicyOut { llm_policy, approval_gates, mcp_skill_policy }))
+    let governance_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+    let overrides = user_policy::load_user_overrides(&mut tx, p.tenant_id, p.user_id).await?;
+    let effective_policy = user_policy::resolve_effective_policy(
+        &governance_policy,
+        &llm_policy,
+        p.role,
+        p.seat_tier,
+        &overrides,
+        Some(&p.scopes),
+    );
+    Ok(Json(PolicyOut {
+        llm_policy,
+        approval_gates,
+        mcp_skill_policy,
+        seat_tier: p.seat_tier,
+        governance_policy,
+        effective_policy,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -244,7 +284,36 @@ async fn llm_authorize(State(st): State<ApiState>, p: Principal, Json(req): Json
     p.require(Permission::LlmUse)?;
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
     let llm = policy::load_llm_policy(&mut tx, p.tenant_id).await?;
-    let decision = llm.evaluate(req.provider, &req.model, req.base_url.as_deref());
+    let org_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+    let overrides = user_policy::load_user_overrides(&mut tx, p.tenant_id, p.user_id).await?;
+    let effective = user_policy::resolve_effective_policy(
+        &org_policy,
+        &llm,
+        p.role,
+        p.seat_tier,
+        &overrides,
+        Some(&p.scopes),
+    );
+    let mut decision = llm.evaluate(req.provider, &req.model, req.base_url.as_deref());
+    if decision == LlmDecision::Allow {
+        if req.provider != LlmProvider::SelfHosted
+            && !effective
+                .allowed_capabilities
+                .contains(&Capability::AiModelsExternalProviders)
+        {
+            decision = LlmDecision::Deny { reason: policy::DenyReason::ProviderNotAllowed };
+        } else if !effective.constraints.allowed_providers.contains(&req.provider) {
+            decision = LlmDecision::Deny { reason: policy::DenyReason::ProviderNotAllowed };
+        } else if let Some(models) = &effective.constraints.allowed_models {
+            let matched = models.iter().any(|pat| match pat.strip_suffix('*') {
+                Some(prefix) => req.model.starts_with(prefix),
+                None => pat == &req.model,
+            });
+            if !matched {
+                decision = LlmDecision::Deny { reason: policy::DenyReason::ModelNotAllowed };
+            }
+        }
+    }
     if let LlmDecision::Deny { reason } = &decision {
         let model: String = req.model.chars().take(200).collect();
         audit::append(&mut tx, &p, "llm.denied", "llm_policy", serde_json::json!({ "provider": req.provider, "model": model, "reason": reason })).await?;

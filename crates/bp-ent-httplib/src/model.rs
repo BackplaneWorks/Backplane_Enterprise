@@ -415,9 +415,11 @@ mod tests {
             tenant_id: TenantId::new(),
             user_id: UserId::new(),
             role,
+            seat_tier: bp_ent_core::SeatTier::EnterpriseFull,
             email: "test@example.com".into(),
             auth: AuthKind::Session,
             scopes: Scopes::All,
+            effective_permissions: None,
             token_id: Uuid::new_v4(),
         }
     }

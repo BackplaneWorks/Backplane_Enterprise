@@ -407,3 +407,49 @@ fn csrf_rejects_duplicate_origin_and_safehttp_blocks_ipv6_metadata_encodings() {
         );
     }
 }
+
+/// Attack: corrupt stored override or org governance JSON in Postgres, or
+/// attempt cross-tenant read of `user_permission_overrides` under RLS.
+/// Both must fail closed.
+#[tokio::test]
+async fn user_permission_overrides_fail_closed_and_rls_isolated() {
+    let Some(db) = TestDb::new([]).await else { return };
+    let ctx = db.app_ctx();
+    let a = db.tenant("acme").await;
+    let b = db.tenant("rival").await;
+    let alice = db.user(a, Role::Engineer).await;
+    let tok = db.token(&alice, AuthKind::UserToken).await;
+
+    // Store a valid override in tenant A; tenant B cannot read it under RLS.
+    let mut ov = bp_ent_core::user_policy::UserPermissionOverrides::default();
+    ov.capabilities.insert(
+        bp_ent_core::user_policy::Capability::ToolsShellExec,
+        bp_ent_core::user_policy::OverrideDecision::Deny,
+    );
+    let mut tx = ctx.db.tenant_tx(a).await.unwrap();
+    bp_ent_core::user_policy::save_user_overrides(&mut tx, a, alice.user_id, alice.user_id, &ov)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx_b = ctx.db.tenant_tx(b).await.unwrap();
+    let leaked = bp_ent_core::user_policy::load_all_user_overrides(&mut tx_b, b).await.unwrap();
+    assert!(leaked.is_empty(), "tenant B must not see tenant A's overrides");
+    drop(tx_b);
+
+    // Corrupt tenant A's stored override JSON directly via superuser pool -> verify_token MUST fail closed!
+    sqlx::query(
+        "UPDATE user_permission_overrides SET overrides = '{\"capabilities\":{\"bogus.cap\":\"allow\"}}'::jsonb WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(a.0)
+    .bind(alice.user_id.0)
+    .execute(db.admin_pool())
+    .await
+    .unwrap();
+
+    assert!(
+        auth::verify_bearer(&ctx, &tok).await.is_err(),
+        "corrupted override JSON must fail closed on token verification"
+    );
+    db.cleanup().await;
+}

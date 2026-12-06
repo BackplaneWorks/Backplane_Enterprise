@@ -85,9 +85,9 @@ pub enum Permission {
     MailManage,
     /// Stripe subscription, seats, invoices.
     BillingManage,
-    /// Connect to one's own assigned Boat VM.
+    /// Connect to one's own assigned cloud workspace / MicroVM.
     VmUse,
-    /// Create, assign, stop and delete Boat VMs.
+    /// Create, assign, stop and delete cloud workspaces / MicroVMs.
     VmManage,
     /// Call LLM providers through the org policy.
     LlmUse,
@@ -225,9 +225,14 @@ pub struct Principal {
     pub tenant_id: TenantId,
     pub user_id: UserId,
     pub role: Role,
+    pub seat_tier: crate::SeatTier,
     pub email: String,
     pub auth: AuthKind,
     pub scopes: Scopes,
+    /// Effective permissions resolved from org hard-deny, seat tier, per-user
+    /// overrides, and role defaults. Always populated by `auth::verify_token`;
+    /// `None` falls back to `role.has(p)` only for in-memory test fixtures.
+    pub effective_permissions: Option<Vec<Permission>>,
     /// The `auth_tokens.id` of the credential used.
     pub token_id: uuid::Uuid,
 }
@@ -245,9 +250,13 @@ impl std::fmt::Debug for Principal {
 }
 
 impl Principal {
-    /// Role allows it AND the credential's scopes allow it.
+    /// Effective policy allows it AND the credential's scopes allow it.
     pub fn can(&self, p: Permission) -> bool {
-        self.role.has(p) && self.scopes.allows(p)
+        let allowed_by_policy = match &self.effective_permissions {
+            Some(perms) => perms.contains(&p),
+            None => self.role.has(p),
+        };
+        allowed_by_policy && self.scopes.allows(p)
     }
 
     pub fn require(&self, p: Permission) -> Result<()> {
@@ -277,9 +286,11 @@ mod tests {
             tenant_id: TenantId::new(),
             user_id: UserId::new(),
             role,
+            seat_tier: crate::SeatTier::EnterpriseFull,
             email: "a@example.com".into(),
             auth: AuthKind::UserToken,
             scopes,
+            effective_permissions: None,
             token_id: uuid::Uuid::new_v4(),
         }
     }

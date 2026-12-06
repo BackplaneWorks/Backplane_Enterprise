@@ -813,3 +813,118 @@ async fn settings_backup_merges_per_user_and_refuses_machine_local_keys() {
     let (_, gone, _) = h.call(Method::GET, path, Cred::Bearer(&a), None).await;
     assert_eq!(gone["entries"], json!({}));
 }
+
+#[tokio::test]
+async fn per_user_permissions_overrides_seat_tiers_bulk_and_security_gates() {
+    let h = harness!();
+    let t = h.db.tenant("acme").await;
+    let (admin_p, admin) = h.session(t, Role::OrgAdmin).await;
+    let (eng_p, eng) = h.session(t, Role::Engineer).await;
+    let admin_tok = h.db.token(&admin_p, AuthKind::UserToken).await;
+    let eng_tok = h.db.token(&eng_p, AuthKind::UserToken).await;
+
+    // Non-admin and non-interactive admin token cannot mutate permissions or org governance policy.
+    let eng_perms_path = format!("/v1/admin/users/{}/permissions", eng_p.user_id.0);
+    assert_eq!(h.call(Method::GET, "/v1/admin/permissions/catalog", Cred::Cookie(&eng), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        h.call(Method::PUT, &eng_perms_path, Cred::Cookie(&eng), Some(json!({ "capabilities": { "admin.manage": "allow" } }))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.call(Method::PUT, &eng_perms_path, Cred::Bearer(&admin_tok), Some(json!({ "capabilities": { "tools.shell.exec": "deny" } }))).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Catalog returns all 44 capabilities and both seat tiers ($49/mo full vs $5/mo bot-only).
+    let (s, cat, _) = h.call(Method::GET, "/v1/admin/permissions/catalog", Cred::Cookie(&admin), None).await;
+    assert_eq!(s, StatusCode::OK, "{cat}");
+    assert_eq!(cat["capabilities"].as_array().unwrap().len(), 44);
+    assert_eq!(cat["seatTiers"].as_array().unwrap().len(), 2);
+
+    // Last-active-admin protection: cannot deny admin.manage or downgrade the sole admin to bot_only.
+    let admin_perms_path = format!("/v1/admin/users/{}/permissions", admin_p.user_id.0);
+    assert_eq!(
+        h.call(Method::PUT, &admin_perms_path, Cred::Cookie(&admin), Some(json!({ "capabilities": { "admin.manage": "deny" } }))).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        h.call(Method::PATCH, &format!("/v1/admin/users/{}/seat-tier", admin_p.user_id.0), Cred::Cookie(&admin), Some(json!({ "seatTier": "bot_only" }))).await.0,
+        StatusCode::CONFLICT
+    );
+
+    // Org hard-deny beats per-user allow override.
+    let (s, gov, _) = h.call(
+        Method::PUT,
+        "/v1/admin/governance-policy",
+        Cred::Cookie(&admin),
+        Some(json!({
+            "hardDeniedCapabilities": ["collab.files.share_external"],
+            "maxEffort": "high",
+            "monthlySpendCapCents": 25000,
+            "webDomainDenylist": ["pastebin.com"]
+        })),
+    ).await;
+    assert_eq!(s, StatusCode::OK, "{gov}");
+
+    // Apply per-user overrides to Engineer: deny shell, allow external share (blocked by org hard-deny!), tighten spend cap.
+    let (s, updated, _) = h.call(
+        Method::PUT,
+        &eng_perms_path,
+        Cred::Cookie(&admin),
+        Some(json!({
+            "capabilities": {
+                "tools.shell.exec": "deny",
+                "collab.files.share_external": "allow",
+                "git.force_push": "allow"
+            },
+            "constraints": {
+                "monthlySpendCapCents": 10000,
+                "maxEffort": "max"
+            },
+            "reason": "contractor scoping"
+        })),
+    ).await;
+    assert_eq!(s, StatusCode::OK, "{updated}");
+    let caps = updated["effective"]["capabilities"].as_array().unwrap();
+    let shell = caps.iter().find(|c| c["id"] == "tools.shell.exec").unwrap();
+    assert_eq!((shell["allowed"].as_bool(), shell["source"].as_str()), (Some(false), Some("user_override_deny")));
+    let ext_share = caps.iter().find(|c| c["id"] == "collab.files.share_external").unwrap();
+    assert_eq!((ext_share["allowed"].as_bool(), ext_share["source"].as_str()), (Some(false), Some("org_hard_deny")));
+    assert_eq!(updated["effective"]["constraints"]["monthlySpendCapCents"], 10000);
+    assert_eq!(updated["effective"]["constraints"]["maxEffort"], "high");
+
+    // Privilege drop revoked Engineer's previously issued API token!
+    assert_eq!(h.call(Method::GET, "/v1/me", Cred::Bearer(&eng_tok), None).await.0, StatusCode::UNAUTHORIZED);
+
+    // Engineer's live session sees resolved effectivePolicy via /v1/policy.
+    let (s, pol, _) = h.call(Method::GET, "/v1/policy", Cred::Cookie(&eng), None).await;
+    assert_eq!(s, StatusCode::OK, "{pol}");
+    assert_eq!(pol["seatTier"], "enterprise_full");
+    assert_eq!(pol["effectivePolicy"]["constraints"]["monthlySpendCapCents"], 10000);
+
+    // Bulk dryRun previews without mutating; non-dryRun applies atomically and writes audit log.
+    let (s, dry, _) = h.call(
+        Method::POST,
+        "/v1/admin/permissions/bulk",
+        Cred::Cookie(&admin),
+        Some(json!({
+            "userIds": [eng_p.user_id.0],
+            "seatTier": "bot_only",
+            "dryRun": true,
+            "reason": "preview bot tier"
+        })),
+    ).await;
+    assert_eq!(s, StatusCode::OK, "{dry}");
+    assert_eq!(dry["dryRun"], true);
+    assert_eq!(dry["items"][0]["seatTierAfter"], "bot_only");
+
+    // Reset overrides restores defaults cleanly.
+    let (s, reset, _) = h.call(Method::POST, &format!("{eng_perms_path}/reset"), Cred::Cookie(&admin), None).await;
+    assert_eq!(s, StatusCode::OK, "{reset}");
+    assert_eq!(reset["user"]["overrideCount"], 0);
+
+    // Searchable audit history finds our permission changes.
+    let (s, audit_rows, _) = h.call(Method::GET, "/v1/admin/audit?actionPrefix=user.permissions", Cred::Cookie(&admin), None).await;
+    assert_eq!(s, StatusCode::OK, "{audit_rows}");
+    assert!(audit_rows.as_array().unwrap().len() >= 2);
+}

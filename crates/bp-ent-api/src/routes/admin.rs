@@ -13,10 +13,14 @@ use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use bp_ent_core::policy::{self, ApprovalGates, GateRule, LlmPolicy, McpSkillPolicy};
-use bp_ent_core::{audit, auth, Error, Permission, Principal, Result, Role, Tx, UserId};
+use bp_ent_core::user_policy::{
+    self, Capability, CapabilityDiffEntry, CapabilityMeta, EffectiveUserPolicy, OrgGovernancePolicy,
+    OverrideState, SeatTierInfo, UserPermissionOverrides, UserPolicyConstraints,
+};
+use bp_ent_core::{audit, auth, Error, Permission, Principal, Result, Role, SeatTier, Tx, UserId};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
 
 pub fn router() -> Router<ApiState> {
@@ -26,6 +30,24 @@ pub fn router() -> Router<ApiState> {
         .route("/v1/admin/users/{id}", delete(delete_user))
         .route("/v1/admin/users/{id}/role", patch(set_role))
         .route("/v1/admin/users/{id}/status", patch(set_status))
+        .route("/v1/admin/users/{id}/seat-tier", patch(set_seat_tier))
+        .route(
+            "/v1/admin/users/{id}/permissions",
+            get(get_user_permissions)
+                .put(put_user_permissions)
+                .delete(reset_user_permissions),
+        )
+        .route(
+            "/v1/admin/users/{id}/permissions/reset",
+            post(reset_user_permissions),
+        )
+        .route("/v1/admin/permissions/catalog", get(get_permissions_catalog))
+        .route("/v1/admin/permissions/matrix", get(get_permissions_matrix))
+        .route("/v1/admin/permissions/bulk", post(bulk_update_permissions))
+        .route(
+            "/v1/admin/governance-policy",
+            get(get_governance_policy).put(put_governance_policy),
+        )
         .route("/v1/admin/tokens", get(list_tokens))
         .route("/v1/admin/tokens/{id}", delete(revoke_token))
         .route("/v1/admin/idp", get(list_idps).post(create_idp))
@@ -79,29 +101,59 @@ struct UserOut {
     display_name: String,
     role: String,
     status: String,
+    seat_tier: SeatTier,
+    override_count: usize,
+    has_allow_overrides: bool,
+    has_deny_overrides: bool,
     last_login_at: Option<String>,
     created_at: String,
 }
 
-const USER_COLS: &str = "id, email, name, role, status, last_login_at, created_at";
+const USER_COLS: &str = "id, email, name, role, status, seat_tier, last_login_at, created_at";
 
-fn user_out(r: &sqlx::postgres::PgRow) -> UserOut {
+fn user_out_with_overrides(
+    r: &sqlx::postgres::PgRow,
+    overrides: Option<&UserPermissionOverrides>,
+) -> UserOut {
+    let (override_count, allow_count, deny_count) = overrides
+        .map(UserPermissionOverrides::override_counts)
+        .unwrap_or((0, 0, 0));
+    let seat_tier = SeatTier::parse(&r.get::<String, _>("seat_tier")).unwrap_or(SeatTier::EnterpriseFull);
     UserOut {
         id: r.get("id"),
         email: r.get("email"),
         display_name: r.get("name"),
         role: r.get("role"),
         status: r.get("status"),
+        seat_tier,
+        override_count,
+        has_allow_overrides: allow_count > 0,
+        has_deny_overrides: deny_count > 0,
         last_login_at: rfc3339_opt(r.get("last_login_at")),
         created_at: rfc3339(r.get("created_at")),
     }
 }
 
+fn user_out(r: &sqlx::postgres::PgRow) -> UserOut {
+    user_out_with_overrides(r, None)
+}
+
 async fn list_users(State(st): State<ApiState>, p: Principal) -> Result<Json<Vec<UserOut>>> {
     p.require(Permission::AdminManage)?;
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
-    let rows = sqlx::query(&format!("SELECT {USER_COLS} FROM users WHERE tenant_id = $1 ORDER BY email")).bind(p.tenant_id.0).fetch_all(&mut *tx).await?;
-    Ok(Json(rows.iter().map(user_out).collect()))
+    let rows = sqlx::query(&format!("SELECT {USER_COLS} FROM users WHERE tenant_id = $1 ORDER BY email"))
+        .bind(p.tenant_id.0)
+        .fetch_all(&mut *tx)
+        .await?;
+    let overrides = user_policy::load_all_user_overrides(&mut tx, p.tenant_id).await?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| {
+                let id: Uuid = r.get("id");
+                user_out_with_overrides(r, overrides.get(&id))
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -111,6 +163,8 @@ struct InviteReq {
     #[serde(default)]
     display_name: String,
     role: Role,
+    #[serde(default)]
+    seat_tier: Option<SeatTier>,
 }
 
 /// Pre-provision a member. They become active on their first SSO login with
@@ -121,49 +175,93 @@ async fn invite_user(State(st): State<ApiState>, p: Principal, Json(req): Json<I
     if req.display_name.len() > 200 {
         return Err(Error::invalid("displayName is too long"));
     }
+    let seat_tier = req.seat_tier.unwrap_or(SeatTier::EnterpriseFull);
     let id = Uuid::new_v4();
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
-    let r = sqlx::query(&format!("INSERT INTO users (id, tenant_id, email, name, role, status) VALUES ($1, $2, $3, $4, $5, 'invited') RETURNING {USER_COLS}"))
-        .bind(id)
-        .bind(p.tenant_id.0)
-        .bind(&email)
-        .bind(req.display_name.trim())
-        .bind(req.role.as_str())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| match Error::from(e) {
-            Error::Conflict(_) => Error::conflict("a user with this e-mail already exists"),
-            other => other,
-        })?;
-    audit::append(&mut tx, &p, "user.invited", &format!("user:{id}"), serde_json::json!({ "role": req.role })).await?;
+    let r = sqlx::query(&format!(
+        "INSERT INTO users (id, tenant_id, email, name, role, status, seat_tier) VALUES ($1, $2, $3, $4, $5, 'invited', $6) RETURNING {USER_COLS}"
+    ))
+    .bind(id)
+    .bind(p.tenant_id.0)
+    .bind(&email)
+    .bind(req.display_name.trim())
+    .bind(req.role.as_str())
+    .bind(seat_tier.as_str())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| match Error::from(e) {
+        Error::Conflict(_) => Error::conflict("a user with this e-mail already exists"),
+        other => other,
+    })?;
+    audit::append(
+        &mut tx,
+        &p,
+        "user.invited",
+        &format!("user:{id}"),
+        serde_json::json!({ "role": req.role, "seatTier": seat_tier }),
+    )
+    .await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(user_out(&r))))
 }
 
-/// Refuse a change that would leave the org with no active admin.
+/// Refuse a change that would leave the org with no active user holding effective `admin.manage`.
 async fn ensure_another_admin(tx: &mut Tx, p: &Principal, leaving: Uuid) -> Result<()> {
-    let others: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE tenant_id = $1 AND role = 'org_admin' AND status = 'active' AND id <> $2")
-        .bind(p.tenant_id.0)
-        .bind(leaving)
-        .fetch_one(&mut **tx)
-        .await?;
-    if others == 0 {
+    let org_policy = user_policy::load_org_governance_policy(tx, p.tenant_id).await?;
+    let llm_policy = policy::load_llm_policy(tx, p.tenant_id).await?;
+    let all_overrides = user_policy::load_all_user_overrides(tx, p.tenant_id).await?;
+    let rows = sqlx::query(
+        "SELECT id, role, seat_tier FROM users WHERE tenant_id = $1 AND status = 'active' AND id <> $2",
+    )
+    .bind(p.tenant_id.0)
+    .bind(leaving)
+    .fetch_all(&mut **tx)
+    .await?;
+    let default_overrides = UserPermissionOverrides::default();
+    let has_other_admin = rows.iter().any(|r| {
+        let uid: Uuid = r.get("id");
+        let Ok(role) = Role::parse(&r.get::<String, _>("role")) else {
+            return false;
+        };
+        let Ok(tier) = SeatTier::parse(&r.get::<String, _>("seat_tier")) else {
+            return false;
+        };
+        let ov = all_overrides.get(&uid).unwrap_or(&default_overrides);
+        let eff = user_policy::resolve_effective_policy(&org_policy, &llm_policy, role, tier, ov, None);
+        eff.allowed_capabilities.contains(&Capability::AdminManage)
+    });
+    if !has_other_admin {
         return Err(Error::conflict("this is the last active org admin"));
     }
     Ok(())
 }
 
-async fn lock_user(tx: &mut Tx, p: &Principal, id: Uuid) -> Result<(String, String)> {
+async fn lock_user(tx: &mut Tx, p: &Principal, id: Uuid) -> Result<(String, String, SeatTier)> {
     // Serialise admin changes per tenant so two concurrent demotions cannot
     // both pass the last-admin check.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('bpe-admins:' || $1, 0))").bind(p.tenant_id.0.to_string()).execute(&mut **tx).await?;
-    let r = sqlx::query("SELECT role, status FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('bpe-admins:' || $1, 0))")
+        .bind(p.tenant_id.0.to_string())
+        .execute(&mut **tx)
+        .await?;
+    let r = sqlx::query("SELECT role, status, seat_tier FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
         .bind(p.tenant_id.0)
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(Error::NotFound)?;
-    Ok((r.get("role"), r.get("status")))
+    let seat_tier = SeatTier::parse(&r.get::<String, _>("seat_tier"))?;
+    Ok((r.get("role"), r.get("status"), seat_tier))
+}
+
+async fn revoke_non_session_tokens(tx: &mut Tx, tenant: bp_ent_core::TenantId, user_id: Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE auth_tokens SET revoked_at = now() WHERE tenant_id = $1 AND user_id = $2 AND kind <> 's' AND revoked_at IS NULL",
+    )
+    .bind(tenant.0)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -174,8 +272,17 @@ struct RoleReq {
 async fn set_role(State(st): State<ApiState>, p: Principal, Path(id): Path<Uuid>, Json(req): Json<RoleReq>) -> Result<Json<UserOut>> {
     admin_write(&p)?;
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
-    let (old, status) = lock_user(&mut tx, &p, id).await?;
-    if old == "org_admin" && req.role != Role::OrgAdmin && status == "active" {
+    let (old, status, seat_tier) = lock_user(&mut tx, &p, id).await?;
+    let old_role = Role::parse(&old)?;
+    let org_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+    let llm_policy = policy::load_llm_policy(&mut tx, p.tenant_id).await?;
+    let overrides = user_policy::load_user_overrides(&mut tx, p.tenant_id, UserId(id)).await?;
+    let before_eff = user_policy::resolve_effective_policy(&org_policy, &llm_policy, old_role, seat_tier, &overrides, None);
+    let after_eff = user_policy::resolve_effective_policy(&org_policy, &llm_policy, req.role, seat_tier, &overrides, None);
+    if status == "active"
+        && before_eff.allowed_capabilities.contains(&Capability::AdminManage)
+        && !after_eff.allowed_capabilities.contains(&Capability::AdminManage)
+    {
         ensure_another_admin(&mut tx, &p, id).await?;
     }
     let r = sqlx::query(&format!("UPDATE users SET role = $3 WHERE tenant_id = $1 AND id = $2 RETURNING {USER_COLS}"))
@@ -187,15 +294,11 @@ async fn set_role(State(st): State<ApiState>, p: Principal, Path(id): Path<Uuid>
     // Existing API tokens were minted under the old role's judgement: end
     // them. (Sessions pick the new role up on the next request.)
     if old != req.role.as_str() {
-        sqlx::query("UPDATE auth_tokens SET revoked_at = now() WHERE tenant_id = $1 AND user_id = $2 AND kind <> 's' AND revoked_at IS NULL")
-            .bind(p.tenant_id.0)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        revoke_non_session_tokens(&mut tx, p.tenant_id, id).await?;
     }
     audit::append(&mut tx, &p, "user.role_changed", &format!("user:{id}"), serde_json::json!({ "from": old, "to": req.role })).await?;
     tx.commit().await?;
-    Ok(Json(user_out(&r)))
+    Ok(Json(user_out_with_overrides(&r, Some(&overrides))))
 }
 
 #[derive(Deserialize)]
@@ -209,10 +312,17 @@ async fn set_status(State(st): State<ApiState>, p: Principal, Path(id): Path<Uui
         return Err(Error::invalid("status must be active or suspended"));
     }
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
-    let (role, old) = lock_user(&mut tx, &p, id).await?;
+    let (role, old, seat_tier) = lock_user(&mut tx, &p, id).await?;
+    let parsed_role = Role::parse(&role)?;
+    let overrides = user_policy::load_user_overrides(&mut tx, p.tenant_id, UserId(id)).await?;
     if req.status == "suspended" {
-        if role == "org_admin" && old == "active" {
-            ensure_another_admin(&mut tx, &p, id).await?;
+        if old == "active" {
+            let org_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+            let llm_policy = policy::load_llm_policy(&mut tx, p.tenant_id).await?;
+            let eff = user_policy::resolve_effective_policy(&org_policy, &llm_policy, parsed_role, seat_tier, &overrides, None);
+            if eff.allowed_capabilities.contains(&Capability::AdminManage) {
+                ensure_another_admin(&mut tx, &p, id).await?;
+            }
         }
         auth::revoke_user_tokens(&mut tx, p.tenant_id, UserId(id)).await?;
     }
@@ -224,20 +334,682 @@ async fn set_status(State(st): State<ApiState>, p: Principal, Path(id): Path<Uui
         .await?;
     audit::append(&mut tx, &p, "user.status_changed", &format!("user:{id}"), serde_json::json!({ "from": old, "to": req.status })).await?;
     tx.commit().await?;
-    Ok(Json(user_out(&r)))
+    Ok(Json(user_out_with_overrides(&r, Some(&overrides))))
 }
 
 async fn delete_user(State(st): State<ApiState>, p: Principal, Path(id): Path<Uuid>) -> Result<StatusCode> {
     admin_write(&p)?;
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
-    let (role, status) = lock_user(&mut tx, &p, id).await?;
-    if role == "org_admin" && status == "active" {
-        ensure_another_admin(&mut tx, &p, id).await?;
+    let (role, status, seat_tier) = lock_user(&mut tx, &p, id).await?;
+    if status == "active" {
+        let parsed_role = Role::parse(&role)?;
+        let org_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+        let llm_policy = policy::load_llm_policy(&mut tx, p.tenant_id).await?;
+        let overrides = user_policy::load_user_overrides(&mut tx, p.tenant_id, UserId(id)).await?;
+        let eff = user_policy::resolve_effective_policy(&org_policy, &llm_policy, parsed_role, seat_tier, &overrides, None);
+        if eff.allowed_capabilities.contains(&Capability::AdminManage) {
+            ensure_another_admin(&mut tx, &p, id).await?;
+        }
     }
     sqlx::query("DELETE FROM users WHERE tenant_id = $1 AND id = $2").bind(p.tenant_id.0).bind(id).execute(&mut *tx).await?;
     audit::append(&mut tx, &p, "user.deleted", &format!("user:{id}"), serde_json::json!({ "role": role })).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ----------------------------------------- per-user permissions & governance
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SeatTierReq {
+    seat_tier: SeatTier,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn set_seat_tier(
+    State(st): State<ApiState>,
+    p: Principal,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SeatTierReq>,
+) -> Result<Json<UserOut>> {
+    admin_write(&p)?;
+    if req.reason.as_deref().is_some_and(|r| r.len() > 500) {
+        return Err(Error::invalid("reason must be at most 500 characters"));
+    }
+    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    let (role_str, status, old_tier) = lock_user(&mut tx, &p, id).await?;
+    let role = Role::parse(&role_str)?;
+    let org_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+    let llm_policy = policy::load_llm_policy(&mut tx, p.tenant_id).await?;
+    let overrides = user_policy::load_user_overrides(&mut tx, p.tenant_id, UserId(id)).await?;
+
+    let before_eff = user_policy::resolve_effective_policy(&org_policy, &llm_policy, role, old_tier, &overrides, None);
+    let after_eff = user_policy::resolve_effective_policy(&org_policy, &llm_policy, role, req.seat_tier, &overrides, None);
+
+    if status == "active"
+        && before_eff.allowed_capabilities.contains(&Capability::AdminManage)
+        && !after_eff.allowed_capabilities.contains(&Capability::AdminManage)
+    {
+        ensure_another_admin(&mut tx, &p, id).await?;
+    }
+
+    let r = sqlx::query(&format!(
+        "UPDATE users SET seat_tier = $3 WHERE tenant_id = $1 AND id = $2 RETURNING {USER_COLS}"
+    ))
+    .bind(p.tenant_id.0)
+    .bind(id)
+    .bind(req.seat_tier.as_str())
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if user_policy::privileges_dropped(&before_eff, &after_eff) {
+        revoke_non_session_tokens(&mut tx, p.tenant_id, id).await?;
+    }
+    let diff = user_policy::diff_effective_policies(&before_eff, &after_eff);
+    audit::append(
+        &mut tx,
+        &p,
+        "user.seat_tier_changed",
+        &format!("user:{id}"),
+        serde_json::json!({
+            "from": old_tier,
+            "to": req.seat_tier,
+            "diff": diff,
+            "reason": req.reason,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(user_out_with_overrides(&r, Some(&overrides))))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RoleDefaultsOut {
+    role: Role,
+    allowed_capabilities: Vec<Capability>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionsCatalogOut {
+    capabilities: Vec<CapabilityMeta>,
+    roles: Vec<RoleDefaultsOut>,
+    seat_tiers: Vec<SeatTierInfo>,
+    governance_policy: OrgGovernancePolicy,
+}
+
+async fn get_permissions_catalog(
+    State(st): State<ApiState>,
+    p: Principal,
+) -> Result<Json<PermissionsCatalogOut>> {
+    p.require(Permission::AdminManage)?;
+    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    let governance_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+    let capabilities = Capability::ALL
+        .into_iter()
+        .map(|c| c.meta(&governance_policy))
+        .collect();
+    let roles = Role::ALL
+        .into_iter()
+        .map(|role| RoleDefaultsOut {
+            role,
+            allowed_capabilities: Capability::ALL
+                .into_iter()
+                .filter(|c| Capability::role_default(role, *c))
+                .collect(),
+        })
+        .collect();
+    let seat_tiers = SeatTier::ALL.into_iter().map(|t| t.info()).collect();
+    Ok(Json(PermissionsCatalogOut {
+        capabilities,
+        roles,
+        seat_tiers,
+        governance_policy,
+    }))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserPermissionsOut {
+    user: UserOut,
+    overrides: UserPermissionOverrides,
+    effective: EffectiveUserPolicy,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionsMatrixOut {
+    users: Vec<UserPermissionsOut>,
+    governance_policy: OrgGovernancePolicy,
+}
+
+async fn get_permissions_matrix(
+    State(st): State<ApiState>,
+    p: Principal,
+) -> Result<Json<PermissionsMatrixOut>> {
+    p.require(Permission::AdminManage)?;
+    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    let governance_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+    let llm_policy = policy::load_llm_policy(&mut tx, p.tenant_id).await?;
+    let all_overrides = user_policy::load_all_user_overrides(&mut tx, p.tenant_id).await?;
+    let rows = sqlx::query(&format!(
+        "SELECT {USER_COLS} FROM users WHERE tenant_id = $1 ORDER BY email"
+    ))
+    .bind(p.tenant_id.0)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut users = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let id: Uuid = r.get("id");
+        let role = Role::parse(&r.get::<String, _>("role"))?;
+        let seat_tier = SeatTier::parse(&r.get::<String, _>("seat_tier"))?;
+        let overrides = all_overrides.get(&id).cloned().unwrap_or_default();
+        let effective = user_policy::resolve_effective_policy(
+            &governance_policy,
+            &llm_policy,
+            role,
+            seat_tier,
+            &overrides,
+            None,
+        );
+        users.push(UserPermissionsOut {
+            user: user_out_with_overrides(r, Some(&overrides)),
+            overrides,
+            effective,
+        });
+    }
+    Ok(Json(PermissionsMatrixOut { users, governance_policy }))
+}
+
+async fn get_user_permissions(
+    State(st): State<ApiState>,
+    p: Principal,
+    Path(id): Path<Uuid>,
+) -> Result<Json<UserPermissionsOut>> {
+    p.require(Permission::AdminManage)?;
+    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    let r = sqlx::query(&format!(
+        "SELECT {USER_COLS} FROM users WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(p.tenant_id.0)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::NotFound)?;
+    let role = Role::parse(&r.get::<String, _>("role"))?;
+    let seat_tier = SeatTier::parse(&r.get::<String, _>("seat_tier"))?;
+    let org_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+    let llm_policy = policy::load_llm_policy(&mut tx, p.tenant_id).await?;
+    let overrides = user_policy::load_user_overrides(&mut tx, p.tenant_id, UserId(id)).await?;
+    let effective = user_policy::resolve_effective_policy(
+        &org_policy,
+        &llm_policy,
+        role,
+        seat_tier,
+        &overrides,
+        None,
+    );
+    Ok(Json(UserPermissionsOut {
+        user: user_out_with_overrides(&r, Some(&overrides)),
+        overrides,
+        effective,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateUserPermissionsReq {
+    #[serde(default, alias = "overrides")]
+    capabilities: Option<BTreeMap<Capability, OverrideState>>,
+    #[serde(default, alias = "quotas")]
+    constraints: Option<UserPolicyConstraints>,
+    #[serde(default)]
+    seat_tier: Option<SeatTier>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn put_user_permissions(
+    State(st): State<ApiState>,
+    p: Principal,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateUserPermissionsReq>,
+) -> Result<Json<UserPermissionsOut>> {
+    admin_write(&p)?;
+    if req.reason.as_deref().is_some_and(|r| r.len() > 500) {
+        return Err(Error::invalid("reason must be at most 500 characters"));
+    }
+    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    let (role_str, status, old_tier) = lock_user(&mut tx, &p, id).await?;
+    let role = Role::parse(&role_str)?;
+    let new_tier = req.seat_tier.unwrap_or(old_tier);
+
+    let org_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+    let llm_policy = policy::load_llm_policy(&mut tx, p.tenant_id).await?;
+    let before_overrides = user_policy::load_user_overrides(&mut tx, p.tenant_id, UserId(id)).await?;
+    let mut after_overrides = before_overrides.clone();
+    if let Some(patch) = &req.capabilities {
+        after_overrides.apply_patch(patch);
+    }
+    if let Some(constraints) = &req.constraints {
+        after_overrides.constraints = constraints.normalized()?;
+    }
+    after_overrides = after_overrides.normalized()?;
+
+    let before_eff = user_policy::resolve_effective_policy(
+        &org_policy,
+        &llm_policy,
+        role,
+        old_tier,
+        &before_overrides,
+        None,
+    );
+    let after_eff = user_policy::resolve_effective_policy(
+        &org_policy,
+        &llm_policy,
+        role,
+        new_tier,
+        &after_overrides,
+        None,
+    );
+
+    // Last-active-admin protection: cannot remove admin.manage from the last effective active admin.
+    if status == "active"
+        && before_eff.allowed_capabilities.contains(&Capability::AdminManage)
+        && !after_eff.allowed_capabilities.contains(&Capability::AdminManage)
+    {
+        ensure_another_admin(&mut tx, &p, id).await?;
+    }
+
+    if new_tier != old_tier {
+        sqlx::query("UPDATE users SET seat_tier = $3 WHERE tenant_id = $1 AND id = $2")
+            .bind(p.tenant_id.0)
+            .bind(id)
+            .bind(new_tier.as_str())
+            .execute(&mut *tx)
+            .await?;
+    }
+    user_policy::save_user_overrides(&mut tx, p.tenant_id, UserId(id), p.user_id, &after_overrides)
+        .await?;
+
+    if user_policy::privileges_dropped(&before_eff, &after_eff) {
+        revoke_non_session_tokens(&mut tx, p.tenant_id, id).await?;
+    }
+
+    let diff = user_policy::diff_effective_policies(&before_eff, &after_eff);
+    audit::append(
+        &mut tx,
+        &p,
+        "user.permissions_updated",
+        &format!("user:{id}"),
+        serde_json::json!({
+            "targetUserId": id,
+            "seatTierBefore": old_tier,
+            "seatTierAfter": new_tier,
+            "overridesBefore": before_overrides,
+            "overridesAfter": after_overrides,
+            "diff": diff,
+            "reason": req.reason,
+        }),
+    )
+    .await?;
+
+    let r = sqlx::query(&format!(
+        "SELECT {USER_COLS} FROM users WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(p.tenant_id.0)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(Json(UserPermissionsOut {
+        user: user_out_with_overrides(&r, Some(&after_overrides)),
+        overrides: after_overrides,
+        effective: after_eff,
+    }))
+}
+
+async fn reset_user_permissions(
+    State(st): State<ApiState>,
+    p: Principal,
+    Path(id): Path<Uuid>,
+) -> Result<Json<UserPermissionsOut>> {
+    admin_write(&p)?;
+    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    let (role_str, status, seat_tier) = lock_user(&mut tx, &p, id).await?;
+    let role = Role::parse(&role_str)?;
+    let org_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+    let llm_policy = policy::load_llm_policy(&mut tx, p.tenant_id).await?;
+    let before_overrides = user_policy::load_user_overrides(&mut tx, p.tenant_id, UserId(id)).await?;
+    let after_overrides = UserPermissionOverrides::default();
+
+    let before_eff = user_policy::resolve_effective_policy(
+        &org_policy,
+        &llm_policy,
+        role,
+        seat_tier,
+        &before_overrides,
+        None,
+    );
+    let after_eff = user_policy::resolve_effective_policy(
+        &org_policy,
+        &llm_policy,
+        role,
+        seat_tier,
+        &after_overrides,
+        None,
+    );
+
+    if status == "active"
+        && before_eff.allowed_capabilities.contains(&Capability::AdminManage)
+        && !after_eff.allowed_capabilities.contains(&Capability::AdminManage)
+    {
+        ensure_another_admin(&mut tx, &p, id).await?;
+    }
+
+    user_policy::save_user_overrides(&mut tx, p.tenant_id, UserId(id), p.user_id, &after_overrides)
+        .await?;
+    if user_policy::privileges_dropped(&before_eff, &after_eff) {
+        revoke_non_session_tokens(&mut tx, p.tenant_id, id).await?;
+    }
+    let diff = user_policy::diff_effective_policies(&before_eff, &after_eff);
+    audit::append(
+        &mut tx,
+        &p,
+        "user.permissions_reset",
+        &format!("user:{id}"),
+        serde_json::json!({
+            "targetUserId": id,
+            "overridesBefore": before_overrides,
+            "diff": diff,
+        }),
+    )
+    .await?;
+
+    let r = sqlx::query(&format!(
+        "SELECT {USER_COLS} FROM users WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(p.tenant_id.0)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(Json(UserPermissionsOut {
+        user: user_out_with_overrides(&r, Some(&after_overrides)),
+        overrides: after_overrides,
+        effective: after_eff,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BulkPermissionsReq {
+    user_ids: Vec<Uuid>,
+    #[serde(default)]
+    role: Option<Role>,
+    #[serde(default)]
+    seat_tier: Option<SeatTier>,
+    #[serde(default, alias = "overrides")]
+    capability_overrides: Option<BTreeMap<Capability, OverrideState>>,
+    #[serde(default)]
+    reset_overrides: bool,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkUserDiffOut {
+    user_id: Uuid,
+    email: String,
+    role_before: Role,
+    role_after: Role,
+    seat_tier_before: SeatTier,
+    seat_tier_after: SeatTier,
+    privileges_dropped: bool,
+    diff: Vec<CapabilityDiffEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkPermissionsOut {
+    dry_run: bool,
+    updated_count: usize,
+    items: Vec<BulkUserDiffOut>,
+}
+
+fn validate_bulk_request(req: &BulkPermissionsReq) -> Result<Vec<Uuid>> {
+    if req.user_ids.is_empty() || req.user_ids.len() > 200 {
+        return Err(Error::invalid("userIds must contain between 1 and 200 users"));
+    }
+    if req.reason.as_deref().is_some_and(|r| r.len() > 500) {
+        return Err(Error::invalid("reason must be at most 500 characters"));
+    }
+    if req.role.is_none()
+        && req.seat_tier.is_none()
+        && req.capability_overrides.as_ref().is_none_or(|m| m.is_empty())
+        && !req.reset_overrides
+    {
+        return Err(Error::invalid("bulk update must specify at least one change"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::with_capacity(req.user_ids.len());
+    for id in &req.user_ids {
+        if seen.insert(*id) {
+            ids.push(*id);
+        }
+    }
+    Ok(ids)
+}
+
+async fn bulk_update_permissions(
+    State(st): State<ApiState>,
+    p: Principal,
+    Json(req): Json<BulkPermissionsReq>,
+) -> Result<Json<BulkPermissionsOut>> {
+    admin_write(&p)?;
+    let target_ids = validate_bulk_request(&req)?;
+    let target_set: BTreeSet<Uuid> = target_ids.iter().copied().collect();
+
+    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('bpe-admins:' || $1, 0))")
+        .bind(p.tenant_id.0.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+    let org_policy = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+    let llm_policy = policy::load_llm_policy(&mut tx, p.tenant_id).await?;
+    let all_overrides = user_policy::load_all_user_overrides(&mut tx, p.tenant_id).await?;
+    let rows = sqlx::query(
+        "SELECT id, email, role, status, seat_tier FROM users WHERE tenant_id = $1 FOR UPDATE",
+    )
+    .bind(p.tenant_id.0)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut found_targets = BTreeSet::new();
+    let mut remaining_active_admins = 0usize;
+    let mut items = Vec::new();
+    let mut updates: Vec<(Uuid, Role, Role, SeatTier, SeatTier, UserPermissionOverrides, bool)> =
+        Vec::new();
+
+    for r in &rows {
+        let uid: Uuid = r.get("id");
+        let email: String = r.get("email");
+        let role_before = Role::parse(&r.get::<String, _>("role"))?;
+        let status: String = r.get("status");
+        let tier_before = SeatTier::parse(&r.get::<String, _>("seat_tier"))?;
+        let ov_before = all_overrides.get(&uid).cloned().unwrap_or_default();
+
+        if !target_set.contains(&uid) {
+            if status == "active" {
+                let eff = user_policy::resolve_effective_policy(
+                    &org_policy,
+                    &llm_policy,
+                    role_before,
+                    tier_before,
+                    &ov_before,
+                    None,
+                );
+                if eff.allowed_capabilities.contains(&Capability::AdminManage) {
+                    remaining_active_admins += 1;
+                }
+            }
+            continue;
+        }
+        found_targets.insert(uid);
+
+        let role_after = req.role.unwrap_or(role_before);
+        let tier_after = req.seat_tier.unwrap_or(tier_before);
+        let mut ov_after = if req.reset_overrides {
+            UserPermissionOverrides::default()
+        } else {
+            ov_before.clone()
+        };
+        if let Some(patch) = &req.capability_overrides {
+            ov_after.apply_patch(patch);
+        }
+        ov_after = ov_after.normalized()?;
+
+        let eff_before = user_policy::resolve_effective_policy(
+            &org_policy,
+            &llm_policy,
+            role_before,
+            tier_before,
+            &ov_before,
+            None,
+        );
+        let eff_after = user_policy::resolve_effective_policy(
+            &org_policy,
+            &llm_policy,
+            role_after,
+            tier_after,
+            &ov_after,
+            None,
+        );
+        if status == "active" && eff_after.allowed_capabilities.contains(&Capability::AdminManage) {
+            remaining_active_admins += 1;
+        }
+
+        let dropped = user_policy::privileges_dropped(&eff_before, &eff_after);
+        let diff = user_policy::diff_effective_policies(&eff_before, &eff_after);
+        items.push(BulkUserDiffOut {
+            user_id: uid,
+            email,
+            role_before,
+            role_after,
+            seat_tier_before: tier_before,
+            seat_tier_after: tier_after,
+            privileges_dropped: dropped,
+            diff,
+        });
+        updates.push((uid, role_before, role_after, tier_before, tier_after, ov_after, dropped));
+    }
+
+    if found_targets.len() != target_set.len() {
+        return Err(Error::NotFound);
+    }
+    if remaining_active_admins == 0 {
+        return Err(Error::conflict(
+            "bulk update would leave the organization with no active admin",
+        ));
+    }
+
+    if req.dry_run {
+        tx.rollback().await?;
+        return Ok(Json(BulkPermissionsOut {
+            dry_run: true,
+            updated_count: items.len(),
+            items,
+        }));
+    }
+
+    for (uid, role_before, role_after, tier_before, tier_after, ov_after, dropped) in &updates {
+        if role_before != role_after || tier_before != tier_after {
+            sqlx::query(
+                "UPDATE users SET role = $3, seat_tier = $4 WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(p.tenant_id.0)
+            .bind(uid)
+            .bind(role_after.as_str())
+            .bind(tier_after.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
+        user_policy::save_user_overrides(&mut tx, p.tenant_id, UserId(*uid), p.user_id, ov_after)
+            .await?;
+        if *dropped || role_before != role_after {
+            revoke_non_session_tokens(&mut tx, p.tenant_id, *uid).await?;
+        }
+    }
+
+    audit::append(
+        &mut tx,
+        &p,
+        "permissions.bulk_updated",
+        "users:bulk",
+        serde_json::json!({
+            "updatedCount": items.len(),
+            "role": req.role,
+            "seatTier": req.seat_tier,
+            "resetOverrides": req.reset_overrides,
+            "capabilityOverrides": req.capability_overrides,
+            "items": items,
+            "reason": req.reason,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok(Json(BulkPermissionsOut {
+        dry_run: false,
+        updated_count: items.len(),
+        items,
+    }))
+}
+
+async fn get_governance_policy(
+    State(st): State<ApiState>,
+    p: Principal,
+) -> Result<Json<OrgGovernancePolicy>> {
+    p.require(Permission::AdminManage)?;
+    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    Ok(Json(
+        user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?,
+    ))
+}
+
+async fn put_governance_policy(
+    State(st): State<ApiState>,
+    p: Principal,
+    Json(req): Json<OrgGovernancePolicy>,
+) -> Result<Json<OrgGovernancePolicy>> {
+    let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
+    let before = user_policy::load_org_governance_policy(&mut tx, p.tenant_id).await?;
+    let saved = user_policy::save_org_governance_policy(&mut tx, &p, &req).await?;
+    // If new hard-denies were added, revoke non-session API tokens across the tenant
+    // so agents pick up tightened policy immediately.
+    let added_deny = saved
+        .hard_denied_capabilities
+        .iter()
+        .any(|c| !before.hard_denied_capabilities.contains(c));
+    if added_deny {
+        sqlx::query(
+            "UPDATE auth_tokens SET revoked_at = now() WHERE tenant_id = $1 AND kind <> 's' AND revoked_at IS NULL",
+        )
+        .bind(p.tenant_id.0)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(saved))
 }
 
 // ----------------------------------------------------------------- tokens
@@ -908,17 +1680,67 @@ struct AuditOut {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AuditQuery {
     #[serde(default)]
     before: Option<i64>,
     #[serde(default)]
     limit: Option<i64>,
+    #[serde(default)]
+    action_prefix: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+}
+
+fn audit_matches(entry: &AuditOut, q: &AuditQuery) -> bool {
+    if let Some(prefix) = q.action_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !entry.action.starts_with(prefix) {
+            return false;
+        }
+    }
+    if let Some(target) = q.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if entry.target != target && !entry.target.contains(target) {
+            return false;
+        }
+    }
+    if let Some(actor) = q.actor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let email_match = entry
+            .actor_email
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains(&actor.to_ascii_lowercase()));
+        if entry.actor != actor && !email_match {
+            return false;
+        }
+    }
+    if let Some(search) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let needle = search.to_ascii_lowercase();
+        let hay = format!(
+            "{} {} {} {} {}",
+            entry.action,
+            entry.target,
+            entry.actor,
+            entry.actor_email.as_deref().unwrap_or(""),
+            entry.details
+        )
+        .to_ascii_lowercase();
+        if !hay.contains(&needle) {
+            return false;
+        }
+    }
+    true
 }
 
 async fn list_audit(State(st): State<ApiState>, p: Principal, Query(q): Query<AuditQuery>) -> Result<Json<Vec<AuditOut>>> {
     p.require(Permission::AuditRead)?;
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
-    let entries = audit::list(&mut tx, p.tenant_id, q.before, q.limit.unwrap_or(100)).await?;
+    let requested_limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let has_filter = q.action_prefix.is_some() || q.target.is_some() || q.actor.is_some() || q.q.is_some();
+    let fetch_limit = if has_filter { 500 } else { requested_limit };
+    let entries = audit::list(&mut tx, p.tenant_id, q.before, fetch_limit).await?;
     let emails: HashMap<String, String> = sqlx::query("SELECT id::text AS id, email FROM users WHERE tenant_id = $1")
         .bind(p.tenant_id.0)
         .fetch_all(&mut *tx)
@@ -926,23 +1748,24 @@ async fn list_audit(State(st): State<ApiState>, p: Principal, Query(q): Query<Au
         .iter()
         .map(|r| (r.get("id"), r.get("email")))
         .collect();
-    Ok(Json(
-        entries
-            .into_iter()
-            .map(|e| AuditOut {
-                seq: e.seq,
-                timestamp: time::OffsetDateTime::from_unix_timestamp_nanos(e.at_us as i128 * 1000).map(rfc3339).unwrap_or_default(),
-                actor_email: emails.get(&e.actor).cloned(),
-                actor_kind: e.actor_kind,
-                actor: e.actor,
-                action: e.action,
-                target: e.target,
-                details: serde_json::from_str(&e.details).unwrap_or(serde_json::Value::Null),
-                prev_hash: hex(&e.prev_hash),
-                entry_hash: hex(&e.hash),
-            })
-            .collect(),
-    ))
+    let out: Vec<AuditOut> = entries
+        .into_iter()
+        .map(|e| AuditOut {
+            seq: e.seq,
+            timestamp: time::OffsetDateTime::from_unix_timestamp_nanos(e.at_us as i128 * 1000).map(rfc3339).unwrap_or_default(),
+            actor_email: emails.get(&e.actor).cloned(),
+            actor_kind: e.actor_kind,
+            actor: e.actor,
+            action: e.action,
+            target: e.target,
+            details: serde_json::from_str(&e.details).unwrap_or(serde_json::Value::Null),
+            prev_hash: hex(&e.prev_hash),
+            entry_hash: hex(&e.hash),
+        })
+        .filter(|entry| audit_matches(entry, &q))
+        .take(requested_limit as usize)
+        .collect();
+    Ok(Json(out))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -1068,5 +1891,108 @@ mod tests {
         assert!(is_bot_approval_gate("bot_secret_access"));
         assert!(!is_bot_approval_gate("place_order"));
         assert!(!is_bot_approval_gate("enable_external_mcp"));
+    }
+
+    #[test]
+    fn bulk_request_validation_and_audit_search_filter() {
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+
+        // Empty user list rejected.
+        let empty = BulkPermissionsReq {
+            user_ids: vec![],
+            role: Some(Role::Engineer),
+            seat_tier: None,
+            capability_overrides: None,
+            reset_overrides: false,
+            dry_run: true,
+            reason: None,
+        };
+        assert!(validate_bulk_request(&empty).is_err());
+
+        // No-op bulk request rejected.
+        let noop = BulkPermissionsReq {
+            user_ids: vec![u1],
+            role: None,
+            seat_tier: None,
+            capability_overrides: None,
+            reset_overrides: false,
+            dry_run: false,
+            reason: None,
+        };
+        assert!(validate_bulk_request(&noop).is_err());
+
+        // Deduplicates user IDs.
+        let dedup = BulkPermissionsReq {
+            user_ids: vec![u1, u2, u1],
+            role: None,
+            seat_tier: Some(SeatTier::BotOnly),
+            capability_overrides: None,
+            reset_overrides: false,
+            dry_run: true,
+            reason: Some("bot tier migration".into()),
+        };
+        assert_eq!(validate_bulk_request(&dedup).unwrap(), vec![u1, u2]);
+
+        // Audit search filter matches action_prefix, target, actor email, and details text.
+        let entry = AuditOut {
+            seq: 1,
+            timestamp: "2026-12-05T00:00:00Z".into(),
+            actor_kind: "user".into(),
+            actor: u1.to_string(),
+            actor_email: Some("admin@acme.test".into()),
+            action: "user.permissions_updated".into(),
+            target: format!("user:{u2}"),
+            details: serde_json::json!({ "reason": "contractor shell restriction" }),
+            prev_hash: "00".into(),
+            entry_hash: "11".into(),
+        };
+        assert!(audit_matches(
+            &entry,
+            &AuditQuery {
+                before: None,
+                limit: None,
+                action_prefix: Some("user.permissions".into()),
+                target: Some(format!("user:{u2}")),
+                actor: Some("admin@acme.test".into()),
+                q: Some("contractor".into()),
+            }
+        ));
+        assert!(!audit_matches(
+            &entry,
+            &AuditQuery {
+                before: None,
+                limit: None,
+                action_prefix: Some("llm.".into()),
+                target: None,
+                actor: None,
+                q: None,
+            }
+        ));
+    }
+
+    #[test]
+    fn admin_write_enforces_effective_permission_and_interactive_session() {
+        let mut p = Principal {
+            tenant_id: bp_ent_core::TenantId::new(),
+            user_id: UserId::new(),
+            role: Role::OrgAdmin,
+            seat_tier: SeatTier::EnterpriseFull,
+            email: "admin@acme.test".into(),
+            auth: bp_ent_core::AuthKind::Session,
+            scopes: bp_ent_core::rbac::Scopes::All,
+            effective_permissions: Some(vec![Permission::AdminManage]),
+            token_id: Uuid::new_v4(),
+        };
+        assert!(admin_write(&p).is_ok());
+
+        // Non-interactive API token cannot mutate permissions.
+        p.auth = bp_ent_core::AuthKind::UserToken;
+        assert!(admin_write(&p).is_err());
+
+        // Interactive OrgAdmin whose effective_permissions lost AdminManage via override cannot mutate!
+        p.auth = bp_ent_core::AuthKind::Session;
+        p.effective_permissions = Some(vec![Permission::PartsRead]);
+        assert!(admin_write(&p).is_err());
     }
 }
