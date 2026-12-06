@@ -22,6 +22,7 @@ pub mod safehttp;
 pub mod secret;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+pub mod user_policy;
 
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ pub use ids::{TenantId, UserId};
 pub use rbac::{AuthKind, Permission, Principal, Role};
 pub use safehttp::SafeHttp;
 pub use secret::Secret;
+pub use user_policy::SeatTier;
 
 /// Shared service context. Cheap to clone; pass it to every `router(ctx)`.
 #[derive(Clone)]

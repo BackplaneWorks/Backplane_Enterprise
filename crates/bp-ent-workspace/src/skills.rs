@@ -672,6 +672,7 @@ async fn create_skill(State(ctx): State<AppCtx>, p: Principal, Json(req): Json<C
                 return Err(Error::Forbidden);
             }
             p.require(Permission::LlmUse)?;
+            p.require_capability(bp_ent_core::user_policy::Capability::ToolsSkillsInstall)?;
             Some(p.user_id.0)
         }
     };

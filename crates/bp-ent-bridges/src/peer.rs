@@ -89,9 +89,12 @@ impl ExternalPeerPrincipal {
             tenant_id: self.tenant_id,
             user_id: self.owner_user_id,
             role: Role::ExternalReviewer,
+            seat_tier: bp_ent_core::SeatTier::EnterpriseFull,
             email: format!("bridge-peer+{}@external.invalid", self.bridge_id),
             auth: AuthKind::DeviceToken,
             scopes: Scopes::Only(self.allowed.clone()),
+            effective_permissions: None,
+            effective_capabilities: None,
             token_id: self.bridge_id,
         }
     }

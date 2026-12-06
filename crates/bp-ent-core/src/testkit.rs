@@ -127,7 +127,18 @@ impl TestDb {
             .await
             .expect("insert user");
         tx.commit().await.unwrap();
-        Principal { tenant_id: tenant, user_id: id, role, email, auth, scopes: Scopes::All, token_id: uuid::Uuid::new_v4() }
+        Principal {
+            tenant_id: tenant,
+            user_id: id,
+            role,
+            seat_tier: crate::SeatTier::EnterpriseFull,
+            email,
+            auth,
+            scopes: Scopes::All,
+            effective_permissions: None,
+            effective_capabilities: None,
+            token_id: uuid::Uuid::new_v4(),
+        }
     }
 
     /// A real credential for `p` (session cookie value or bearer token).

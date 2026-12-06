@@ -98,7 +98,7 @@ pub async fn verify_token(db: &Db, token: &str) -> Result<Principal> {
     let hash = sha256(token.as_bytes());
     let mut tx = db.tenant_tx(tenant).await?;
     let row = sqlx::query(
-        "SELECT t.id, t.token_hash, t.kind, t.scopes, t.user_id, u.email, u.role, \
+        "SELECT t.id, t.token_hash, t.kind, t.scopes, t.user_id, u.email, u.role, u.seat_tier, \
                 (t.last_used_at IS NULL OR t.last_used_at < now() - interval '5 minutes') AS stale \
          FROM auth_tokens t \
          JOIN users u ON u.tenant_id = t.tenant_id AND u.id = t.user_id \
@@ -125,13 +125,25 @@ pub async fn verify_token(db: &Db, token: &str) -> Result<Principal> {
             .execute(&mut *tx)
             .await?;
     }
+    let user_id = UserId(row.get("user_id"));
+    let role = Role::parse(&row.get::<String, _>("role")).map_err(|_| Error::Unauthorized)?;
+    let seat_tier = crate::SeatTier::parse(&row.get::<String, _>("seat_tier"))
+        .map_err(|_| Error::Unauthorized)?;
+    // Fail-closed: if stored org governance policy or user overrides JSON is
+    // corrupted/unreadable, reject the request rather than falling back to defaults.
+    let (effective_permissions, effective_capabilities) =
+        crate::user_policy::resolve_principal_policy(&mut tx, tenant, user_id, role, seat_tier)
+            .await?;
     let principal = Principal {
         tenant_id: tenant,
-        user_id: UserId(row.get("user_id")),
-        role: Role::parse(&row.get::<String, _>("role")).map_err(|_| Error::Unauthorized)?,
+        user_id,
+        role,
+        seat_tier,
         email: row.get("email"),
         auth: kind,
         scopes: Scopes::parse(&row.get::<Vec<String>, _>("scopes")),
+        effective_permissions: Some(effective_permissions),
+        effective_capabilities: Some(effective_capabilities),
         token_id: id,
     };
     tx.commit().await?;

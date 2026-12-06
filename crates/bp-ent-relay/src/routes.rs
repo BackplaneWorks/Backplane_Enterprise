@@ -2677,9 +2677,12 @@ mod tests {
             tenant_id,
             user_id,
             role,
+            seat_tier: bp_ent_core::SeatTier::EnterpriseFull,
             email: "u@example.test".into(),
             auth,
             scopes: Scopes::All,
+            effective_permissions: None,
+            effective_capabilities: None,
             token_id: Uuid::new_v4(),
         }
     }

@@ -210,6 +210,78 @@ fn entry_from_row(r: &sqlx::postgres::PgRow) -> Entry {
 
 const COLS: &str = "seq, at_us, actor_kind, actor, action, target, details, prev_hash, hash";
 
+/// Optional server-side filters applied in SQL *before* `LIMIT` pagination so
+/// matching records older than 500+ newer unrelated events are always found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditFilter {
+    pub action_prefix: Option<String>,
+    pub target: Option<String>,
+    pub actor: Option<String>,
+    pub q: Option<String>,
+}
+
+impl AuditFilter {
+    pub fn normalized(&self) -> Self {
+        let norm = |s: &Option<String>| {
+            s.as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string)
+        };
+        Self {
+            action_prefix: norm(&self.action_prefix),
+            target: norm(&self.target),
+            actor: norm(&self.actor),
+            q: norm(&self.q),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.action_prefix.is_none()
+            && self.target.is_none()
+            && self.actor.is_none()
+            && self.q.is_none()
+    }
+
+    /// Reference in-memory predicate matching the SQL `WHERE` clause in [`list_filtered`].
+    pub fn matches(&self, entry: &Entry, actor_email: Option<&str>) -> bool {
+        let f = self.normalized();
+        if let Some(prefix) = &f.action_prefix {
+            if !entry.action.starts_with(prefix.as_str()) {
+                return false;
+            }
+        }
+        if let Some(target) = &f.target {
+            if !entry.target.contains(target.as_str()) {
+                return false;
+            }
+        }
+        if let Some(actor) = &f.actor {
+            let needle = actor.to_ascii_lowercase();
+            let email_ok = actor_email.is_some_and(|e| e.to_ascii_lowercase().contains(&needle));
+            if entry.actor != *actor && !email_ok {
+                return false;
+            }
+        }
+        if let Some(q) = &f.q {
+            let needle = q.to_ascii_lowercase();
+            let hay = format!(
+                "{} {} {} {} {}",
+                entry.action,
+                entry.target,
+                entry.actor,
+                actor_email.unwrap_or(""),
+                entry.details
+            )
+            .to_ascii_lowercase();
+            if !hay.contains(&needle) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Newest first, entries with `seq < before` (pagination cursor).
 pub async fn list(tx: &mut Tx, tenant: TenantId, before: Option<i64>, limit: i64) -> Result<Vec<Entry>> {
     let rows = sqlx::query(&format!(
@@ -217,6 +289,44 @@ pub async fn list(tx: &mut Tx, tenant: TenantId, before: Option<i64>, limit: i64
     ))
     .bind(tenant.0)
     .bind(before.unwrap_or(i64::MAX))
+    .bind(limit.clamp(1, 500))
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(entry_from_row).collect())
+}
+
+/// Newest first, with SQL-level filtering applied *before* `LIMIT` so matching
+/// entries older than 500+ newer unrelated events are returned on page 1.
+pub async fn list_filtered(
+    tx: &mut Tx,
+    tenant: TenantId,
+    before: Option<i64>,
+    limit: i64,
+    filter: &AuditFilter,
+) -> Result<Vec<Entry>> {
+    let f = filter.normalized();
+    if f.is_empty() {
+        return list(tx, tenant, before, limit).await;
+    }
+    let rows = sqlx::query(
+        "SELECT a.seq, a.at_us, a.actor_kind, a.actor, a.action, a.target, a.details, a.prev_hash, a.hash \
+         FROM audit_log a \
+         LEFT JOIN users u ON u.tenant_id = a.tenant_id AND u.id::text = a.actor \
+         WHERE a.tenant_id = $1 \
+           AND a.seq < $2 \
+           AND ($3::text IS NULL OR starts_with(a.action, $3)) \
+           AND ($4::text IS NULL OR strpos(a.target, $4) > 0) \
+           AND ($5::text IS NULL OR a.actor = $5 OR strpos(lower(coalesce(u.email, '')), lower($5)) > 0) \
+           AND ($6::text IS NULL OR strpos(lower(a.action || ' ' || a.target || ' ' || a.actor || ' ' || coalesce(u.email, '') || ' ' || a.details), lower($6)) > 0) \
+         ORDER BY a.seq DESC \
+         LIMIT $7",
+    )
+    .bind(tenant.0)
+    .bind(before.unwrap_or(i64::MAX))
+    .bind(f.action_prefix)
+    .bind(f.target)
+    .bind(f.actor)
+    .bind(f.q)
     .bind(limit.clamp(1, 500))
     .fetch_all(&mut **tx)
     .await?;
@@ -369,5 +479,32 @@ mod tests {
         let a = entry_hash(t, 1, 0, "user", "ab", "c", "", "", &GENESIS);
         let b = entry_hash(t, 1, 0, "user", "a", "bc", "", "", &GENESIS);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn filter_finds_permission_entry_older_than_500_unrelated_events() {
+        let t = TenantId::new();
+        let mut entries = chain(t, 560);
+        entries[0].action = "user.permissions_updated".into();
+        entries[0].target = "user:target-1".into();
+        entries[0].details = r#"{"reason":"contractor shell restriction"}"#.into();
+        for e in &mut entries[1..] {
+            e.action = "system.heartbeat".into();
+        }
+        let filter = AuditFilter {
+            action_prefix: Some("user.permissions".into()),
+            target: Some("user:target-1".into()),
+            actor: Some("admin@acme.test".into()),
+            q: Some("contractor".into()),
+        };
+        // Scanning newest-first with filter applied BEFORE limit=20 finds seq 1 behind 559 newer events.
+        let found: Vec<_> = entries
+            .iter()
+            .rev()
+            .filter(|e| filter.matches(e, Some("admin@acme.test")))
+            .take(20)
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].seq, 1);
     }
 }

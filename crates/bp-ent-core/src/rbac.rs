@@ -85,9 +85,9 @@ pub enum Permission {
     MailManage,
     /// Stripe subscription, seats, invoices.
     BillingManage,
-    /// Connect to one's own assigned Boat VM.
+    /// Connect to one's own assigned cloud workspace / MicroVM.
     VmUse,
-    /// Create, assign, stop and delete Boat VMs.
+    /// Create, assign, stop and delete cloud workspaces / MicroVMs.
     VmManage,
     /// Call LLM providers through the org policy.
     LlmUse,
@@ -225,9 +225,16 @@ pub struct Principal {
     pub tenant_id: TenantId,
     pub user_id: UserId,
     pub role: Role,
+    pub seat_tier: crate::SeatTier,
     pub email: String,
     pub auth: AuthKind,
     pub scopes: Scopes,
+    /// Effective permissions resolved from org hard-deny, seat tier, per-user
+    /// overrides, and role defaults. Always populated by `auth::verify_token`;
+    /// `None` falls back to `role.has(p)` only for in-memory test fixtures.
+    pub effective_permissions: Option<Vec<Permission>>,
+    /// Effective granular capabilities resolved alongside `effective_permissions`.
+    pub effective_capabilities: Option<Vec<crate::user_policy::Capability>>,
     /// The `auth_tokens.id` of the credential used.
     pub token_id: uuid::Uuid,
 }
@@ -245,13 +252,47 @@ impl std::fmt::Debug for Principal {
 }
 
 impl Principal {
-    /// Role allows it AND the credential's scopes allow it.
+    /// Effective policy allows it AND the credential's scopes allow it.
     pub fn can(&self, p: Permission) -> bool {
-        self.role.has(p) && self.scopes.allows(p)
+        let allowed_by_policy = match &self.effective_permissions {
+            Some(perms) => perms.contains(&p),
+            None => self.role.has(p),
+        };
+        allowed_by_policy && self.scopes.allows(p)
     }
 
     pub fn require(&self, p: Permission) -> Result<()> {
         if self.can(p) {
+            Ok(())
+        } else {
+            Err(Error::Forbidden)
+        }
+    }
+
+    /// Check a granular capability against the resolved effective capabilities
+    /// (and narrow by token scopes if the capability maps to a legacy Permission).
+    pub fn can_capability(&self, cap: crate::user_policy::Capability) -> bool {
+        let allowed_by_policy = match &self.effective_capabilities {
+            Some(caps) => caps.contains(&cap),
+            None => {
+                if self.seat_tier == crate::SeatTier::BotOnly && cap.requires_full_seat() {
+                    false
+                } else {
+                    crate::user_policy::Capability::role_default(self.role, cap)
+                }
+            }
+        };
+        if !allowed_by_policy {
+            return false;
+        }
+        match cap.to_permission() {
+            Some(p) => self.scopes.allows(p),
+            None => true,
+        }
+    }
+
+    pub fn require_capability(&self, cap: crate::user_policy::Capability) -> Result<()> {
+        if self.can_capability(cap) {
             Ok(())
         } else {
             Err(Error::Forbidden)
@@ -277,9 +318,12 @@ mod tests {
             tenant_id: TenantId::new(),
             user_id: UserId::new(),
             role,
+            seat_tier: crate::SeatTier::EnterpriseFull,
             email: "a@example.com".into(),
             auth: AuthKind::UserToken,
             scopes,
+            effective_permissions: None,
+            effective_capabilities: None,
             token_id: uuid::Uuid::new_v4(),
         }
     }
@@ -345,5 +389,24 @@ mod tests {
     fn debug_hides_email() {
         let p = principal(Role::Engineer, Scopes::All);
         assert!(!format!("{p:?}").contains("example.com"));
+    }
+
+    #[test]
+    fn require_capability_enforces_effective_capabilities_and_seat_tier() {
+        use crate::user_policy::Capability;
+        let mut p = principal(Role::Engineer, Scopes::All);
+        assert!(p.require_capability(Capability::ToolsMcpRegisterPersonal).is_ok());
+        assert!(p.require_capability(Capability::AuditExport).is_err());
+
+        // Explicit effective_capabilities overrides role defaults.
+        p.effective_capabilities = Some(vec![Capability::AuditExport]);
+        assert!(p.require_capability(Capability::AuditExport).is_ok());
+        assert!(p.require_capability(Capability::ToolsMcpRegisterPersonal).is_err());
+
+        // BotOnly seat tier blocks full-seat capabilities even when effective_capabilities is None.
+        p.effective_capabilities = None;
+        p.seat_tier = crate::SeatTier::BotOnly;
+        assert!(p.require_capability(Capability::ToolsSkillsInstall).is_err());
+        assert!(p.require_capability(Capability::ComputeBotsOperate).is_ok());
     }
 }
