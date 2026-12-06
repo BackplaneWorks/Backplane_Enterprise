@@ -335,45 +335,51 @@ export const PermissionsSection: React.FC = () => {
   };
 
   const setDraftRole = (role: Role) => {
-    if (!draft || !selectedUser) return;
-    if (
-      wouldLockOutLastAdmin(
-        selectedUser.id,
-        role,
-        draft.seatTier,
-        draft.overrides,
-        users,
-        userPermissions,
-        governancePolicy,
-        catalog,
-        roleDefaultsMap,
-      )
-    ) {
-      notify('error', 'Cannot demote the last active Org Admin.');
-      return;
-    }
-    setDraft({ ...draft, role });
+    if (!selectedUser) return;
+    setDraft((prev) => {
+      if (!prev) return prev;
+      if (
+        wouldLockOutLastAdmin(
+          selectedUser.id,
+          role,
+          prev.seatTier,
+          prev.overrides,
+          users,
+          userPermissions,
+          governancePolicy,
+          catalog,
+          roleDefaultsMap,
+        )
+      ) {
+        notify('error', 'Cannot demote the last active Org Admin.');
+        return prev;
+      }
+      return { ...prev, role };
+    });
   };
 
   const setDraftSeatTier = (seatTier: SeatTier) => {
-    if (!draft || !selectedUser) return;
-    if (
-      wouldLockOutLastAdmin(
-        selectedUser.id,
-        draft.role,
-        seatTier,
-        draft.overrides,
-        users,
-        userPermissions,
-        governancePolicy,
-        catalog,
-        roleDefaultsMap,
-      )
-    ) {
-      notify('error', 'Cannot move the last active Org Admin to the Bot-Only tier.');
-      return;
-    }
-    setDraft({ ...draft, seatTier });
+    if (!selectedUser) return;
+    setDraft((prev) => {
+      if (!prev) return prev;
+      if (
+        wouldLockOutLastAdmin(
+          selectedUser.id,
+          prev.role,
+          seatTier,
+          prev.overrides,
+          users,
+          userPermissions,
+          governancePolicy,
+          catalog,
+          roleDefaultsMap,
+        )
+      ) {
+        notify('error', 'Cannot move the last active Org Admin to the Bot-Only tier.');
+        return prev;
+      }
+      return { ...prev, seatTier };
+    });
   };
 
   // Persist staged single-user changes using exact Rust `UpdateUserPermissionsReq`

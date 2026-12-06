@@ -409,8 +409,10 @@ describe('Admin Per-User Permissions UI Workflows', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Admin' }));
     fireEvent.click(screen.getByRole('tab', { name: 'Permissions' }));
 
+    // Wait for both users AND permissions matrix to finish hydrating Liam Ortiz
     await waitFor(() => {
       expect(screen.getByRole('combobox', { name: 'Member base role' })).toBeInTheDocument();
+      expect(screen.getByText(/Override Allow blocked by Org hard-deny/i)).toBeInTheDocument();
     });
 
     // Stage BOTH a role change AND an override change
@@ -422,6 +424,10 @@ describe('Admin Per-User Permissions UI Workflows', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Review & Save' }));
     const modal = screen.getByRole('dialog', { name: /Update Liam Ortiz/i });
+    expect(within(modal).getByText('Base Role')).toBeInTheDocument();
+    expect(within(modal).getByText('engineer')).toBeInTheDocument();
+    expect(within(modal).getByText('librarian')).toBeInTheDocument();
+    expect(within(modal).getByText(/Read audit log \(audit\.read\)/i)).toBeInTheDocument();
     fireEvent.click(within(modal).getByRole('button', { name: /Apply 2 changes/i }));
 
     await waitFor(() => {
