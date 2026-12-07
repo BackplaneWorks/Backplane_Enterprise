@@ -1930,3 +1930,235 @@ async fn desktop_ws_connect_with_wake_zero_refuses_stopped_vm_and_reconnects_aft
     srv.abort();
     tdb.cleanup().await;
 }
+
+#[tokio::test]
+async fn cloud_hub_delete_enforces_rbac_isolation_desktop_rejection_idempotency_and_metering_cleanup() {
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+
+    let tenant_a = tdb.tenant("del-acme").await;
+    let tenant_b = tdb.tenant("del-globex").await;
+
+    let admin_a = tdb.user(tenant_a, Role::OrgAdmin).await;
+    let owner_a = tdb.user(tenant_a, Role::Engineer).await;
+    let other_a = tdb.user(tenant_a, Role::Engineer).await;
+    let viewer_a = tdb.user(tenant_a, Role::ExternalReviewer).await;
+    let admin_b = tdb.user(tenant_b, Role::OrgAdmin).await;
+
+    let tok_admin_a = tdb.token(&admin_a, AuthKind::UserToken).await;
+    let tok_owner_a = tdb.token(&owner_a, AuthKind::UserToken).await;
+    let tok_owner_device = tdb.token(&owner_a, AuthKind::DeviceToken).await;
+    let tok_other_a = tdb.token(&other_a, AuthKind::UserToken).await;
+    let tok_viewer_a = tdb.token(&viewer_a, AuthKind::UserToken).await;
+    let tok_admin_b = tdb.token(&admin_b, AuthKind::UserToken).await;
+
+    let ca = Arc::new(BoatCa::generate_ephemeral("del-test-ca").unwrap());
+    let prov = Arc::new(LocalMockProvisioner::default());
+    let sink = Arc::new(InMemoryUsageMeterSink::default());
+    let mut state = RelayState::with_ca(tdb.app_ctx(), ca);
+    state.provisioner = prov.clone();
+    state.meter_sink = sink.clone();
+    state.desktop_autolink = true;
+    let app = router_with_state(state.clone());
+
+    // Helper: create a Cloud Hub as admin_a
+    let create_hub = |name: &str, assigned: Option<Uuid>| {
+        let app = app.clone();
+        let tok = tok_admin_a.clone();
+        let body = serde_json::json!({ "name": name, "assignedUserId": assigned, "region": "us-east-1" });
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/vms")
+                        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let v: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 65536).await.unwrap()).unwrap();
+            Uuid::parse_str(v["id"].as_str().unwrap()).unwrap()
+        }
+    };
+
+    let del_status = |vm_id: Uuid, tok: String| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/v1/vms/{vm_id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+
+    // 1. Cross-tenant isolation (404), non-owner (403), viewer (403), device token (403).
+    let hub_owned = create_hub("owner-hub", Some(owner_a.user_id.0)).await;
+    assert_eq!(del_status(hub_owned, tok_admin_b.clone()).await, StatusCode::NOT_FOUND);
+    assert_eq!(del_status(hub_owned, tok_other_a.clone()).await, StatusCode::FORBIDDEN);
+    assert_eq!(del_status(hub_owned, tok_viewer_a.clone()).await, StatusCode::FORBIDDEN);
+    assert_eq!(del_status(hub_owned, tok_owner_device.clone()).await, StatusCode::FORBIDDEN);
+
+    // 2. Desktop hub cannot be deleted (409 when autolink is on).
+    let desk_id = Uuid::new_v4();
+    {
+        let mut tx = tdb.app_ctx().db.tenant_tx(tenant_a).await.unwrap();
+        sqlx::query(
+            "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, region, state, kind) \
+             VALUES ($1, $2, 'my-mac', $3, '', 'running', 'desktop')",
+        )
+        .bind(desk_id)
+        .bind(tenant_a.0)
+        .bind(owner_a.user_id.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    assert_eq!(del_status(desk_id, tok_owner_a.clone()).await, StatusCode::CONFLICT);
+    assert_eq!(del_status(desk_id, tok_admin_a.clone()).await, StatusCode::CONFLICT);
+
+    // 3. Seed open credit-metering interval + active reservation on `hub_owned`, then delete as owner.
+    {
+        let mut tx = tdb.app_ctx().db.tenant_tx(tenant_a).await.unwrap();
+        sqlx::query(
+            "INSERT INTO workspace_credit_accounts (tenant_id, user_id, balance_microcredits, reserved_microcredits) \
+             VALUES ($1, $2, 10000000, 5000000)",
+        )
+        .bind(tenant_a.0)
+        .bind(owner_a.user_id.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO workspace_generation_reservations \
+               (id, tenant_id, vm_id, generation, sponsor_tenant_id, sponsor_user_id, reserved_microcredits, status) \
+             VALUES ($1, $2, $3, 1, $2, $4, 5000000, 'active')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(tenant_a.0)
+        .bind(hub_owned)
+        .bind(owner_a.user_id.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO workspace_meter_intervals \
+               (tenant_id, vm_id, generation, transition_id, sponsor_tenant_id, sponsor_user_id, \
+                kind, rate_microcredits_per_sec, cursor_start_sec, cursor_end_sec) \
+             VALUES ($1, $2, 1, $3, $1, $4, 'paid', 1000, 0, NULL)",
+        )
+        .bind(tenant_a.0)
+        .bind(hub_owned)
+        .bind(Uuid::new_v4())
+        .bind(owner_a.user_id.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    assert_eq!(del_status(hub_owned, tok_owner_a.clone()).await, StatusCode::OK);
+
+    // Verify: terminated in DB, hidden from list, provisioner called, reservation released, paid interval closed, audit emitted.
+    let vm_state: String = sqlx::query_scalar("SELECT state FROM boat_vms WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant_a.0)
+        .bind(hub_owned)
+        .fetch_one(tdb.admin_pool())
+        .await
+        .unwrap();
+    assert_eq!(vm_state, "terminated");
+
+    let reserved_left: i64 = sqlx::query_scalar(
+        "SELECT reserved_microcredits FROM workspace_credit_accounts WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(tenant_a.0)
+    .bind(owner_a.user_id.0)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(reserved_left, 0, "active reservation must be released on delete");
+
+    let open_intervals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM workspace_meter_intervals WHERE tenant_id = $1 AND vm_id = $2 AND cursor_end_sec IS NULL",
+    )
+    .bind(tenant_a.0)
+    .bind(hub_owned)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(open_intervals, 0, "open paid intervals must be finalized on delete");
+
+    let outbox_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM workspace_settlement_outbox WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant_a.0)
+    .bind(hub_owned)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(outbox_count, 1, "closed paid interval must enqueue settlement outbox row");
+
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_logs WHERE tenant_id = $1 AND action = 'cloud_hub.deleted' AND target = $2",
+    )
+    .bind(tenant_a.0)
+    .bind(format!("vm:{hub_owned}"))
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1, "cloud_hub.deleted audit event must be recorded");
+
+    assert!(
+        prov.actions.lock().await.iter().any(|(t, v, a)| *t == tenant_a && *v == hub_owned && *a == "terminate"),
+        "provisioner.terminate_vm must be invoked"
+    );
+
+    // 4. Repeat DELETE on already-terminated hub is idempotent (200 OK) and does not emit duplicate audit.
+    assert_eq!(del_status(hub_owned, tok_owner_a.clone()).await, StatusCode::OK);
+    let audit_count_after: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_logs WHERE tenant_id = $1 AND action = 'cloud_hub.deleted' AND target = $2",
+    )
+    .bind(tenant_a.0)
+    .bind(format!("vm:{hub_owned}"))
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(audit_count_after, 1);
+
+    // 5. Org Admin can delete an unassigned / another user's stopped hub; it disappears from GET /v1/vms.
+    let hub_other = create_hub("stopped-legacy", Some(other_a.user_id.0)).await;
+    assert_eq!(del_status(hub_other, tok_admin_a.clone()).await, StatusCode::OK);
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/vms")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_admin_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(list_resp.into_body(), 65536).await.unwrap()).unwrap();
+    let ids: Vec<&str> = list.as_array().unwrap().iter().filter_map(|v| v["id"].as_str()).collect();
+    assert!(!ids.contains(&hub_owned.to_string().as_str()));
+    assert!(!ids.contains(&hub_other.to_string().as_str()));
+
+    tdb.cleanup().await;
+}

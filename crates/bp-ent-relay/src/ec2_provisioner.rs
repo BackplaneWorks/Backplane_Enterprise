@@ -1406,8 +1406,20 @@ impl VmProvisioner for Ec2VmProvisioner {
             for (idx, id) in ids.iter().enumerate() {
                 params.push((format!("InstanceId.{}", idx + 1), id.clone()));
             }
-            let _ = self.transport.call(params).await?;
-            tracing::info!(%tenant_id, %vm_id, count = ids.len(), "terminated EC2 remote hub VM(s)");
+            match self.transport.call(params).await {
+                Ok(_) => {
+                    tracing::info!(%tenant_id, %vm_id, count = ids.len(), "terminated EC2 remote hub VM(s)");
+                }
+                Err(e)
+                    if matches!(
+                        ec2_error_code(&e).as_deref(),
+                        Some("InvalidInstanceID.NotFound")
+                    ) =>
+                {
+                    tracing::info!(%tenant_id, %vm_id, "EC2 instance(s) already absent during terminate; treating as idempotent");
+                }
+                Err(e) => return Err(e),
+            }
         }
         self.clear_pending_launch(tenant_id, vm_id).await;
         Ok(())

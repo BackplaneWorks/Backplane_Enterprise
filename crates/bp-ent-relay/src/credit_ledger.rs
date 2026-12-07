@@ -1938,6 +1938,106 @@ impl WorkspaceCreditLedger {
             released_at: r.try_get("released_at")?,
         }))
     }
+
+    /// Finalize any open paid/free metering intervals, enqueue pending settlement
+    /// outbox rows, release any active generation credit reservations, and
+    /// invalidate unconsumed readiness attempts for a VM being deleted — all
+    /// inside the caller's tenant-scoped transaction so deleting a Cloud Hub
+    /// never leaves an orphan billing session or locked credit reservation.
+    pub async fn close_open_metering_for_vm_tx(
+        tx: &mut Transaction<'static, Postgres>,
+        tenant_id: TenantId,
+        vm_id: Uuid,
+    ) -> Result<()> {
+        // 1. Close any open paid intervals and enqueue their settlement outbox rows.
+        let open_paid = sqlx::query(
+            "SELECT generation, transition_id, cursor_start_sec, wall_started_at
+               FROM workspace_meter_intervals
+              WHERE tenant_id = $1 AND vm_id = $2
+                AND kind = 'paid' AND cursor_end_sec IS NULL
+              FOR UPDATE",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        let now = OffsetDateTime::now_utc();
+        for row in open_paid {
+            let generation: i64 = row.try_get("generation")?;
+            let transition_id: Uuid = row.try_get("transition_id")?;
+            let cursor_start_sec: i64 = row.try_get("cursor_start_sec")?;
+            let wall_started_at: OffsetDateTime = row.try_get("wall_started_at")?;
+            let elapsed_sec = (now - wall_started_at).whole_seconds().max(1);
+            let cursor_end_sec = cursor_start_sec.saturating_add(elapsed_sec);
+            let closed = Self::close_paid_interval_tx(
+                tx,
+                tenant_id,
+                vm_id,
+                generation,
+                transition_id,
+                cursor_end_sec,
+            )
+            .await?;
+            let _ = Self::enqueue_settlement_tx(tx, &closed).await?;
+        }
+
+        // 2. Close any open free intervals (`idle_grace`, `outage`, `save_drain`).
+        sqlx::query(
+            "UPDATE workspace_meter_intervals
+                SET wall_ended_at = now(),
+                    wall_duration_sec = GREATEST(0, EXTRACT(EPOCH FROM (now() - wall_started_at))::bigint)
+              WHERE tenant_id = $1 AND vm_id = $2
+                AND kind <> 'paid' AND wall_ended_at IS NULL",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .execute(&mut **tx)
+        .await?;
+
+        // 3. Release any active generation reservations and return reserved credits.
+        let released = sqlx::query(
+            "UPDATE workspace_generation_reservations
+                SET status = 'released',
+                    released_at = now()
+              WHERE tenant_id = $1 AND vm_id = $2 AND status = 'active'
+              RETURNING sponsor_user_id, reserved_microcredits",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        for row in released {
+            let sponsor_user_id: Uuid = row.try_get("sponsor_user_id")?;
+            let amt: i64 = row.try_get("reserved_microcredits")?;
+            sqlx::query(
+                "UPDATE workspace_credit_accounts
+                    SET reserved_microcredits = GREATEST(0, reserved_microcredits - $3),
+                        updated_at = now()
+                  WHERE tenant_id = $1 AND user_id = $2",
+            )
+            .bind(tenant_id.0)
+            .bind(sponsor_user_id)
+            .bind(amt)
+            .execute(&mut **tx)
+            .await?;
+        }
+
+        // 4. Invalidate any unconsumed readiness attempts so no late receipt can land.
+        sqlx::query(
+            "UPDATE workspace_readiness_attempts
+                SET invalidated_at = now()
+              WHERE tenant_id = $1 AND vm_id = $2
+                AND invalidated_at IS NULL AND consumed_at IS NULL",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(())
+    }
 }
 
 /// Pure-Rust in-memory credit ledger mirroring every SQL constraint and

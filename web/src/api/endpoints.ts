@@ -238,6 +238,8 @@ export const api = {
     apiRequest<BoatVm>(`/v1/vms/${encodeURIComponent(vmId)}/wake`, { method: 'POST' }),
   stopBoatVm: (vmId: string) =>
     apiRequest<BoatVm>(`/v1/vms/${encodeURIComponent(vmId)}/stop`, { method: 'POST' }),
+  deleteCloudHub: (vmId: string) =>
+    apiRequest<{ deleted: boolean; id: string }>(`/v1/vms/${encodeURIComponent(vmId)}`, { method: 'DELETE' }),
   unlinkDesktopHub: (vmId: string) =>
     apiRequest<{ unlinked: boolean }>(`/v1/machines/desktop/${encodeURIComponent(vmId)}/unlink`, { method: 'POST' }),
 

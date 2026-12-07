@@ -271,4 +271,74 @@ describe('credentials on a Cloud Hub', () => {
     expect(document.querySelector('pre.code')).toBeNull();
     await waitFor(() => expect(screen.getByText(/no push gateway configured/)).toBeInTheDocument());
   });
+
+  it('lets the owner delete a Cloud Hub after inline confirmation with name and region and removes it', async () => {
+    const { writes } = serve({ tunnelState: 'stopped', state: 'stopped', name: 'Backplane-Cloud', region: 'us-east-1' });
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('Backplane-Cloud')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Details of Backplane-Cloud' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Backplane-Cloud' }));
+    // Confirmation shows hub name & region and does not fire DELETE yet.
+    expect(writes).toHaveLength(0);
+    const dialog = screen.getByRole('alertdialog', { name: 'Confirm deletion of Backplane-Cloud' });
+    expect(dialog).toHaveTextContent('Backplane-Cloud');
+    expect(dialog).toHaveTextContent('us-east-1');
+    expect(dialog).toHaveTextContent(/terminates its cloud VM/i);
+    expect(document.body.textContent ?? '').not.toMatch(/boat/i);
+
+    // Cancel closes the confirmation without calling DELETE.
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(writes).toHaveLength(0);
+
+    // Confirming calls DELETE /v1/vms/{id} and removes the hub immediately.
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Backplane-Cloud' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Cloud Hub' }));
+    await waitFor(() => expect(writes).toEqual([{ method: 'DELETE', path: `/v1/vms/${VM}` }]));
+    await waitFor(() => expect(screen.queryByText('Backplane-Cloud')).not.toBeInTheDocument());
+  });
+
+  it('hides Delete from non-owners without VmManage and shows error cleanly on delete failure', async () => {
+    // Non-owner without VmManage cannot see Delete in Details.
+    serve({ assignedUserId: '22222222-0000-4000-8000-000000000002', assignedUserEmail: 'sam@aeroworks.example' });
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    const first = render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Details of pat-hub' }));
+    expect(screen.queryByRole('button', { name: 'Delete pat-hub' })).not.toBeInTheDocument();
+    first.unmount();
+
+    // Error response keeps the hub in the list and surfaces the server message.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input).split('?')[0];
+        const method = init?.method ?? 'GET';
+        if (method === 'DELETE' && path === `/v1/vms/${VM}`) {
+          return {
+            ok: false,
+            status: 409,
+            statusText: 'Conflict',
+            json: async () => ({ error: { code: 'conflict', message: 'managed VM launch outcome is still unconfirmed' } }),
+          };
+        }
+        if (path === '/v1/me') return { ok: true, status: 200, statusText: 'OK', json: async () => me };
+        if (path === '/v1/vms') return { ok: true, status: 200, statusText: 'OK', json: async () => [vm] };
+        if (path === `/v1/vms/${VM}/secrets`) return { ok: true, status: 200, statusText: 'OK', json: async () => [] };
+        if (path === '/v1/push/status') return { ok: true, status: 200, statusText: 'OK', json: async () => ({ configured: false, mode: 'off' }) };
+        if (path === '/v1/push/devices') return { ok: true, status: 200, statusText: 'OK', json: async () => [] };
+        return { ok: false, status: 404, statusText: 'Not Found', json: async () => ({}) };
+      }),
+    );
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('pat-hub')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Details of pat-hub' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete pat-hub' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Cloud Hub' }));
+    await waitFor(() => expect(screen.getByText(/managed VM launch outcome is still unconfirmed/)).toBeInTheDocument());
+    expect(screen.getByText('pat-hub')).toBeInTheDocument();
+  });
 });

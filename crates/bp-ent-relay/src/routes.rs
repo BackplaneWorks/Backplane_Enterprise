@@ -813,47 +813,93 @@ async fn stop_vm(
     Ok(Json(dto))
 }
 
+fn check_vm_delete_access(principal: &Principal, assigned_user_id: Option<Uuid>) -> Result<()> {
+    if principal.auth == AuthKind::DeviceToken {
+        return Err(Error::Forbidden);
+    }
+    if principal.can(Permission::VmManage) {
+        return Ok(());
+    }
+    principal.require(Permission::VmUse)?;
+    if assigned_user_id == Some(principal.user_id.0) {
+        Ok(())
+    } else {
+        Err(Error::Forbidden)
+    }
+}
+
 async fn delete_vm(
     State(state): State<RelayState>,
     principal: Principal,
     Path(vm_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>> {
-    principal.require(Permission::VmManage)?;
+    if principal.auth == AuthKind::DeviceToken {
+        return Err(Error::Forbidden);
+    }
+    if !principal.can(Permission::VmManage) {
+        principal.require(Permission::VmUse)?;
+    }
+
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
 
     let row = sqlx::query(
-        "SELECT started_at, kind FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        "SELECT assigned_user_id, name, region, state, started_at, kind \
+         FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
     )
     .bind(principal.tenant_id.0)
     .bind(vm_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;
+
     let is_desktop = row.get::<String, _>("kind") == KIND_DESKTOP;
     if is_desktop && !state.desktop_autolink {
         return Err(Error::NotFound);
     }
 
+    let assigned: Option<Uuid> = row.get("assigned_user_id");
+    check_vm_delete_access(&principal, assigned)?;
+
+    if is_desktop {
+        return Err(Error::conflict(
+            "desktop hubs must be unlinked via /v1/machines/desktop/{id}/unlink, not deleted",
+        ));
+    }
+
+    let vm_name: String = row.get("name");
+    let vm_region: String = row.get("region");
+    let cur_state = VmState::parse(&row.get::<String, _>("state"))?;
+    let already_terminated = cur_state == VmState::Terminated;
     let started_at: Option<OffsetDateTime> = row.get("started_at");
     let now = OffsetDateTime::now_utc();
+
     if let Some(start) = started_at {
         let usage = UsageRecord::new(principal.tenant_id, vm_id, start, now)?;
         record_usage_in_tx(&mut tx, state.meter_sink.as_ref(), &usage).await?;
     }
 
-    // A desktop hub is the person's own computer: there is nothing to tear down.
-    if !is_desktop {
-        state.provisioner.terminate_vm(principal.tenant_id, vm_id).await?;
-    }
-    sqlx::query(
-        "UPDATE boat_vms SET state = 'terminated', started_at = NULL, stopped_at = $3 \
-         WHERE tenant_id = $1 AND id = $2",
+    // Finalize any open credit-metering intervals, release active reservations,
+    // and invalidate unconsumed readiness attempts atomically inside this tx.
+    crate::credit_ledger::WorkspaceCreditLedger::close_open_metering_for_vm_tx(
+        &mut tx,
+        principal.tenant_id,
+        vm_id,
     )
-    .bind(principal.tenant_id.0)
-    .bind(vm_id)
-    .bind(now)
-    .execute(&mut *tx)
     .await?;
+
+    if !already_terminated {
+        state.provisioner.terminate_vm(principal.tenant_id, vm_id).await?;
+        sqlx::query(
+            "UPDATE boat_vms SET state = 'terminated', started_at = NULL, stopped_at = COALESCE(stopped_at, $3) \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(principal.tenant_id.0)
+        .bind(vm_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     sqlx::query(
         "UPDATE boat_device_certs SET revoked_at = now() \
          WHERE tenant_id = $1 AND vm_id = $2 AND revoked_at IS NULL",
@@ -863,16 +909,33 @@ async fn delete_vm(
     .execute(&mut *tx)
     .await?;
 
-    audit::append(
-        &mut tx,
-        &principal,
-        "boat_vm.terminated",
-        &format!("vm:{vm_id}"),
-        serde_json::json!({}),
+    sqlx::query(
+        "UPDATE boat_enrollment_tokens SET used_at = now() \
+         WHERE tenant_id = $1 AND vm_id = $2 AND used_at IS NULL",
     )
+    .bind(principal.tenant_id.0)
+    .bind(vm_id)
+    .execute(&mut *tx)
     .await?;
 
+    if !already_terminated {
+        audit::append(
+            &mut tx,
+            &principal,
+            "cloud_hub.deleted",
+            &format!("vm:{vm_id}"),
+            serde_json::json!({
+                "name": vm_name,
+                "region": vm_region,
+            }),
+        )
+        .await?;
+    }
+
     tx.commit().await?;
+    state
+        .readiness_gate
+        .mark_asleep(principal.tenant_id, vm_id, None);
     state
         .registry
         .force_disconnect_vm(principal.tenant_id, vm_id)
@@ -2719,6 +2782,44 @@ mod tests {
         assert!(check_vm_connect_access(&p_admin, None).is_ok());
         assert_eq!(
             check_vm_connect_access(&p_owner, None).unwrap_err().status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn check_vm_delete_access_allows_owner_or_admin_and_rejects_others() {
+        let tenant = TenantId::new();
+        let owner = UserId::new();
+        let other_eng = UserId::new();
+        let admin = UserId::new();
+        let viewer = UserId::new();
+
+        let p_owner = make_principal(tenant, owner, Role::Engineer, AuthKind::UserToken);
+        let p_other = make_principal(tenant, other_eng, Role::Engineer, AuthKind::UserToken);
+        let p_admin = make_principal(tenant, admin, Role::OrgAdmin, AuthKind::UserToken);
+        let p_viewer = make_principal(tenant, viewer, Role::ExternalReviewer, AuthKind::UserToken);
+        let p_device = make_principal(tenant, owner, Role::OrgAdmin, AuthKind::DeviceToken);
+
+        // Assigned Cloud Hub: owner and OrgAdmin allowed; other engineer, viewer, and device token get 403.
+        assert!(check_vm_delete_access(&p_owner, Some(owner.0)).is_ok());
+        assert!(check_vm_delete_access(&p_admin, Some(owner.0)).is_ok());
+        assert_eq!(
+            check_vm_delete_access(&p_other, Some(owner.0)).unwrap_err().status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            check_vm_delete_access(&p_viewer, Some(owner.0)).unwrap_err().status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            check_vm_delete_access(&p_device, Some(owner.0)).unwrap_err().status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
+
+        // Unassigned Cloud Hub: OrgAdmin allowed; engineer gets 403.
+        assert!(check_vm_delete_access(&p_admin, None).is_ok());
+        assert_eq!(
+            check_vm_delete_access(&p_owner, None).unwrap_err().status(),
             axum::http::StatusCode::FORBIDDEN
         );
     }

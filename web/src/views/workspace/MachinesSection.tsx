@@ -188,6 +188,7 @@ interface HubRowProps {
   onEnroll: (vm: BoatVm) => void;
   onEnrollDone: () => void;
   onUnlink: (vm: BoatVm) => Promise<void>;
+  onDelete: (vm: BoatVm) => Promise<void>;
 }
 
 /** One hub: what it is, whether it is up, the one thing to do next, and the rest behind Credentials and Details. */
@@ -202,6 +203,7 @@ const HubRow: React.FC<HubRowProps> = ({
   onEnroll,
   onEnrollDone,
   onUnlink,
+  onDelete,
 }) => {
   const ws = useWorkspaceApi();
   const desktop = vm.kind === 'desktop';
@@ -214,6 +216,7 @@ const HubRow: React.FC<HubRowProps> = ({
   );
   const [open, setOpen] = useState<'creds' | 'details' | null>(null);
   const [unlinking, setUnlinking] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   // A desktop hub is never woken or stopped from here: it is up, or its computer is away.
   const tunnel = desktop
@@ -379,6 +382,41 @@ const HubRow: React.FC<HubRowProps> = ({
               onDone={onEnrollDone}
             />
           )}
+          {!desktop && (mine || canManage) && (
+            confirmDelete ? (
+              <div className="stack sm-gap" role="alertdialog" aria-label={`Confirm deletion of ${vm.name}`}>
+                <span className="field-hint">
+                  Permanently delete <strong>{vm.name}</strong>
+                  {vm.region ? ` (${vm.region})` : ''}? This terminates its cloud VM and cannot be undone.
+                </span>
+                <div className="row tight">
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={busy}
+                    onClick={() => void onDelete(vm).finally(() => setConfirmDelete(false))}
+                  >
+                    Delete Cloud Hub
+                  </button>
+                  <button type="button" className="btn btn-sm" disabled={busy} onClick={() => setConfirmDelete(false)}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="row">
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  aria-label={`Delete ${vm.name}`}
+                  disabled={busy}
+                  onClick={() => setConfirmDelete(true)}
+                >
+                  Delete
+                </button>
+              </div>
+            )
+          )}
         </div>
       )}
     </li>
@@ -481,6 +519,21 @@ export const MachinesSection: React.FC = () => {
       );
     } catch (err) {
       notify('error', errText(err, 'Could not unlink the desktop hub'));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDelete = async (vm: BoatVm) => {
+    setBusy(vm.id);
+    try {
+      if (!sandboxMode) await api.deleteCloudHub(vm.id);
+      setBoatVms((prev) => prev.filter((v) => v.id !== vm.id));
+      if (enrollment?.vmId === vm.id) setEnrollment(null);
+      recordAudit('cloud_hub.deleted', vm.name);
+      notify('success', `${vm.name} deleted.`);
+    } catch (err) {
+      notify('error', errText(err, 'Could not delete the Cloud Hub'));
     } finally {
       setBusy(null);
     }
@@ -626,6 +679,7 @@ export const MachinesSection: React.FC = () => {
                 onEnroll={(v) => void handleEnroll(v)}
                 onEnrollDone={() => setEnrollment(null)}
                 onUnlink={handleUnlink}
+                onDelete={handleDelete}
               />
             ))}
           </ul>
