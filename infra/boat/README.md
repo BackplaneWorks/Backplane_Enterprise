@@ -21,4 +21,4 @@ cd infra/boat/packer && packer init . && packer build \
   -var local_artifact_dir=/path/to/artifacts .
 ```
 
-`local_artifact_dir` is a folder laid out like the release host (`backplane-hub/<v>/backplane-hub-<v>-linux-x86_64`, likewise `backplane/` and `bp-ent-relay/`); leave it out to download from `backplane_release_base_url`. Build the binaries on Ubuntu 24.04 (or older) so they pass the glibc check. The image also carries Claude Code (`claude_code_version`, `""` to leave it out) for the hub's bots; its sign-in comes from the vault (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`).
+`local_artifact_dir` is a folder laid out like the release host (`backplane-hub/<v>/backplane-hub-<v>-linux-x86_64`, likewise `backplane/` and `bp-ent-relay/`); leave it out to download from `backplane_release_base_url`. Build the binaries on Ubuntu 24.04 (or older) so they pass the glibc check. The image also carries Claude Code (`claude_code_version`), Antigravity CLI (`install_antigravity_cli`), and Codex CLI (`codex_version`, with SHA-256 pins; set any of them to `""` to leave it out) for the hub's bots; each agent signs in remotely via Settings → Machines or from the vault.
