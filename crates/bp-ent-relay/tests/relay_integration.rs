@@ -2112,7 +2112,7 @@ async fn cloud_hub_delete_enforces_rbac_isolation_desktop_rejection_idempotency_
     assert_eq!(outbox_count, 1, "closed paid interval must enqueue settlement outbox row");
 
     let audit_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_logs WHERE tenant_id = $1 AND action = 'cloud_hub.deleted' AND target = $2",
+        "SELECT count(*) FROM audit_log WHERE tenant_id = $1 AND action = 'cloud_hub.deleted' AND target = $2",
     )
     .bind(tenant_a.0)
     .bind(format!("vm:{hub_owned}"))
@@ -2129,7 +2129,7 @@ async fn cloud_hub_delete_enforces_rbac_isolation_desktop_rejection_idempotency_
     // 4. Repeat DELETE on already-terminated hub is idempotent (200 OK) and does not emit duplicate audit.
     assert_eq!(del_status(hub_owned, tok_owner_a.clone()).await, StatusCode::OK);
     let audit_count_after: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_logs WHERE tenant_id = $1 AND action = 'cloud_hub.deleted' AND target = $2",
+        "SELECT count(*) FROM audit_log WHERE tenant_id = $1 AND action = 'cloud_hub.deleted' AND target = $2",
     )
     .bind(tenant_a.0)
     .bind(format!("vm:{hub_owned}"))
