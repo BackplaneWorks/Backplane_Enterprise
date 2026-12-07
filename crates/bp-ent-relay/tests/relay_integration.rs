@@ -2016,8 +2016,8 @@ async fn cloud_hub_delete_enforces_rbac_isolation_desktop_rejection_idempotency_
     {
         let mut tx = tdb.app_ctx().db.tenant_tx(tenant_a).await.unwrap();
         sqlx::query(
-            "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, region, state, kind) \
-             VALUES ($1, $2, 'my-mac', $3, '', 'running', 'desktop')",
+            "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, region, state, kind, device_id) \
+             VALUES ($1, $2, 'my-mac', $3, '', 'running', 'desktop', 'desk-test-device-0001')",
         )
         .bind(desk_id)
         .bind(tenant_a.0)
