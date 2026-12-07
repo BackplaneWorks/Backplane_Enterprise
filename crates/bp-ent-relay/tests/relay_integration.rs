@@ -1291,9 +1291,10 @@ async fn solidcraft_ipc_channel_round_trips_through_relay() {
     };
     assert_eq!(desk_got, rep_frame);
 
-    // 3. One desktop session per VM. A second connect by someone allowed on the VM never takes
-    //    over a session whose peer still answers; a session whose peer is gone (a half-open
-    //    socket: the desktop changed network or slept) gives way at once, not after the idle timeout.
+    // 3. Multiple concurrent desktop sessions per VM (up to MAX_CLIENTS_PER_VM).
+    //    A second connect by someone allowed on the VM attaches alongside the live first session
+    //    without evicting it; outbound traffic from the newcomer reaches the VM, and VM replies
+    //    fan out to both live desktop sessions.
     use std::time::Duration;
     let connect_desktop = || async {
         let mut req = format!("ws://127.0.0.1:{}/v1/relay/desktop/connect/{vm_id}", client_addr.port())
@@ -1307,68 +1308,23 @@ async fn solidcraft_ipc_channel_round_trips_through_relay() {
         tokio_tungstenite::client_async(req, tcp).await.map(|(ws, _)| ws)
     };
 
-    // (a) The first session is alive: something reads it, so it answers the relay's ping.
-    let alive = tokio::spawn(async move {
-        while let Some(Ok(msg)) = desk_ws.next().await {
-            if matches!(msg, Message::Close(_)) {
-                break;
-            }
-        }
-    });
-    let refused = match connect_desktop().await {
-        Err(e) => e,
-        Ok(_) => panic!("a live session keeps its slot"),
-    };
-    match refused {
-        tokio_tungstenite::tungstenite::Error::Http(resp) => {
-            assert_eq!(resp.status(), StatusCode::CONFLICT);
-            let body = String::from_utf8_lossy(resp.body().as_deref().unwrap_or_default()).to_string();
-            assert!(!body.to_lowercase().contains("boat"), "user-facing copy says VM: {body}");
-        }
-        other => panic!("expected HTTP 409, got {other:?}"),
-    }
-    assert!(!alive.is_finished(), "the live session was not closed by the refused newcomer");
-    alive.abort(); // its socket closes: the slot is free again
-    let _ = alive.await;
+    let mut newcomer = connect_desktop()
+        .await
+        .expect("a second concurrent desktop session attaches alongside a live session");
 
-    // (b) A session nobody reads any more: open, but its peer never answers.
-    let mut stalled = loop {
-        // (the relay notices the closed socket of (a) within a moment)
-        match connect_desktop().await {
-            Ok(ws) => break ws,
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    };
-    // A session heard from in the last few seconds is alive without asking (it attached just now),
-    // so the newcomer is first refused, then - asking again as a bridge does - let in once the
-    // stalled one has been quiet that long and has failed its ping.
-    let asked = std::time::Instant::now();
-    let mut refusals = 0;
-    let mut newcomer = loop {
-        match connect_desktop().await {
-            Ok(ws) => break ws,
-            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) if resp.status() == StatusCode::CONFLICT => {
-                refusals += 1;
-                assert!(asked.elapsed() < Duration::from_secs(30), "a silent session gives way to the newcomer");
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            Err(other) => panic!("unexpected connect error: {other:?}"),
-        }
-    };
-    assert!(refusals >= 1, "a session that was heard from a moment ago is not even probed");
-    assert!(
-        asked.elapsed() >= Duration::from_secs(5) && asked.elapsed() < Duration::from_secs(20),
-        "quiet for the recent-traffic window plus a failed ping, not the idle timeout: {:?}",
-        asked.elapsed()
-    );
-    // The newcomer carries traffic...
-    let via_new = RelayFrame::new(RelayChannel::BackplaneChat, b"after the takeover".to_vec()).unwrap();
+    // The newcomer carries traffic to the VM...
+    let via_new = RelayFrame::new(RelayChannel::BackplaneChat, b"from second desktop".to_vec()).unwrap();
     newcomer
         .send(Message::Binary(via_new.encode_bin().unwrap().into()))
         .await
         .unwrap();
     let boat_got_new = loop {
-        match tokio::time::timeout(Duration::from_secs(10), boat_ws.next()).await.unwrap().unwrap().unwrap() {
+        match tokio::time::timeout(Duration::from_secs(10), boat_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
             Message::Text(t) => break RelayFrame::decode_json(&t).unwrap(),
             Message::Binary(b) => break RelayFrame::decode_bin(&b).unwrap(),
             Message::Ping(_) | Message::Pong(_) => continue,
@@ -1376,22 +1332,31 @@ async fn solidcraft_ipc_channel_round_trips_through_relay() {
         }
     };
     assert_eq!(boat_got_new, via_new);
-    // ...and the replaced one was told to close (and never sees the newcomer's traffic).
-    let replaced_end = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match stalled.next().await {
-                Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
-                other => break other,
-            }
-        }
-    })
-    .await
-    .expect("the replaced session is closed");
-    assert!(
-        matches!(replaced_end, Some(Ok(Message::Close(_))) | None | Some(Err(_))),
-        "the replaced session gets a close, never data: {replaced_end:?}"
-    );
 
+    // ...and a VM frame fans out to both concurrent desktop sessions.
+    let fanout = RelayFrame::new(RelayChannel::BackplaneChat, b"fanout to both desktops".to_vec()).unwrap();
+    boat_ws
+        .send(Message::Binary(fanout.encode_bin().unwrap().into()))
+        .await
+        .unwrap();
+    for (label, ws) in [("first", &mut desk_ws), ("second", &mut newcomer)] {
+        let got = loop {
+            match tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            {
+                Message::Text(t) => break RelayFrame::decode_json(&t).unwrap(),
+                Message::Binary(b) => break RelayFrame::decode_bin(&b).unwrap(),
+                Message::Ping(_) | Message::Pong(_) => continue,
+                other => panic!("unexpected ws msg on {label} desktop: {other:?}"),
+            }
+        };
+        assert_eq!(got, fanout, "{label} desktop should receive VM fan-out frame");
+    }
+
+    let _ = desk_ws.close(None).await;
     let _ = newcomer.close(None).await;
     let _ = boat_ws.close(None).await;
     mtls_task.abort();

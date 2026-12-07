@@ -1,0 +1,18 @@
+title = "Backplane Enterprise gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Test fixtures and synthetic test push tokens"
+paths = [
+  '''crates/bp-ent-api/tests/fixtures/test_idp_key\.pem''',
+  '''crates/bp-ent-push/tests/push_isolation\.rs''',
+]
+
+[[allowlists]]
+description = "Non-secret RFC 6455 Sec-WebSocket-Key handshake nonces in tests"
+regexTarget = "line"
+regexes = [
+  '''(?i)sec-websocket-key''',
+]

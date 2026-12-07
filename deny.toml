@@ -45,7 +45,7 @@ deny = [
     { crate = "md5", use-instead = "sha2" },
     { crate = "sha1", wrappers = ["tungstenite", "sqlx-postgres", "sqlx-mysql", "sqlx-core"] },
     { crate = "rust-crypto", use-instead = "RustCrypto crates (aes-gcm, sha2, hmac)" },
-    { crate = "time@<0.3.36" },
+    { crate = "time:<0.3.36" },
 ]
 
 [sources]
