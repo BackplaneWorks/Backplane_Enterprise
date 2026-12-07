@@ -1268,6 +1268,7 @@ async fn boat_csr_renew(
 ///
 /// `Err(Ok(response))` is the refusal for an admin who can see the hub: a 403
 /// that says whose it must be. Anyone else is told it does not exist.
+#[allow(clippy::result_large_err)]
 fn check_vm_identity_access(principal: &Principal, assigned_user_id: Option<Uuid>) -> std::result::Result<(), Result<axum::response::Response>> {
     if principal.auth == AuthKind::DeviceToken {
         return Err(Err(Error::Forbidden));

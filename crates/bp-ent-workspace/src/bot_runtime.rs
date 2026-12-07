@@ -659,7 +659,7 @@ async fn admit_action_inner(
             _ => 0,
         };
         if spec > best_spec
-            || (spec == best_spec && best_effect.as_ref().map_or(true, |(cur, _)| rank(&g_eff) > rank(cur)))
+            || (spec == best_spec && best_effect.as_ref().is_none_or(|(cur, _)| rank(&g_eff) > rank(cur)))
         {
             best_spec = spec;
             best_effect = Some((g_eff, g_id));

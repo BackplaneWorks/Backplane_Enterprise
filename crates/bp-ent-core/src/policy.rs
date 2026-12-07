@@ -712,6 +712,7 @@ pub async fn require_approval(
 /// This helper binds the approval to the payload hash of `(gate, subject, summary)`,
 /// enforces single-use consumption, enriches `summary` with structured bot/machine/human
 /// attribution for the Approvals portal, and writes `audit::append_bot`.
+#[allow(clippy::too_many_arguments)]
 pub async fn require_approval_for_bot(
     tx: &mut Tx,
     actor: &audit::BotAuditActor,

@@ -514,7 +514,7 @@ async fn the_idle_reaper_spares_a_hub_that_is_working() {
     // The hub's own answer is not the person's activity: left alone, the clock stays where the reaper put it.
     age(vm).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(row(vm).await.1, false, "an answer to the reaper does not move the idle clock by itself");
+    assert!(!row(vm).await.1, "an answer to the reaper does not move the idle clock by itself");
 
     // 3. Busy past the ceiling: stopped all the same.
     assert_eq!(

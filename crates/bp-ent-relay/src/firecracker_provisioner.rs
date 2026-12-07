@@ -611,10 +611,13 @@ impl VmPlacementStore for DbVmPlacementStore {
     }
 }
 
+/// In-memory placement map keyed by `(tenant_id, vm_id)`.
+pub type VmPlacementMap = HashMap<(TenantId, Uuid), (VmArch, Option<Uuid>)>;
+
 /// In-memory [`VmPlacementStore`] for unit tests.
 #[derive(Default)]
 pub struct InMemoryVmPlacementStore {
-    pub vms: Mutex<HashMap<(TenantId, Uuid), (VmArch, Option<Uuid>)>>,
+    pub vms: Mutex<VmPlacementMap>,
 }
 
 #[async_trait]

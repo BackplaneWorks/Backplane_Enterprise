@@ -923,6 +923,8 @@ pub struct MeterTickReport {
     pub cap_drained_workspaces: usize,
 }
 
+type WorkspaceLockMap = HashMap<(TenantId, Uuid), Arc<Mutex<()>>>;
+
 /// Periodic live metering runtime that advances `ReadinessGate::advance_ready_cursor`
 /// for all active ready workspaces and automatically triggers free 60s save-and-drain
 /// (`WorkspaceCreditLedger::trigger_save_and_drain` +
@@ -932,7 +934,7 @@ pub struct WorkspaceMeterRuntime {
     db: Db,
     readiness_gate: crate::mtls_server::ReadinessGate,
     controller: Arc<WorkspaceLifecycleController>,
-    workspace_locks: Mutex<HashMap<(TenantId, Uuid), Arc<Mutex<()>>>>,
+    workspace_locks: Mutex<WorkspaceLockMap>,
 }
 
 impl WorkspaceMeterRuntime {
@@ -1464,8 +1466,10 @@ pub const BUSY_CEILING: std::time::Duration = std::time::Duration::from_secs(12 
 /// different stretches of work: client traffic moved the idle clock in between.
 const BUSY_STREAK_SLACK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
+type BusySparedMap = std::collections::HashMap<(Uuid, Uuid), (std::time::Instant, std::time::Instant)>;
+
 /// (tenant, vm) → when the reaper first, and last, spared it for being busy.
-static BUSY_SPARED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(Uuid, Uuid), (std::time::Instant, std::time::Instant)>>> =
+static BUSY_SPARED: std::sync::LazyLock<std::sync::Mutex<BusySparedMap>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Whether an idle VM is spared this sweep because the hub on it says its agents

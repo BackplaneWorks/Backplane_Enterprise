@@ -695,7 +695,7 @@ async fn unit_credit_account_reservation_cap_and_sponsor_authorization() {
     // Sponsor authorization rejects cross-tenant and insufficient cap, passes within cap.
     assert!(matches!(
         ledger
-            .authorize_sponsor(tenant_a, tenant_b, user, 1 * bp_ent_relay::MICROCREDITS_PER_CREDIT)
+            .authorize_sponsor(tenant_a, tenant_b, user, bp_ent_relay::MICROCREDITS_PER_CREDIT)
             .await,
         Err(Error::Forbidden)
     ));
