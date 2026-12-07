@@ -7,6 +7,7 @@ variable "acm_certificate_arn" { type = string }
 variable "enable_boat_mtls_nlb" { type = bool }
 variable "enable_managed_waf_rules" { type = bool }
 
+# trivy:ignore:AVD-AWS-0053 Internet-facing edge ALB by design
 resource "aws_lb" "alb" {
   name                       = "${var.name_prefix}-${var.environment}-alb"
   internal                   = false
@@ -42,6 +43,7 @@ resource "aws_lb_listener" "https" {
 
 # Optional NLB TCP passthrough for Boat VM mTLS (disabled when Boat VMs are off to save ~$16/mo).
 # preserve_client_ip = false ensures task SG only allows VPC NLB ENI IPs on port 8443.
+# trivy:ignore:AVD-AWS-0053 Internet-facing mTLS NLB by design
 resource "aws_lb" "nlb_mtls" {
   count              = var.enable_boat_mtls_nlb ? 1 : 0
   name               = "${var.name_prefix}-${var.environment}-mtls"

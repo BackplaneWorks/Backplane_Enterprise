@@ -9,7 +9,12 @@ version = 2
 # Every RustSec advisory fails the build. Add an entry to `ignore` only with a
 # written reason and an expiry date in the comment beside it.
 yanked = "deny"
-ignore = []
+ignore = [
+    # rustls-pemfile is unmaintained (migration to rustls-pki-types PemObject tracked); review by 2027-06-01.
+    "RUSTSEC-2025-0134",
+    # curve25519-dalek 4.1.3 AVX-512 bug only affects nightly builds with unstable_avx512; we build on stable rustc. Review by 2027-06-01.
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 version = 2
@@ -43,7 +48,7 @@ deny = [
     { crate = "native-tls", use-instead = "rustls" },
     # Unmaintained or superseded crypto.
     { crate = "md5", use-instead = "sha2" },
-    { crate = "sha1", wrappers = ["tungstenite", "sqlx-postgres", "sqlx-mysql", "sqlx-core"] },
+    { crate = "sha1", wrappers = ["axum", "tungstenite", "sqlx-postgres", "sqlx-mysql", "sqlx-core"] },
     { crate = "rust-crypto", use-instead = "RustCrypto crates (aes-gcm, sha2, hmac)" },
     { crate = "time:<0.3.36" },
 ]

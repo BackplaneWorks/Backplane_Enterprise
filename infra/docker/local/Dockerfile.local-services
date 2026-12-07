@@ -9,3 +9,4 @@ COPY mock_stripe.py /opt/bp-local/mock_stripe.py
 COPY mock_mail.py /opt/bp-local/mock_mail.py
 
 RUN chmod +x /opt/bp-local/mock_apns.py /opt/bp-local/local_oidc.py /opt/bp-local/mock_stripe.py /opt/bp-local/mock_mail.py
+USER nobody

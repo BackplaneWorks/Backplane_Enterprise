@@ -129,7 +129,7 @@ async fn bot_lease_token_admission_and_approval_flow_db() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO users (id, tenant_id, email, display_name, role, status) \
+        "INSERT INTO users (id, tenant_id, email, name, role, status) \
          VALUES ($1, $3, 'admin@example.com', 'Alex', 'org_admin', 'active'), \
                 ($2, $3, 'reviewer@example.com', 'Sam', 'external_reviewer', 'active')",
     )

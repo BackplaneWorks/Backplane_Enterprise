@@ -82,6 +82,7 @@ resource "aws_security_group" "alb" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 
+  # trivy:ignore:AVD-AWS-0104 ALB outbound egress required by design
   egress {
     from_port   = 0
     to_port     = 0
@@ -113,6 +114,7 @@ resource "aws_security_group" "ecs" {
     description = "mTLS relay traffic forwarded by VPC NLB ENIs only"
   }
 
+  # trivy:ignore:AVD-AWS-0104 ECS task outbound egress (IdP, KMS, webhooks) required by design
   egress {
     from_port   = 0
     to_port     = 0
@@ -140,6 +142,7 @@ resource "aws_security_group" "boat_vm" {
   description = "Managed Boat VMs: zero inbound ports, outbound TLS/mTLS only"
   vpc_id      = aws_vpc.this.id
 
+  # trivy:ignore:AVD-AWS-0104 Outbound HTTPS egress required by design
   egress {
     from_port   = 443
     to_port     = 443
@@ -148,6 +151,7 @@ resource "aws_security_group" "boat_vm" {
     description = "Outbound HTTPS"
   }
 
+  # trivy:ignore:AVD-AWS-0104 Outbound mTLS tunnel egress required by design
   egress {
     from_port   = 8443
     to_port     = 8443

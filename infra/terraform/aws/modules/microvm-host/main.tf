@@ -24,6 +24,7 @@ resource "aws_security_group" "microvm_host" {
   }
 
   # Outbound HTTPS / mTLS relay / DNS only.
+  # trivy:ignore:AVD-AWS-0104 Outbound HTTPS/mTLS/DNS egress required by design
   egress {
     description = "Outbound HTTPS and mTLS relay"
     from_port   = 443
@@ -32,6 +33,7 @@ resource "aws_security_group" "microvm_host" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 
+  # trivy:ignore:AVD-AWS-0104 Outbound mTLS relay tunnel egress required by design
   egress {
     description = "Outbound mTLS relay tunnel"
     from_port   = 8443
@@ -40,6 +42,7 @@ resource "aws_security_group" "microvm_host" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 
+  # trivy:ignore:AVD-AWS-0104 Outbound DNS egress required by design
   egress {
     description = "Outbound DNS (UDP)"
     from_port   = 53
