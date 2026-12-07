@@ -592,7 +592,7 @@ async fn admit_action_inner(
     let mut on_behalf_of_name: Option<String> = None;
     if let Some(uid) = req.on_behalf_of {
         let urow = sqlx::query(
-            "SELECT role, status, display_name FROM users WHERE tenant_id = $1 AND id = $2",
+            "SELECT role, status, name FROM users WHERE tenant_id = $1 AND id = $2",
         )
         .bind(bot.tenant_id.0)
         .bind(uid.0)
@@ -610,7 +610,7 @@ async fn admit_action_inner(
                 rule: "human.inactive".into(),
             });
         }
-        on_behalf_of_name = Some(urow.get("display_name"));
+        on_behalf_of_name = Some(urow.get("name"));
         let role = Role::parse(&urow.get::<String, _>("role"))?;
         if let Some(perm) = required_user_permission(&req.capability) {
             if !role.has(perm) {
@@ -967,7 +967,7 @@ async fn list_bot_grants(
     let mut tx = ctx.db.tenant_tx(p.tenant_id).await?;
     let rows = sqlx::query(
         "SELECT g.id, g.bot_id, g.capability, g.resource_kind, g.resource, g.effect, \
-                g.granted_by, u.display_name AS granted_by_name, g.created_at, g.expires_at, g.revoked_at \
+                g.granted_by, u.name AS granted_by_name, g.created_at, g.expires_at, g.revoked_at \
          FROM bot_grants g \
          LEFT JOIN users u ON u.tenant_id = g.tenant_id AND u.id = g.granted_by \
          WHERE g.tenant_id = $1 AND g.bot_id = $2 ORDER BY g.created_at DESC",
