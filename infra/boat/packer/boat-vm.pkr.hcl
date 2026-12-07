@@ -108,6 +108,38 @@ variable "claude_code_version" {
   default = "stable"
 }
 
+# Antigravity CLI (agy), installed via its official SHA-512-verified bootstrapper. "" leaves it out of the image.
+variable "install_antigravity_cli" {
+  type    = string
+  default = "1"
+}
+
+# Codex CLI (+ codex-code-mode-host), pinned by release tag and SHA-256. "" leaves it out of the image.
+variable "codex_version" {
+  type    = string
+  default = "rust-v0.170.0"
+}
+
+variable "codex_sha256_x86_64" {
+  type    = string
+  default = "d054916ccd28a53820376b8d2f7c875184ca8f40fcd44bbabeb8ee240ce247f5"
+}
+
+variable "codex_sha256_aarch64" {
+  type    = string
+  default = "0da6b061f6b5223901a5a73e841bd1466596e2ef620d68823360febed2ff7ebc"
+}
+
+variable "codex_host_sha256_x86_64" {
+  type    = string
+  default = "18ab29d970586890085c3eba1d55068fd66262154855e51a54f3708522fa4dc5"
+}
+
+variable "codex_host_sha256_aarch64" {
+  type    = string
+  default = "8ae871c5d494aa5842fff37adbbac9ca586b0c8af40d80d90feb8d1e10f86a59"
+}
+
 variable "root_volume_gb" {
   type    = number
   default = 60
@@ -233,6 +265,10 @@ build {
       "BACKPLANE_KICAD_VERSION=${var.backplane_kicad_version}",
       "BACKPLANE_RELEASE_BASE_URL=${local.release_base_url}",
       "CLAUDE_CODE_VERSION=${var.claude_code_version}",
+      "INSTALL_ANTIGRAVITY_CLI=${var.install_antigravity_cli}",
+      "CODEX_VERSION=${var.codex_version}",
+      "CODEX_SHA256=${var.architecture == "arm64" ? var.codex_sha256_aarch64 : var.codex_sha256_x86_64}",
+      "CODEX_HOST_SHA256=${var.architecture == "arm64" ? var.codex_host_sha256_aarch64 : var.codex_host_sha256_x86_64}",
       "SOLIDCRAFT_VERSION=${var.solidcraft_version}",
       "TARGET_ARCH=${var.architecture == "arm64" ? "aarch64" : "x86_64"}",
       "SOLIDCRAFT_SHA256=${var.architecture == "arm64" ? var.solidcraft_sha256_aarch64 : var.solidcraft_sha256_x86_64}",
@@ -292,6 +328,16 @@ build {
       "[ -z \"$${CLAUDE_CODE_VERSION}\" ] || { sudo chmod -R a+rX /opt/claude-code; sudo ln -sfn /opt/claude-code/.local/bin/claude /usr/local/bin/claude; }",
       # It must run as the VM user from where the hub looks for it, or the image is not sealed.
       "[ -z \"$${CLAUDE_CODE_VERSION}\" ] || sudo -u boat env HOME=/var/lib/backplane DISABLE_AUTOUPDATER=1 /usr/local/bin/claude --version",
+      # Antigravity CLI (agy): official bootstrapper verifies SHA-512 against its release manifest; installed read-only to the VM user.
+      "[ -z \"$${INSTALL_ANTIGRAVITY_CLI}\" ] || sudo install -d -m 0755 /opt/antigravity /opt/antigravity/bin",
+      "[ -z \"$${INSTALL_ANTIGRAVITY_CLI}\" ] || curl --fail --silent --show-error --location https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh",
+      "[ -z \"$${INSTALL_ANTIGRAVITY_CLI}\" ] || sudo env HOME=/opt/antigravity AGY_CLI_DISABLE_AUTO_UPDATE=1 bash /tmp/agy-install.sh --dir /opt/antigravity/bin",
+      "[ -z \"$${INSTALL_ANTIGRAVITY_CLI}\" ] || { sudo chmod -R a+rX /opt/antigravity; sudo ln -sfn /opt/antigravity/bin/agy /usr/local/bin/agy; rm -f /tmp/agy-install.sh; }",
+      "[ -z \"$${INSTALL_ANTIGRAVITY_CLI}\" ] || sudo -u boat env HOME=/var/lib/backplane AGY_CLI_DISABLE_AUTO_UPDATE=1 /usr/local/bin/agy --version",
+      # Codex CLI (+ codex-code-mode-host): standalone musl binaries checked against pinned SHA-256 digests.
+      "[ -z \"$${CODEX_VERSION}\" ] || { curl --fail --silent --show-error --location \"https://github.com/openai/codex/releases/download/$${CODEX_VERSION}/codex-$${TARGET_ARCH}-unknown-linux-musl.tar.gz\" -o /tmp/codex.tar.gz && echo \"$${CODEX_SHA256}  /tmp/codex.tar.gz\" | sha256sum -c - && mkdir -p /tmp/codex-x && tar -xzf /tmp/codex.tar.gz -C /tmp/codex-x && sudo install -o root -g root -m 0755 \"$(find /tmp/codex-x -type f -name 'codex*' | head -n 1)\" /usr/local/bin/codex && rm -rf /tmp/codex.tar.gz /tmp/codex-x; }",
+      "[ -z \"$${CODEX_VERSION}\" ] || { curl --fail --silent --show-error --location \"https://github.com/openai/codex/releases/download/$${CODEX_VERSION}/codex-code-mode-host-$${TARGET_ARCH}-unknown-linux-musl.tar.gz\" -o /tmp/codex-host.tar.gz && echo \"$${CODEX_HOST_SHA256}  /tmp/codex-host.tar.gz\" | sha256sum -c - && mkdir -p /tmp/codex-host-x && tar -xzf /tmp/codex-host.tar.gz -C /tmp/codex-host-x && sudo install -o root -g root -m 0755 \"$(find /tmp/codex-host-x -type f -name 'codex-code-mode-host*' | head -n 1)\" /usr/local/bin/codex-code-mode-host && rm -rf /tmp/codex-host.tar.gz /tmp/codex-host-x; }",
+      "[ -z \"$${CODEX_VERSION}\" ] || sudo -u boat env HOME=/var/lib/backplane /usr/local/bin/codex --version",
       # Verify every required runtime binary is installed, executable, and compatible with Ubuntu 24.04 Noble (glibc <= 2.39) before sealing the AMI.
       "test -x /usr/local/bin/backplane-hub && test -x /usr/local/bin/backplane && test -x /usr/local/bin/bp-ent-relay && test -x /usr/local/bin/solidcraft-cli && test -x /usr/local/bin/boat-relay-agent",
       "for b in /usr/local/bin/backplane-hub /usr/local/bin/backplane /usr/local/bin/bp-ent-relay; do ldd_out=\"$(ldd \"$${b}\" 2>&1)\" || { echo \"ldd failed for $${b}: $${ldd_out}\" >&2; exit 1; }; if printf '%s\\n' \"$${ldd_out}\" | grep -Eq 'not found|GLIBC_2\\.(4[0-9]|[5-9][0-9])'; then echo \"incompatible shared library or glibc > 2.39 requirement in $${b}\" >&2; exit 1; fi; done",
