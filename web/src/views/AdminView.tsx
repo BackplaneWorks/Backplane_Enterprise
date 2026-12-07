@@ -6,6 +6,7 @@ import { BridgesPanel } from '../components/BridgesPanel';
 import { PageHead, Panel, Stat, Status } from '../components/ui';
 import { useSession } from '../context/SessionContext';
 import { fmtTime, humanize, usd } from '../lib/format';
+import { normalizeSeatTier } from '../lib/permissions';
 import { useActiveInView } from '../lib/scrollActive';
 import { sanitizeExternalUrl } from '../lib/safeUrl';
 import type { AdminSection } from '../types/domain';
@@ -35,6 +36,7 @@ export const AdminView: React.FC = () => {
     adminSection: subTab,
     navigate,
     sandboxMode,
+    users,
     billing,
     auditLogs,
     keyInfo,
@@ -114,6 +116,12 @@ export const AdminView: React.FC = () => {
   // A cancelled or never-completed subscription can start a new checkout.
   const canCheckout = !subscribed || ['canceled', 'incomplete'].includes(billing.subscriptionStatus ?? '');
   const seatsOver = billing.seatsIncluded > 0 && billing.seatsActive > billing.seatsIncluded;
+  const fullSeatCount = users.filter((u) => u.status !== 'suspended' && normalizeSeatTier(u.seatTier) === 'enterprise_full').length;
+  const botOnlySeatCount = users.filter((u) => u.status !== 'suspended' && normalizeSeatTier(u.seatTier) === 'bot_only').length;
+  const seatBreakdown =
+    users.length > 0
+      ? `${fullSeatCount} full ($49/mo) · ${botOnlySeatCount} bot-only ($5/mo)`
+      : 'active members';
 
   return (
     <>
@@ -174,7 +182,7 @@ export const AdminView: React.FC = () => {
                 </>
               }
               tone={billed && seatsOver ? 'warn' : 'plain'}
-              sub={billed && seatsOver ? 'over the included count' : 'active members'}
+              sub={billed && seatsOver ? `over the included count · ${seatBreakdown}` : seatBreakdown}
             />
             <Stat
               label="Cloud Hub hours"

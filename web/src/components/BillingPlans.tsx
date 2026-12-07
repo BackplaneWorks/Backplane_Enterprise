@@ -5,7 +5,7 @@ import { sanitizeExternalUrl } from '../lib/safeUrl';
 const PLANS: Array<{ id: BillingPlan; label: string; detail: string }> = [
   { id: 'cloud_home_monthly', label: 'Cloud Home · monthly', detail: 'One person, billed monthly' },
   { id: 'cloud_home_annual', label: 'Cloud Home · annual', detail: 'One person, billed yearly' },
-  { id: 'enterprise', label: 'Enterprise', detail: 'Per seat, plus VM minutes as used' },
+  { id: 'enterprise', label: 'Enterprise', detail: '$49/mo full seat · $5/mo bot-only · Cloud Hub usage' },
 ];
 
 /**

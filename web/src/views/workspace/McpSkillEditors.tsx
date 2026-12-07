@@ -294,6 +294,7 @@ export const McpServersPanel: React.FC<PanelModeProps> = ({ mode }) => {
       meta={list.length || undefined}
       actions={
         canCreate &&
+        list.length > 0 &&
         editing === null && (
           <button type="button" className="btn btn-sm" onClick={openNew}>
             {mode === 'admin' ? 'Add org MCP server' : 'Add personal MCP server'}
@@ -956,6 +957,7 @@ export const SkillsPanel: React.FC<PanelModeProps> = ({ mode }) => {
       meta={list.length || undefined}
       actions={
         canCreate &&
+        list.length > 0 &&
         editing === null && (
           <button type="button" className="btn btn-sm" onClick={openNew}>
             {mode === 'admin' ? 'Publish org skill' : 'Add personal skill'}

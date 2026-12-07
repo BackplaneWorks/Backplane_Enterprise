@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
 import { apiRequest } from '../../api/client';
 import { api } from '../../api/endpoints';
-import { Empty, Panel, Status } from '../../components/ui';
+import { Empty, Panel, Status, Tag } from '../../components/ui';
 import { useSession } from '../../context/SessionContext';
 import { fmtTime, personName } from '../../lib/format';
+import { normalizeSeatTier, SEAT_TIER_LABELS } from '../../lib/permissions';
 import { CredentialsPanel } from './CredentialsPanel';
 import type { IdpConfig, IdpProviderKind, NewIdpRequest, OrgUser, Role } from '../../types/domain';
 
@@ -569,6 +570,7 @@ export const IdentitySection: React.FC = () => {
                 <tr>
                   <th>Member</th>
                   <th>Status</th>
+                  <th>Seat tier</th>
                   <th>Last sign-in</th>
                   <th>Role</th>
                   <th className="r">
@@ -592,6 +594,16 @@ export const IdentitySection: React.FC = () => {
                         <Status tone={u.status === 'active' ? 'ok' : u.status === 'invited' ? 'accent' : 'bad'}>
                           {u.status}
                         </Status>
+                      </td>
+                      <td className="shrink">
+                        {(() => {
+                          const tier = normalizeSeatTier(u.seatTier);
+                          return (
+                            <Tag tone={tier === 'bot_only' ? 'accent' : 'plain'}>
+                              {SEAT_TIER_LABELS[tier].badge}
+                            </Tag>
+                          );
+                        })()}
                       </td>
                       <td className="faint nowrap">
                         <span className="phone-only">signed in </span>

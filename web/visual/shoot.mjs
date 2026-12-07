@@ -40,8 +40,8 @@ const VIEWPORTS = quick
       { name: '390', w: 390, h: 844, mobile: true },
     ];
 const THEMES = ['dark', 'light'];
-const ADMIN = ['sso', 'llm', 'gates', 'bridges', 'billing', 'audit'].map((s) => `admin/${s}`);
-const WORKSPACE = ['machines', 'bots', 'vault', 'settings', 'account'].map((s) => `workspace/${s}`);
+const ADMIN = ['sso', 'permissions', 'llm', 'mcp', 'gates', 'bridges', 'billing', 'audit'].map((s) => `admin/${s}`);
+const WORKSPACE = ['machines', 'bots', 'mcp', 'vault', 'settings', 'account'].map((s) => `workspace/${s}`);
 // The sandbox button label on the sign-in page, and the routes worth a picture for that role.
 const ROLES = [
   { role: 'org_admin', button: 'Enter as Org Admin', routes: ['overview', 'codev', 'librarian', 'purchasing', ...WORKSPACE, ...ADMIN] },

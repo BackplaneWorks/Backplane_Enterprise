@@ -252,18 +252,31 @@ export const BotsSection: React.FC = () => {
 
   const serverCount = splitList(servers).length;
 
+  const canSeeHubs = hasPermission(principal, 'VmUse') || hasPermission(principal, 'VmManage');
+
   return (
     <Panel
       title="Shared bots"
       meta={list.length || undefined}
       actions={
-        canManage &&
-        list.length > 0 &&
-        editing === null && (
-          <button type="button" className="btn btn-sm" onClick={openNew}>
-            Publish bot
-          </button>
-        )
+        <div className="row tight">
+          {canSeeHubs && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                window.location.hash = '#/workspace/machines';
+              }}
+            >
+              Bot Home &amp; Cloud Hubs →
+            </button>
+          )}
+          {canManage && list.length > 0 && editing === null && (
+            <button type="button" className="btn btn-sm" onClick={openNew}>
+              Publish bot
+            </button>
+          )}
+        </div>
       }
     >
       <div className="panel-note">

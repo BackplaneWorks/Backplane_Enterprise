@@ -1262,7 +1262,7 @@ export const PermissionsSection: React.FC = () => {
                     type="search"
                     aria-label="Filter capabilities"
                     className="input perm-cap-search"
-                    placeholder="Filter capabilities by name or key (e.g. tools.shell, git.)…"
+                    placeholder="Filter capabilities (e.g. tools.shell, git.push)"
                     value={capQuery}
                     onChange={(e) => setCapQuery(e.target.value)}
                   />

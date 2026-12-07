@@ -175,7 +175,7 @@ const VmCredentials: React.FC<{ vmId: string; vmName: string; running: boolean; 
 // is not always on 15 minutes after the last device goes, even in the middle of an agent's turn.
 const STOPS_WHEN_IDLE =
   'it stops 15 minutes after the last device disconnects or goes quiet, even if an agent is still working, and starts again when you wake it';
-const ALWAYS_ON_HINT = `Always on keeps a Cloud Hub running with no device connected: pick it when agents, your Uberbot, schedules or phone alerts should keep working while you are away. Off: ${STOPS_WHEN_IDLE}.`;
+const ALWAYS_ON_HINT = `Always on keeps a Cloud Hub running with no device connected: pick it when agents, persistent bots, schedules or phone alerts should keep working while you are away. Off: ${STOPS_WHEN_IDLE}.`;
 
 interface HubRowProps {
   vm: BoatVm;
@@ -607,7 +607,7 @@ export const MachinesSection: React.FC = () => {
               }
             >
               {canManage
-                ? 'A managed machine with Backplane, KiCad and SolidCraft that keeps working when your desktop is off. Make it always on to host your Uberbot.'
+                ? 'A managed machine with Backplane, KiCad and SolidCraft that keeps working when your desktop is off. Make it always on to host persistent bots.'
                 : 'Ask an admin to assign a Cloud Hub to you.'}
             </Empty>
           )
