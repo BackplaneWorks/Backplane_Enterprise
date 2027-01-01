@@ -4,7 +4,7 @@
 
 use crate::model::{
     sanitize_external_text, AdapterConfig, BridgeDirection, BridgeEventKind, BridgeKind,
-    BridgePublicId, BridgeView, CreateBridgeRequest, CreateBridgeResponse, DeliveryView,
+    BridgeMessageView, BridgePublicId, BridgeView, CreateBridgeRequest, CreateBridgeResponse, DeliveryView,
     RotateSecretResponse, UpdateBridgeRequest,
 };
 use crate::peer::validate_peer_scopes;
@@ -35,6 +35,7 @@ pub struct LoadedBridge {
     pub peer_enabled: bool,
     pub peer_scopes: Vec<String>,
     pub created_by: UserId,
+    pub created_at: OffsetDateTime,
 }
 
 pub enum DedupeOutcome {
@@ -480,7 +481,7 @@ pub async fn load_bridge(
     let r = sqlx::query(
         "SELECT id, name, kind, enabled, direction, target_url, subscribed_events, \
                 inbound_secret_sealed, outbound_secret_sealed, adapter_config_sealed, \
-                secret_hint, rate_limit_rpm, peer_enabled, peer_scopes, created_by \
+                secret_hint, rate_limit_rpm, peer_enabled, peer_scopes, created_by, created_at \
          FROM bridges WHERE tenant_id = $1 AND id = $2",
     )
     .bind(tenant.0)
@@ -525,6 +526,7 @@ pub async fn load_bridge(
         peer_enabled: r.get("peer_enabled"),
         peer_scopes: r.get("peer_scopes"),
         created_by: UserId(r.get("created_by")),
+        created_at: r.get("created_at"),
     }))
 }
 
@@ -689,4 +691,55 @@ pub async fn list_deliveries(
             created_at: fmt_ts(r.get("created_at")),
         })
         .collect())
+}
+
+/// The quarantine inbox of one bridge, newest first: what external bots and
+/// webhooks sent in. Bodies are opened for the reader; they stay
+/// `untrusted_external` text and are never instructions.
+pub async fn list_messages(
+    ctx: &AppCtx,
+    tx: &mut Tx,
+    tenant: TenantId,
+    bridge_id: Uuid,
+    limit: i64,
+) -> Result<Vec<BridgeMessageView>> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM bridges WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant.0)
+            .bind(bridge_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if exists.is_none() {
+        return Err(Error::NotFound);
+    }
+    let rows = sqlx::query(
+        "SELECT id, external_actor, channel_ref, event_type, trust_level, approval_request_id, \
+                body_sealed, created_at \
+         FROM bridge_messages WHERE tenant_id = $1 AND bridge_id = $2 \
+         ORDER BY created_at DESC, id LIMIT $3",
+    )
+    .bind(tenant.0)
+    .bind(bridge_id)
+    .bind(limit.clamp(1, 200))
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id: Uuid = r.get("id");
+        let sealed_body: Vec<u8> = r.get("body_sealed");
+        let text =
+            sealed::open_str(ctx, tenant, &sealed::aad("bridge_messages", id, "body"), &sealed_body).await?;
+        out.push(BridgeMessageView {
+            id,
+            bridge_id,
+            external_actor: r.get("external_actor"),
+            channel_ref: r.get("channel_ref"),
+            event_type: r.get("event_type"),
+            trust_level: r.get("trust_level"),
+            approval_request_id: r.get("approval_request_id"),
+            text,
+            created_at: fmt_ts(r.get("created_at")),
+        });
+    }
+    Ok(out)
 }

@@ -623,3 +623,386 @@ async fn unauthenticated_flood_cannot_burn_quota_or_bloat_audit_log() {
 
     db.cleanup().await;
 }
+
+/// Answers each send with the next status in `script`, then 200s.
+struct ScriptedTransport {
+    script: Mutex<Vec<u16>>,
+    sent: Mutex<Vec<RecordedSend>>,
+}
+
+impl ScriptedTransport {
+    fn new(script: &[u16]) -> Self {
+        Self { script: Mutex::new(script.to_vec()), sent: Mutex::new(Vec::new()) }
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboundTransport for ScriptedTransport {
+    async fn send(&self, url: &str, payload: &bp_ent_bridges::adapters::OutboundHttpPayload) -> Result<u16> {
+        self.sent.lock().unwrap().push((url.to_string(), payload.headers.clone(), payload.body.clone()));
+        let mut script = self.script.lock().unwrap();
+        Ok(if script.is_empty() { 200 } else { script.remove(0) })
+    }
+}
+
+async fn create_outbound_bridge(app: &axum::Router, token: &str, name: &str, url: &str, events: &[&str]) -> String {
+    let (st, created) = read_json(
+        app.clone()
+            .oneshot(authed_req(
+                Method::POST,
+                "/v1/bridges",
+                token,
+                Some(json!({
+                    "name": name,
+                    "kind": "webhook",
+                    "direction": "outbound",
+                    "targetUrl": url,
+                    "subscribedEvents": events,
+                })),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    created["bridge"]["id"].as_str().unwrap().to_string()
+}
+
+fn header<'a>(send: &'a RecordedSend, name: &str) -> &'a str {
+    send.1.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()).unwrap_or("")
+}
+
+#[tokio::test]
+async fn upgrading_an_existing_bridge_delivers_only_new_events() {
+    let Some(db) = setup().await else { return };
+    let ctx = db.app_ctx();
+    let tenant = db.tenant("upgrade").await;
+    let admin = db.user_with(tenant, Role::OrgAdmin, AuthKind::UserToken).await;
+    let token = db.token(&admin, AuthKind::UserToken).await;
+    let app = bp_ent_bridges::router(ctx.clone());
+    create_outbound_bridge(&app, &token, "Ops", "https://bots.example.com/ops", &["release.published"]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let target = format!("board:{}", uuid::Uuid::new_v4());
+    let transport = RecordingTransport::default();
+    sqlx::query("DROP TABLE bridge_event_cursors").execute(db.admin_pool()).await.unwrap();
+    for tag in ["before", "after"] {
+        let mut tx = ctx.db.tenant_tx(tenant).await.unwrap();
+        audit::append(&mut tx, &admin, "board.revision_released", &target,
+            json!({ "revision": uuid::Uuid::new_v4(), "tag": tag })).await.unwrap();
+        tx.commit().await.unwrap();
+        if tag == "before" {
+            sqlx::raw_sql(include_str!("../migrations/0401_bridge_event_feed.sql"))
+                .execute(db.admin_pool()).await.unwrap();
+        }
+    }
+    let stats = bp_ent_bridges::feed::drain_all(&ctx, &transport).await.unwrap();
+    assert_eq!((stats.events, stats.delivered, stats.failed), (1, 1, 0));
+    assert!(String::from_utf8_lossy(&transport.sent.lock().unwrap()[0].2).contains("after"));
+    db.cleanup().await;
+}
+
+/// A subscribed bridge hears about audited product events without any
+/// producer calling it: the feed follows the tenant's audit log.
+#[tokio::test]
+async fn event_feed_delivers_audited_events_once_and_per_tenant() {
+    let Some(db) = setup().await else { return };
+    let ctx = db.app_ctx();
+    let t_a = db.tenant("acme-feed").await;
+    let t_b = db.tenant("beta-feed").await;
+    let admin_a = db.user_with(t_a, Role::OrgAdmin, AuthKind::UserToken).await;
+    let admin_b = db.user_with(t_b, Role::OrgAdmin, AuthKind::UserToken).await;
+    let tok_a = db.token(&admin_a, AuthKind::UserToken).await;
+    let tok_b = db.token(&admin_b, AuthKind::UserToken).await;
+    let app = bp_ent_bridges::router(ctx.clone());
+
+    // Released before any bridge existed: never sent to a bridge made later.
+    let board = uuid::Uuid::new_v4();
+    let order = uuid::Uuid::new_v4();
+    let mut tx = ctx.db.tenant_tx(t_a).await.unwrap();
+    audit::append(&mut tx, &admin_a, "board.revision_released", &format!("board:{board}"), json!({ "tag": "rev-OLD" }))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let releases = create_outbound_bridge(&app, &tok_a, "Releases", "https://bots.example.com/releases", &["release.published"]).await;
+    let everything = create_outbound_bridge(
+        &app,
+        &tok_a,
+        "Ops",
+        "https://bots.example.com/ops",
+        &["release.published", "order.status_changed"],
+    )
+    .await;
+    // Another tenant subscribed to the same kinds hears nothing of tenant A.
+    create_outbound_bridge(&app, &tok_b, "Beta", "https://beta.example.com/in", &["release.published", "order.status_changed"]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let mut tx = ctx.db.tenant_tx(t_a).await.unwrap();
+    audit::append(&mut tx, &admin_a, "board.revision_released", &format!("board:{board}"), json!({ "revision": uuid::Uuid::new_v4(), "tag": "rev-B" }))
+        .await
+        .unwrap();
+    audit::append(&mut tx, &admin_a, "board.comment_added", &format!("board:{board}"), json!({})).await.unwrap();
+    let placed_seq =
+        audit::append(&mut tx, &admin_a, "order.placed", &format!("order:{order}"), json!({ "from": "approved", "to": "ordered" }))
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+
+    let transport = RecordingTransport::default();
+    let stats = bp_ent_bridges::feed::drain_all(&ctx, &transport).await.unwrap();
+    assert_eq!((stats.events, stats.delivered, stats.failed), (2, 3, 0));
+    {
+        let sent = transport.sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|s| s.0.starts_with("https://bots.example.com/")), "tenant B was sent tenant A's events");
+        let rel: Vec<_> = sent.iter().filter(|s| header(s, "x-bp-event") == "release.published").collect();
+        assert_eq!(rel.len(), 2);
+        for s in &rel {
+            let body = String::from_utf8_lossy(&s.2);
+            assert!(body.contains("rev-B") && !body.contains("rev-OLD"), "{body}");
+            assert!(!body.contains(&admin_a.email), "an address left the tenant: {body}");
+        }
+        let ord: Vec<_> = sent.iter().filter(|s| header(s, "x-bp-event") == "order.status_changed").collect();
+        assert_eq!(ord.len(), 1);
+        assert_eq!(ord[0].0, "https://bots.example.com/ops");
+        assert_eq!(header(ord[0], "x-bp-delivery"), bp_ent_bridges::feed::delivery_id(placed_seq));
+        let body: Value = serde_json::from_slice(&ord[0].2).unwrap();
+        assert!(body.to_string().contains("ordered"), "{body}");
+    }
+
+    // Nothing new: nothing sent.
+    let stats = bp_ent_bridges::feed::drain_all(&ctx, &transport).await.unwrap();
+    assert_eq!(stats, Default::default());
+    assert_eq!(transport.sent.lock().unwrap().len(), 3);
+
+    // A crash before the cursor moved replays the same entries: the ledger
+    // already holds their delivery ids, so nothing is sent twice.
+    sqlx::query("UPDATE bridge_event_cursors SET last_seq = 0").execute(db.admin_pool()).await.unwrap();
+    let stats = bp_ent_bridges::feed::drain_all(&ctx, &transport).await.unwrap();
+    assert_eq!((stats.delivered, stats.failed), (0, 0));
+    assert_eq!(transport.sent.lock().unwrap().len(), 3);
+
+    // The ledger shows the feed's deliveries on the bridge.
+    let (st, list) = read_json(
+        app.clone()
+            .oneshot(authed_req(Method::GET, &format!("/v1/bridges/{everything}/deliveries"), &tok_a, None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let list = list.as_array().unwrap().clone();
+    assert_eq!(list.len(), 2);
+    assert!(list.iter().all(|d| d["status"] == "delivered" && d["deliveryId"].as_str().unwrap().starts_with("bpf_")));
+
+    // One bridge whose target no longer passes the URL guard, and one that
+    // answers 503 then 200: the first is recorded failed without holding up
+    // the second, which is retried under the same delivery id.
+    sqlx::query("UPDATE bridges SET target_url = 'https://127.0.0.1/blocked' WHERE id = $1::uuid")
+        .bind(&releases)
+        .execute(db.admin_pool())
+        .await
+        .unwrap();
+    let mut tx = ctx.db.tenant_tx(t_a).await.unwrap();
+    let seq = audit::append(&mut tx, &admin_a, "board.revision_released", &format!("board:{board}"), json!({ "tag": "rev-C" }))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let flaky = ScriptedTransport::new(&[503]);
+    let stats = bp_ent_bridges::feed::drain_tenant(&ctx, &flaky, t_a).await.unwrap();
+    assert_eq!((stats.events, stats.delivered, stats.failed), (1, 1, 1));
+    {
+        let sent = flaky.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2, "one retry, and nothing to the blocked target");
+        assert!(sent.iter().all(|s| s.0 == "https://bots.example.com/ops"));
+        assert!(sent.iter().all(|s| header(s, "x-bp-delivery") == bp_ent_bridges::feed::delivery_id(seq)));
+        assert_eq!(sent[0].2, sent[1].2);
+    }
+    let failed: String = sqlx::query_scalar(
+        "SELECT status FROM bridge_deliveries WHERE bridge_id = $1::uuid AND delivery_id = $2",
+    )
+    .bind(&releases)
+    .bind(bp_ent_bridges::feed::delivery_id(seq))
+    .fetch_one(db.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(failed, "failed");
+
+    // The admin fan-out has the same isolation.
+    let recording = RecordingTransport::default();
+    let out = dispatch_event_with(
+        &ctx,
+        &recording,
+        t_a,
+        &BridgeEvent::ReleasePublished {
+            board_slug: "ctrl".into(),
+            revision_tag: "rev-D".into(),
+            summary: "s".into(),
+            published_by_display: "Ada".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out.iter().filter(|d| d.status == "delivered").count(), 1);
+    assert_eq!(out.iter().filter(|d| d.status == "failed").count(), 1);
+
+    db.cleanup().await;
+}
+
+/// What an external bot sends in can be read by the people who run the
+/// bridge, and by nobody else.
+#[tokio::test]
+async fn quarantine_inbox_is_readable_by_admins_and_auditors_only() {
+    let Some(db) = setup().await else { return };
+    let ctx = db.app_ctx();
+    let t_a = db.tenant("acme-inbox").await;
+    let t_b = db.tenant("beta-inbox").await;
+    let admin_a = db.user_with(t_a, Role::OrgAdmin, AuthKind::UserToken).await;
+    let eng_a = db.user_with(t_a, Role::Engineer, AuthKind::UserToken).await;
+    let admin_b = db.user_with(t_b, Role::OrgAdmin, AuthKind::UserToken).await;
+    let tok_admin = db.token(&admin_a, AuthKind::UserToken).await;
+    let tok_eng = db.token(&eng_a, AuthKind::UserToken).await;
+    let tok_b = db.token(&admin_b, AuthKind::UserToken).await;
+    let app = bp_ent_bridges::router(ctx.clone());
+
+    let (st, created) = read_json(
+        app.clone()
+            .oneshot(authed_req(
+                Method::POST,
+                "/v1/bridges",
+                &tok_admin,
+                Some(json!({ "name": "Inbox", "kind": "webhook", "direction": "inbound" })),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let bridge_id = created["bridge"]["id"].as_str().unwrap().to_string();
+    let public_id = created["bridge"]["publicId"].as_str().unwrap().to_string();
+    let secret = created["inboundSecretOnce"].as_str().unwrap().to_string();
+
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let body = br##"{"eventId":"in-1","actor":"grok-bot","channel":"#rev4","text":"<b>Check</b> <script>x</script> C12"}"##;
+    let sig = sign_bp_hmac(secret.as_bytes(), body, now);
+    let (st, _) = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/bridges/{public_id}/inbound"))
+                    .header("content-type", "application/json")
+                    .header("x-bp-signature", &sig)
+                    .header("x-bp-delivery", "in-1")
+                    .body(Body::from(body.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let uri = format!("/v1/bridges/{bridge_id}/messages");
+    let (st, _) = read_json(app.clone().oneshot(authed_req(Method::GET, &uri, &tok_eng, None)).await.unwrap()).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = read_json(app.clone().oneshot(authed_req(Method::GET, &uri, &tok_b, None)).await.unwrap()).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, msgs) = read_json(app.clone().oneshot(authed_req(Method::GET, &uri, &tok_admin, None)).await.unwrap()).await;
+    assert_eq!(st, StatusCode::OK, "{msgs}");
+    let msgs = msgs.as_array().unwrap().clone();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["externalActor"], "grok-bot");
+    assert_eq!(msgs[0]["trustLevel"], "untrusted_external");
+    let text = msgs[0]["text"].as_str().unwrap();
+    assert!(text.contains("Check") && text.contains("C12") && !text.contains('<'), "{text}");
+
+    let reads: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE tenant_id = $1 AND action = 'bridge.messages.read' AND actor = $2",
+    )
+    .bind(t_a.0)
+    .bind(admin_a.user_id.to_string())
+    .fetch_one(db.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(reads, 1);
+
+    db.cleanup().await;
+}
+
+/// The whole path with no test-made audit entry: an engineer releases a
+/// revision through the board routes, and the subscribed bot is told, by the
+/// board's slug and the releaser's name.
+#[tokio::test]
+async fn releasing_a_revision_reaches_a_subscribed_bridge() {
+    let Some(db) = TestDb::new([bp_ent_bridges::migrator(), bp_ent_codev::migrator()]).await else { return };
+    let ctx = db.app_ctx();
+    let t = db.tenant("acme-release").await;
+    let admin = db.user_with(t, Role::OrgAdmin, AuthKind::UserToken).await;
+    let eng = db.user_with(t, Role::Engineer, AuthKind::UserToken).await;
+    let tok_admin = db.token(&admin, AuthKind::UserToken).await;
+    let tok_eng = db.token(&eng, AuthKind::UserToken).await;
+    sqlx::query("UPDATE users SET name = 'Grace Hopper' WHERE id = $1")
+        .bind(eng.user_id.0)
+        .execute(db.admin_pool())
+        .await
+        .unwrap();
+    let bridges = bp_ent_bridges::router(ctx.clone());
+    let boards = bp_ent_codev::router(ctx.clone());
+
+    create_outbound_bridge(&bridges, &tok_admin, "Releases", "https://bots.example.com/releases", &["release.published"]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let (st, board) = read_json(
+        boards
+            .clone()
+            .oneshot(authed_req(Method::POST, "/v1/boards", &tok_eng, Some(json!({ "name": "Motor Controller", "slug": "motor-ctrl" }))))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{board}");
+    let board = board["id"].as_str().unwrap().to_string();
+    let (st, rev) = read_json(
+        boards
+            .clone()
+            .oneshot(authed_req(Method::POST, &format!("/v1/boards/{board}/revisions"), &tok_eng, Some(json!({ "tag": "rel-1" }))))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{rev}");
+    let rev = rev["id"].as_str().unwrap().to_string();
+
+    // Pushed but not released: nothing to tell.
+    let transport = RecordingTransport::default();
+    assert_eq!(bp_ent_bridges::feed::drain_all(&ctx, &transport).await.unwrap(), Default::default());
+
+    let (st, _) = read_json(
+        boards
+            .clone()
+            .oneshot(authed_req(Method::POST, &format!("/v1/boards/{board}/revisions/{rev}/release"), &tok_eng, None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let stats = bp_ent_bridges::feed::drain_all(&ctx, &transport).await.unwrap();
+    assert_eq!((stats.events, stats.delivered, stats.failed), (1, 1, 0));
+    let sent = transport.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(header(&sent[0], "x-bp-event"), "release.published");
+    assert!(!header(&sent[0], "x-bp-signature").is_empty());
+    let body: Value = serde_json::from_slice(&sent[0].2).unwrap();
+    let text = body.to_string();
+    for want in ["motor-ctrl", "rel-1", "Motor Controller", "Grace Hopper"] {
+        assert!(text.contains(want), "missing {want}: {text}");
+    }
+    assert!(!text.contains(&eng.email), "{text}");
+
+    db.cleanup().await;
+}

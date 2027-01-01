@@ -3,9 +3,9 @@
 Use the same Backplane home as your running desktop hub. Set `BACKPLANE_HOME` to that directory or pass `--home` on every command. For an organization with SSO, set `API` to its Enterprise origin and `ORG` to its slug.
 
 ```sh
-bp-ent-relay login --url "$API" --org "$ORG"
-bp-ent-relay status
-bp-ent-relay connect --vm "$HUB_NAME" --pair
+backplane cloud login --url "$API" --org "$ORG"
+backplane cloud status
+backplane cloud connect --vm "$HUB_NAME" --pair
 ```
 
 Complete sign-in in a browser on the same computer. With `--no-browser`, open the printed link there yourself. If the organization has several sign-in methods, select one with `--provider`. For a server offering social login, omit `--org` and use `--provider google` or `--provider github`.
@@ -19,7 +19,7 @@ Complete sign-in in a browser on the same computer. With `--no-browser`, open th
 | Connected, but not paired | The bridge stays open after a failed pairing. Check that the remote image runs `bp-vm-pairing.service` and both sides have the `backplane` CLI. Use `--backplane-bin` for a nonstandard desktop path. Stop the bridge and retry with `--pair`. |
 | Paired, but no bot reply | Check that the remote hub has a running bot and its provider is configured. Pairing grants no model credentials. See [provider setup](QUICKSTART.md#give-your-remote-hub-credentials). |
 
-To sign out, stop the bridge and run `bp-ent-relay logout`. If the CLI reports local sign-out only, revoke the token under Account → Tokens. Sign-out leaves the remote machine in place.
+To sign out, stop the bridge and run `backplane cloud logout`. If the CLI reports local sign-out only, revoke the token under Account → Tokens. Sign-out leaves the remote machine in place.
 
 ## Client and server contract
 

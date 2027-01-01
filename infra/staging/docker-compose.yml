@@ -1,0 +1,213 @@
+# One host, its own Postgres, object store, VM CA and keys. Nothing here names
+# or reaches production. Deployed by infra/staging/deploy.sh, which sets
+# APP_TAG; secrets come from /etc/backplane-enterprise-staging.env on the host.
+name: backplane-enterprise-staging
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-backplane_enterprise_staging}
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-bp_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?set POSTGRES_ADMIN_PASSWORD}
+      BP_APP_DB_USER: ${BP_APP_DB_USER:-bp_app}
+      BP_APP_DB_PASSWORD: ${BP_APP_DB_PASSWORD:?set BP_APP_DB_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./init-roles.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
+    networks:
+      - bp_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-bp_admin} -d ${POSTGRES_DB:-backplane_enterprise_staging}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    user: "0:0"
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-bpminio_root}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio_data:/data
+    networks:
+      - bp_internal
+
+  minio-init:
+    image: backplane-enterprise-mc:${APP_TAG:?set APP_TAG}
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_started
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-bpminio_root}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+      S3_BUCKET: ${S3_BUCKET:-bp-ent-staging-artifacts}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        for i in $$(seq 1 30); do
+          mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}" && break
+          sleep 1
+        done
+        mc mb --ignore-existing "local/$${S3_BUCKET}"
+        mc anonymous set none "local/$${S3_BUCKET}"
+        cat > /tmp/bp-app-s3.json <<POLICY
+        {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Resource":["arn:aws:s3:::$${S3_BUCKET}/tenants/*"]},{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::$${S3_BUCKET}"],"Condition":{"StringLike":{"s3:prefix":["tenants/*"]}}}]}
+        POLICY
+        mc admin user add local bp_app_s3 "$${S3_SECRET_KEY}" || true
+        mc admin policy create local bp-app-bucket /tmp/bp-app-s3.json || true
+        mc admin policy attach local bp-app-bucket --user bp_app_s3 || true
+        mc admin user svcacct add local bp_app_s3 --access-key "$${S3_ACCESS_KEY}" --secret-key "$${S3_SECRET_KEY}" --policy /tmp/bp-app-s3.json || true
+    networks:
+      - bp_internal
+
+  # Staging's own VM device CA: a certificate issued by production's CA is
+  # refused here, and the other way round.
+  boat-ca-init:
+    image: alpine:3.21
+    restart: "no"
+    volumes:
+      - boat_ca:/etc/backplane-boat-ca
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        apk add --no-cache openssl >/dev/null
+        if [ ! -f /etc/backplane-boat-ca/ca.crt ] || [ ! -f /etc/backplane-boat-ca/ca.key ]; then
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out /etc/backplane-boat-ca/ca.key
+          openssl req -new -x509 -sha256 -days 3650 \
+            -key /etc/backplane-boat-ca/ca.key \
+            -subj "/O=Backplane Enterprise Staging/CN=Backplane Staging Device CA" \
+            -out /etc/backplane-boat-ca/ca.crt
+          chmod 0644 /etc/backplane-boat-ca/ca.crt
+          chmod 0640 /etc/backplane-boat-ca/ca.key
+        fi
+        chown -R 10001:10001 /etc/backplane-boat-ca
+
+  migrate:
+    image: backplane-enterprise-app:${APP_TAG:?set APP_TAG}
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["migrate"]
+    environment:
+      DATABASE_ADMIN_URL: postgres://${POSTGRES_ADMIN_USER:-bp_admin}:${POSTGRES_ADMIN_PASSWORD}@postgres:5432/${POSTGRES_DB:-backplane_enterprise_staging}
+      BP_APP_DB_PASSWORD: ${BP_APP_DB_PASSWORD}
+      RUST_LOG: ${RUST_LOG:-info}
+    networks:
+      - bp_internal
+
+  app:
+    image: backplane-enterprise-app:${APP_TAG:?set APP_TAG}
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      boat-ca-init:
+        condition: service_completed_successfully
+    command: ["serve"]
+    environment:
+      DATABASE_URL: postgres://${BP_APP_DB_USER:-bp_app}:${BP_APP_DB_PASSWORD}@postgres:5432/${POSTGRES_DB:-backplane_enterprise_staging}
+      BP_BIND: 0.0.0.0:8080
+      BP_WEB_DIR: /app/web
+      BP_PUBLIC_ORIGIN: https://${STAGING_HOST:?set STAGING_HOST}
+      BP_API_BASE_URL: https://${STAGING_HOST:?set STAGING_HOST}
+      BP_INSECURE_COOKIES: "0"
+      BP_TRUSTED_PROXY_HOPS: "1"
+      BP_HTTP_ALLOW_PRIVATE: "0"
+      BP_KMS_PROVIDER: local
+      BP_KEK: ${BP_KEK:?set BP_KEK}
+      BP_BOAT_CA_CERT_FILE: /etc/backplane-boat-ca/ca.crt
+      BP_BOAT_CA_KEY_FILE: /etc/backplane-boat-ca/ca.key
+      BP_RELAY_MTLS_ADDR: 0.0.0.0:8443
+      BP_RELAY_MTLS_HOST: ${STAGING_HOST:?set STAGING_HOST},app,localhost
+      BP_RELAY_IDLE_TIMEOUT_SECS: "900"
+      BP_RELAY_DISABLED: "0"
+      BP_PUSH_RATE_PER_MINUTE: "60"
+      BP_VM_WORKSPACE_S3_BUCKET: ${BP_VM_WORKSPACE_S3_BUCKET:-}
+      BP_VM_WORKSPACE_S3_REGION: ${BP_VM_AWS_REGION:-}
+      BP_STAGING_ORIGIN: https://${STAGING_HOST:?set STAGING_HOST}
+      # Empty lets both sides of a database rehearsal start before EC2 setup.
+      BP_VM_PROVISIONER: ${BP_VM_PROVISIONER:-}
+      BP_BOT_HOME_PROVISIONER: ${BP_BOT_HOME_PROVISIONER:-}
+      BP_VM_AWS_REGION: ${BP_VM_AWS_REGION:-}
+      BP_VM_AMI_ID: ${BP_VM_AMI_ID:-}
+      BP_VM_SUBNET_ID: ${BP_VM_SUBNET_ID:-}
+      BP_VM_SECURITY_GROUP_ID: ${BP_VM_SECURITY_GROUP_ID:-}
+      BP_VM_INSTANCE_TYPE: ${BP_VM_INSTANCE_TYPE:-t3.large}
+      BP_VM_VOLUME_GB: "60"
+      BP_VM_ASSIGN_PUBLIC_IP: ${BP_VM_ASSIGN_PUBLIC_IP:-0}
+      BP_VM_RELAY_MTLS_URL: wss://${STAGING_HOST:?set STAGING_HOST}:8443/v1/relay/boat/connect
+      BP_ENT_DESKTOP_AUTOLINK: "1"
+      BP_RELAY_MTLS_PUBLIC_URL: wss://${STAGING_HOST:?set STAGING_HOST}:8443/v1/relay/boat/connect
+      S3_ENDPOINT: http://minio:9000
+      S3_REGION: us-east-2
+      S3_BUCKET: ${S3_BUCKET:-bp-ent-staging-artifacts}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - boat_ca:/etc/backplane-boat-ca:ro
+    ports:
+      - "0.0.0.0:8443:8443"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    networks:
+      - bp_internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/readyz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      STAGING_HOST: ${STAGING_HOST:?set STAGING_HOST}
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy_data:/data
+      - ./caddy_config:/config
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    networks:
+      - bp_internal
+
+volumes:
+  pg_data:
+  minio_data:
+  boat_ca:
+
+networks:
+  bp_internal:
+    driver: bridge

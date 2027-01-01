@@ -1938,16 +1938,23 @@ impl WorkspaceCreditLedger {
         .fetch_one(&mut *tx)
         .await?;
 
-        sqlx::query(
+        // Publish the boot and reservation together. Relay admission and
+        // pairing need this timestamp before the guest can become ready.
+        let updated = sqlx::query(
             "UPDATE boat_vms
-                SET workspace_generation = $3
-              WHERE tenant_id = $1 AND id = $2",
+                SET workspace_generation = $3, state='running', started_at=now(),
+                    last_active_at=now(), stopped_at=NULL
+              WHERE tenant_id=$1 AND id=$2 AND state='stopped'
+                AND kind='cloud' AND vm_tier='cloud_workspace'",
         )
         .bind(tenant_id.0)
         .bind(vm_id)
         .bind(new_generation)
         .execute(&mut *tx)
         .await?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::conflict("cloud workspace is no longer stopped"));
+        }
 
         let res_id = Uuid::new_v4();
         let res_row = sqlx::query(
@@ -2225,6 +2232,20 @@ impl WorkspaceCreditLedger {
         generation: i64,
     ) -> Result<Option<GenerationReservation>> {
         let mut tx = self.db.tenant_tx(tenant_id).await?;
+        // Lock in the same order as wake. A delayed release must never
+        // stop a newer boot. A failed checkpoint retains its reservation.
+        sqlx::query(
+            "UPDATE boat_vms v SET state='stopped', started_at=NULL, stopped_at=now()
+             WHERE tenant_id=$1 AND id=$2 AND workspace_generation=$3 AND state='running'
+               AND kind='cloud' AND vm_tier='cloud_workspace'
+               AND EXISTS (SELECT 1 FROM workspace_generation_reservations r
+                 WHERE r.tenant_id=v.tenant_id AND r.vm_id=v.id AND r.generation=$3 AND r.status='active')",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
         let row = sqlx::query(
             "UPDATE workspace_generation_reservations
                 SET status = 'released',

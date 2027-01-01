@@ -52,7 +52,7 @@ pub fn is_shared(key: &str) -> bool {
         "ui.theme", "theme", "ui.lang", "lang", "agent.provider", "agent.model", "agent.thinking", "models.favorites", "sidebar.view", "sidebar.groups", "sidebar.attention",
     ];
     const PREFIXES: &[&str] = &[
-        "notify.", "sidebar.pin.", "sidebar.group.of.", "sidebar.group.name.", "sidebar.group.pick.", "sidebar.archived.", "sidebar.fold.", "project.icon.", "project.color.", "project.pick.",
+        "notify.", "sidebar.pin.", "sidebar.group.of.", "sidebar.group.name.", "sidebar.group.pick.", "sidebar.archived.", "sidebar.fold.", "sidebar.folder.def.", "sidebar.folder.name.", "sidebar.folder.fold.", "project.icon.", "project.color.", "project.pick.",
     ];
     // belt and braces: nothing that names a credential, even under an allowed prefix
     let lower = key.to_ascii_lowercase();
@@ -204,10 +204,15 @@ mod tests {
 
     #[test]
     fn only_the_hubs_allowlist_is_accepted() {
-        for k in ["ui.theme", "lang", "notify.quiet", "agent.model", "models.favorites", "sidebar.pin.p1", "project.icon.p2"] {
+        // every kind the hub shares (its `settings_sync::is_shared`): a kind missing here refuses the hub's whole document (422)
+        for k in [
+            "ui.theme", "theme", "ui.lang", "lang", "agent.provider", "agent.model", "agent.thinking", "models.favorites", "sidebar.view", "sidebar.groups", "sidebar.attention", "notify.quiet",
+            "sidebar.pin.p1", "sidebar.group.of.p1", "sidebar.group.name.g1", "sidebar.group.pick.g1", "sidebar.archived.p1", "sidebar.fold.p1", "sidebar.folder.def.f1", "sidebar.folder.name.f1",
+            "sidebar.folder.fold.f1", "project.icon.p2", "project.color.p2", "project.pick.p2",
+        ] {
             assert!(is_shared(k), "{k}");
         }
-        for k in ["", "secret.openai", "enterprise.url", "enterprise.token", "kicad.main.t1", "port", "notify.", "sidebar.pin.", "notify.api_token", "files.max.mb", "home.at"] {
+        for k in ["", "secret.openai", "enterprise.url", "enterprise.token", "kicad.main.t1", "port", "notify.", "sidebar.pin.", "sidebar.folder.def.", "sidebar.folder.", "notify.api_token", "files.max.mb", "home.at"] {
             assert!(!is_shared(k), "{k}");
         }
     }

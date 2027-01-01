@@ -50,7 +50,7 @@ pub async fn dispatch_to_bridge_with<T: OutboundTransport>(
     if !bridge.enabled || !bridge.direction.allows_outbound() {
         return Err(Error::invalid("bridge is disabled or does not allow outbound delivery"));
     }
-    deliver_one(ctx, transport, &bridge, event).await
+    deliver_one(ctx, transport, &bridge, event, None, 1).await
 }
 
 pub async fn dispatch_event(
@@ -74,11 +74,67 @@ pub async fn dispatch_event_with<T: OutboundTransport>(
     let subscribers = store::load_outbound_subscribers(ctx, &mut tx, tenant, event.kind()).await?;
     tx.commit().await?;
 
+    // One subscriber's failure (a target that no longer passes the URL guard,
+    // a secret that will not open) must not keep the event from the others.
     let mut results = Vec::with_capacity(subscribers.len());
     for bridge in &subscribers {
-        results.push(deliver_one(ctx, transport, bridge, event).await?);
+        match deliver_one(ctx, transport, bridge, event, None, 1).await {
+            Ok(view) => results.push(view),
+            Err(err) => {
+                tracing::warn!(bridge_id = %bridge.id, error = %err, "outbound bridge delivery could not be made");
+                results.push(record_undeliverable(ctx, bridge, event, None).await?);
+            }
+        }
     }
     Ok(results)
+}
+
+/// Deliver one event to one bridge under a caller-chosen delivery id (the
+/// event feed's ids are a function of the audit entry, so a replay after a
+/// crash carries the same id and the receiver can drop it). `None` when that
+/// id is already in the ledger. A delivery that cannot be attempted at all is
+/// recorded as `failed` rather than returned as an error.
+pub async fn deliver_event_once<T: OutboundTransport>(
+    ctx: &AppCtx,
+    transport: &T,
+    bridge: &LoadedBridge,
+    event: &BridgeEvent,
+    delivery_id: &str,
+    attempts: u32,
+) -> Result<Option<DeliveryView>> {
+    let mut tx = ctx.db.tenant_tx(bridge.tenant_id).await?;
+    let seen: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM bridge_deliveries \
+         WHERE tenant_id = $1 AND bridge_id = $2 AND direction = 'outbound' AND delivery_id = $3",
+    )
+    .bind(bridge.tenant_id.0)
+    .bind(bridge.id)
+    .bind(delivery_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if seen.is_some() {
+        return Ok(None);
+    }
+    match deliver_one(ctx, transport, bridge, event, Some(delivery_id), attempts).await {
+        Ok(view) => Ok(Some(view)),
+        Err(err) => {
+            tracing::warn!(bridge_id = %bridge.id, error = %err, "outbound bridge delivery could not be made");
+            Ok(Some(record_undeliverable(ctx, bridge, event, Some(delivery_id)).await?))
+        }
+    }
+}
+
+/// Ledger row for a delivery that never reached the wire.
+async fn record_undeliverable(
+    ctx: &AppCtx,
+    bridge: &LoadedBridge,
+    event: &BridgeEvent,
+    delivery_id: Option<&str>,
+) -> Result<DeliveryView> {
+    let row_id = Uuid::new_v4();
+    let delivery_id = delivery_id.map(str::to_string).unwrap_or_else(|| format!("bpd_{}", row_id.simple()));
+    record_delivery(ctx, bridge, event, row_id, &delivery_id, "failed", None).await
 }
 
 async fn deliver_one<T: OutboundTransport>(
@@ -86,6 +142,8 @@ async fn deliver_one<T: OutboundTransport>(
     transport: &T,
     bridge: &LoadedBridge,
     event: &BridgeEvent,
+    fixed_delivery_id: Option<&str>,
+    attempts: u32,
 ) -> Result<DeliveryView> {
     let url = bridge
         .target_url
@@ -95,7 +153,8 @@ async fn deliver_one<T: OutboundTransport>(
     ctx.http.check_url(url)?;
 
     let delivery_row_id = Uuid::new_v4();
-    let delivery_id = format!("bpd_{}", delivery_row_id.simple());
+    let delivery_id =
+        fixed_delivery_id.map(str::to_string).unwrap_or_else(|| format!("bpd_{}", delivery_row_id.simple()));
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let adapter = adapter_for(bridge.kind);
     let payload = adapter.format_outbound(
@@ -106,12 +165,36 @@ async fn deliver_one<T: OutboundTransport>(
         now,
     )?;
 
-    let (status_str, http_status) = match transport.send(url, &payload).await {
-        Ok(code) if (200..300).contains(&code) => ("delivered", Some(code as i16)),
-        Ok(code) => ("failed", Some(code as i16)),
-        Err(_) => ("failed", None),
-    };
+    // The same signed payload on every attempt: the receiver sees one
+    // delivery id however many times it had to be sent.
+    let attempts = attempts.clamp(1, 5);
+    let mut outcome = ("failed", None);
+    for attempt in 1..=attempts {
+        outcome = match transport.send(url, &payload).await {
+            Ok(code) if (200..300).contains(&code) => ("delivered", Some(code as i16)),
+            Ok(code) => ("failed", Some(code as i16)),
+            Err(_) => ("failed", None),
+        };
+        // Only what may pass on its own is worth sending again.
+        let transient = matches!(outcome.1, None | Some(408 | 429 | 500..=599));
+        if outcome.0 == "delivered" || !transient || attempt == attempts {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250 * u64::from(attempt))).await;
+    }
+    let (status_str, http_status) = outcome;
+    record_delivery(ctx, bridge, event, delivery_row_id, &delivery_id, status_str, http_status).await
+}
 
+async fn record_delivery(
+    ctx: &AppCtx,
+    bridge: &LoadedBridge,
+    event: &BridgeEvent,
+    delivery_row_id: Uuid,
+    delivery_id: &str,
+    status_str: &str,
+    http_status: Option<i16>,
+) -> Result<DeliveryView> {
     let sealed_payload = sealed::seal_json(
         ctx,
         bridge.tenant_id,
@@ -129,7 +212,7 @@ async fn deliver_one<T: OutboundTransport>(
     .bind(delivery_row_id)
     .bind(bridge.tenant_id.0)
     .bind(bridge.id)
-    .bind(&delivery_id)
+    .bind(delivery_id)
     .bind(event.kind().as_str())
     .bind(status_str)
     .bind(http_status)
@@ -171,7 +254,7 @@ async fn deliver_one<T: OutboundTransport>(
         id: delivery_row_id,
         bridge_id: bridge.id,
         direction: "outbound".to_string(),
-        delivery_id,
+        delivery_id: delivery_id.to_string(),
         event_type: event.kind().as_str().to_string(),
         status: status_str.to_string(),
         http_status,

@@ -1,0 +1,153 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Dedicated staging cloud VM network, snapshot storage and control-plane profile
+Parameters:
+  Image:
+    Type: AWS::EC2::Image::Id
+Resources:
+  Network:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+  Guests:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Network
+      CidrBlock: 10.0.0.0/24
+      MapPublicIpOnLaunch: false
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+  Attachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Network
+      InternetGatewayId: !Ref Gateway
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Network
+  Internet:
+    Type: AWS::EC2::Route
+    DependsOn: Attachment
+    Properties:
+      RouteTableId: !Ref Routes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Gateway
+  GuestRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref Routes
+      SubnetId: !Ref Guests
+  GuestGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref Network
+      GroupDescription: Staging guests outbound only
+      SecurityGroupEgress:
+        # Agents use HTTPS for model providers, Git hosts and package registries.
+        # trivy:ignore:AWS-0104:exp:2027-04-01
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+        # Device mTLS needs the controller whose public address can change.
+        # trivy:ignore:AWS-0104:exp:2027-04-01
+        - {IpProtocol: tcp, FromPort: 8443, ToPort: 8443, CidrIp: 0.0.0.0/0}
+  # Synthetic staging data only. The private bucket uses AES256 and blocks all public access.
+  # trivy:ignore:AWS-0132:exp:2027-04-01
+  Snapshots:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+  Controller:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal: {Service: ec2.amazonaws.com}
+      Policies:
+        - PolicyName: staging-guests
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Effect: Deny
+                Action: [ec2:CreateTags, ec2:RunInstances]
+                Resource: "*"
+                Condition:
+                  "Null": {"aws:RequestTag/backplane:managed": "false"}
+              - Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/backplane:staging-managed: "true"
+                    aws:RequestTag/Env: staging
+                    ec2:InstanceType: t3.large
+                    ec2:MetadataHttpTokens: required
+                  NumericEquals: {ec2:MetadataHttpPutResponseHopLimit: 1}
+              - Effect: Allow
+                Action: ec2:RunInstances
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}::image/${Image}
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${Guests}
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${GuestGroup.GroupId}
+              - Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*
+                Condition:
+                  ArnEquals:
+                    ec2:Subnet: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${Guests}
+                  StringEquals: {aws:RequestTag/Env: staging}
+              - Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
+                Condition:
+                  Bool: {ec2:Encrypted: "true"}
+                  StringEquals: {aws:RequestTag/Env: staging}
+              - Effect: Allow
+                Action: ec2:CreateTags
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*
+                Condition:
+                  StringEquals: {ec2:CreateAction: RunInstances, aws:RequestTag/Env: staging}
+              - Effect: Allow
+                Action: [ec2:StartInstances, ec2:StopInstances, ec2:TerminateInstances, ec2:ModifyInstanceAttribute]
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/backplane:staging-managed: "true"
+                    aws:ResourceTag/Env: staging
+                  "Null": {"aws:ResourceTag/backplane:managed": "true"}
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub ${Snapshots.Arn}/*/*/snapshots/*.bpws
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref Controller]
+Outputs:
+  ProfileArn:
+    Value: !GetAtt Profile.Arn
+  SubnetId:
+    Value: !Ref Guests
+  GroupId:
+    Value: !GetAtt GuestGroup.GroupId
+  BucketName:
+    Value: !Ref Snapshots

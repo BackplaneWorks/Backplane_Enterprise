@@ -37,4 +37,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 bp-ent-core = { workspace = true, features = ["testkit"] }
+# The event feed test drives a real release through the board routes.
+bp-ent-codev = { path = "../bp-ent-codev" }
 tower.workspace = true

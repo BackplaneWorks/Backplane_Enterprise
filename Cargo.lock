@@ -668,6 +668,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "bp-ent-codev",
  "bp-ent-core",
  "bytes",
  "ed25519-dalek",

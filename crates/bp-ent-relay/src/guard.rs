@@ -166,14 +166,16 @@ pub async fn monthly_cap(tx: &mut Tx, tenant: TenantId, cfg: &GuardConfig) -> Re
 }
 
 /// Billable seconds this calendar month (UTC): finished runs that stopped
-/// this month, plus the elapsed time of every VM still marked running.
+/// this month, plus the elapsed time of running VMs without a credit reservation.
 pub async fn seconds_used(tx: &mut Tx, tenant: TenantId) -> Result<i64> {
     let secs: i64 = sqlx::query_scalar(
         "SELECT (COALESCE((SELECT sum(duration_seconds) FROM boat_vm_usage_records \
                    WHERE tenant_id = $1 AND stopped_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0) \
                + COALESCE((SELECT sum(GREATEST(0, extract(epoch FROM now() - GREATEST(started_at, date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')))) \
                    FROM boat_vms WHERE tenant_id = $1 AND started_at IS NOT NULL \
-                   AND state IN ('provisioning', 'running', 'stopping')), 0))::bigint",
+                   AND state IN ('provisioning', 'running', 'stopping')
+                   AND NOT EXISTS (SELECT 1 FROM workspace_generation_reservations r
+                     WHERE r.tenant_id=boat_vms.tenant_id AND r.vm_id=boat_vms.id AND r.status='active')), 0))::bigint",
     )
     .bind(tenant.0)
     .fetch_one(&mut **tx)
@@ -223,7 +225,10 @@ async fn stop_for(
 ) -> Result<bool> {
     let mut tx = db.tenant_tx(tenant).await?;
     let row = sqlx::query(
-        "SELECT started_at FROM boat_vms WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' \
+        "SELECT started_at, EXISTS (
+            SELECT 1 FROM workspace_generation_reservations r
+            WHERE r.tenant_id=boat_vms.tenant_id AND r.vm_id=boat_vms.id AND r.status='active'
+         ) AS credit_boot FROM boat_vms WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' \
          AND state IN ('provisioning', 'running', 'stopping') FOR UPDATE SKIP LOCKED",
     )
     .bind(tenant.0)
@@ -234,6 +239,9 @@ async fn stop_for(
         tx.commit().await?;
         return Ok(false);
     };
+    if row.get::<bool, _>("credit_boot") && action == "boat_vm.stopped_minute_cap" {
+        return Ok(false);
+    }
     let started_at: Option<OffsetDateTime> = row.get("started_at");
     let now = OffsetDateTime::now_utc();
     provisioner.stop_vm(tenant, vm_id).await?;
@@ -243,7 +251,9 @@ async fn stop_for(
         .bind(now)
         .execute(&mut *tx)
         .await?;
-    if let Some(start) = started_at {
+    if row.get::<bool, _>("credit_boot") {
+        crate::WorkspaceCreditLedger::close_open_metering_for_vm_tx(&mut tx, tenant, vm_id).await?;
+    } else if let Some(start) = started_at {
         record_usage_in_tx(&mut tx, sink, &UsageRecord::new(tenant, vm_id, start, now)?).await?;
     }
     audit::append_system(
@@ -390,7 +400,7 @@ async fn restart_always_on(job: &GuardJob, tenant: TenantId, vm: Uuid) -> Result
     let (tried, attempt, seen) = {
         let mut tx = job.db.tenant_tx(tenant).await?;
         let row = sqlx::query(LOCK_ROW).bind(tenant.0).bind(vm).fetch_optional(&mut *tx).await?;
-        if !still_stopped_and_always_on(row) {
+        if !still_stopped_and_always_on(row) || crate::routes::is_credit_metered(&mut tx, tenant, vm).await? {
             // Deleted, woken by its person, or no longer always-on since the settle.
             tx.commit().await?;
             return Ok(false);
@@ -471,7 +481,7 @@ async fn restart_always_on(job: &GuardJob, tenant: TenantId, vm: Uuid) -> Result
     //    was let go to commit the attempt.
     let mut tx = job.db.tenant_tx(tenant).await?;
     let row = sqlx::query(LOCK_ROW).bind(tenant.0).bind(vm).fetch_optional(&mut *tx).await?;
-    if !still_stopped_and_always_on(row) {
+    if !still_stopped_and_always_on(row) || crate::routes::is_credit_metered(&mut tx, tenant, vm).await? {
         tx.commit().await?;
         return Ok(false);
     }
@@ -528,7 +538,10 @@ async fn settle_row(
 ) -> Result<bool> {
     let mut tx = db.tenant_tx(tenant).await?;
     let row = sqlx::query(
-        "SELECT started_at, last_active_at FROM boat_vms WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' \
+        "SELECT started_at, last_active_at, EXISTS (
+            SELECT 1 FROM workspace_generation_reservations r
+            WHERE r.tenant_id=boat_vms.tenant_id AND r.vm_id=boat_vms.id AND r.status='active'
+         ) AS credit_boot FROM boat_vms WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' \
          AND state IN ('provisioning', 'running', 'stopping') AND ($3::timestamptz IS NULL OR
              (state = 'running' AND greatest(started_at, last_active_at) < $3)) FOR UPDATE SKIP LOCKED",
     )
@@ -556,7 +569,9 @@ async fn settle_row(
         .bind(end)
         .execute(&mut *tx)
         .await?;
-    if let Some(start) = started_at {
+    if row.get::<bool, _>("credit_boot") {
+        crate::WorkspaceCreditLedger::close_open_metering_for_vm_tx(&mut tx, tenant, vm_id).await?;
+    } else if let Some(start) = started_at {
         record_usage_in_tx(&mut tx, sink, &UsageRecord::new(tenant, vm_id, start, end)?).await?;
     }
     audit::append_system(
@@ -666,7 +681,12 @@ async fn reconcile_tenant(
     if job.cfg.always_on_restart {
         let mut tx = job.db.tenant_tx(tenant).await?;
         let stopped: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM boat_vms WHERE tenant_id = $1 AND kind = 'cloud' AND always_on AND state = 'stopped'",
+            "SELECT id FROM boat_vms WHERE tenant_id = $1 AND kind = 'cloud' AND always_on AND state = 'stopped'
+               AND NOT EXISTS (SELECT 1 FROM workspace_generation_reservations r
+                   WHERE r.tenant_id=boat_vms.tenant_id AND r.vm_id=boat_vms.id)
+               AND NOT EXISTS (SELECT 1 FROM workspace_meter_intervals i
+                   WHERE i.tenant_id=boat_vms.tenant_id AND i.vm_id=boat_vms.id
+                     AND (i.kind <> 'outage' OR i.sponsor_user_id IS NOT NULL))",
         )
         .bind(tenant.0)
         .fetch_all(&mut *tx)

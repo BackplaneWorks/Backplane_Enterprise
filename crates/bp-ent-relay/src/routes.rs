@@ -726,7 +726,7 @@ async fn update_vm(
 /// Every hub used to record an unsponsored free outage on disconnect. That
 /// alone does not enroll a hub in credit billing. Keep both reaper queries in
 /// lifecycle.rs in sync, including released reservations and paid history.
-async fn is_credit_metered(
+pub(crate) async fn is_credit_metered(
     tx: &mut bp_ent_core::Tx,
     tenant_id: TenantId,
     vm_id: Uuid,

@@ -369,6 +369,22 @@ pub struct DeliveryView {
     pub created_at: String,
 }
 
+/// One quarantined inbound message, as an admin or auditor reads it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeMessageView {
+    pub id: Uuid,
+    pub bridge_id: Uuid,
+    pub external_actor: String,
+    pub channel_ref: String,
+    pub event_type: String,
+    pub trust_level: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_request_id: Option<Uuid>,
+    pub text: String,
+    pub created_at: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UntrustedExternalMessage {

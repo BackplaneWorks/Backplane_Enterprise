@@ -481,6 +481,26 @@ async fn an_always_on_vm_whose_machine_vanished_is_started_again_only_when_asked
     assert_eq!(starts(quiet).await, 1);
     assert_eq!(starts(manual).await, 0);
     assert_eq!(vm_state(&tdb, manual).await, "stopped");
+    // A vanished credit session needs a fresh user-authorized reservation.
+    let credit_vm = add("stopped", true).await;
+    let ledger = bp_ent_relay::WorkspaceCreditLedger::new(job.db.clone());
+    ledger.upsert_credit_account(co, admin.user_id.0, 3_000_000, None, 0).await.unwrap();
+    let wake = ledger.wake_reserve_generation(co, credit_vm, 1, admin.user_id.0, 1_000_000).await.unwrap();
+    vanish(credit_vm).await;
+    let before = sink.records.lock().await.len();
+    let report = reconcile_once(&job).await.unwrap();
+    assert_eq!((report.vanished_settled, report.always_on_restarted), (1, 0));
+    assert_eq!(starts(credit_vm).await, 0);
+    assert_eq!(sink.records.lock().await.len(), before);
+    assert_eq!(ledger.get_credit_account(co, admin.user_id.0).await.unwrap().reserved_microcredits, 0);
+
+    // A later intentional sleep must win over the old vanished audit event.
+    let next = ledger.wake_reserve_generation(co, credit_vm, wake.generation, admin.user_id.0, 1_000_000).await.unwrap();
+    ledger.release_generation_reservation(co, credit_vm, next.generation).await.unwrap().unwrap();
+    assert_eq!(reconcile_once(&job).await.unwrap().always_on_restarted, 0);
+    assert_eq!(starts(credit_vm).await, 0);
+    assert!(audits(credit_vm, "boat_vm.always_on_restart_attempted").await.is_empty());
+
     let uber = add("running", true).await;
     let plain = add("running", false).await;
     let stopping = add("stopping", true).await;

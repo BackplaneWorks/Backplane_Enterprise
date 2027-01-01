@@ -174,11 +174,11 @@ describe('credentials on a Cloud Hub', () => {
     const steps = [...document.querySelectorAll('pre.code')].map((el) => el.textContent ?? '');
     expect(steps).toHaveLength(2);
     const code = steps.join('\n');
-    expect(code).toContain('bp-ent-relay login --url ');
+    expect(code).toContain('backplane cloud login --url ');
     expect(code).toContain('--org aeroworks');
-    expect(code).toContain('bp-ent-relay connect --home <your Backplane home> --pair');
+    expect(code).toContain('backplane cloud connect --pair');
     expect(screen.getByText(/no VPN, no open ports/)).toBeInTheDocument();
-    expect(code).not.toMatch(/token|desktop-bridge|vm-id/);
+    expect(code).not.toMatch(/token|desktop-bridge|vm-id|bp-ent-relay/);
     expect(connectCommands('https://ent.example', 'acme').split('\n')).toHaveLength(2);
   });
 

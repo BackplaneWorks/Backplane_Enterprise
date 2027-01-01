@@ -221,7 +221,7 @@ See [§6](#6-encryption-at-rest-and-key-management) for the design.
 
 ### 3.7 Credential handoff to a remote VM, and the desktop sign-in
 
-A person signs their desktop in with `bp-ent-relay login` (PKCE loopback; the token goes only into `<home>/secrets/enterprise.json`, owner-only) and gives their remote VM credentials by *granting* it vault secrets. The VM fetches them over its own mTLS identity (`POST /v1/relay/vm/secrets`), and the same call hands it a push-only credential for phone alerts.
+A person signs their desktop in with `backplane cloud login` (PKCE loopback; the token goes only into `<home>/secrets/enterprise.json`, owner-only) and gives their remote VM credentials by *granting* it vault secrets. The VM fetches them over its own mTLS identity (`POST /v1/relay/vm/secrets`), and the same call hands it a push-only credential for phone alerts.
 
 | STRIDE | Threat | Control | Status |
 |--------|--------|---------|--------|
