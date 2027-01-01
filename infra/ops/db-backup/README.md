@@ -76,3 +76,7 @@ terminal; `age` asks for the passphrase without echo:
 
 `python3 test_db_backup.py` (alerts, refusals, pruning, escrow with a dummy key)
 and `../test-backup-restore.sh` (a full encrypted round trip).
+`test-object-restore.sh` backs up a scratch MinIO while it is being written to,
+restores it into a second one and compares files, metadata and the app's login.
+It needs the MinIO server and client binaries: `MINIO_BIN=... MC_BIN=...`,
+and Alpine's `BUSYBOX=...` where the local one has no `tar --exclude`.

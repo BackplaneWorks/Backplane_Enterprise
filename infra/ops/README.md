@@ -73,6 +73,14 @@ Watchdog settings go in `/etc/backplane/watchdog.env` (`READYZ_URL`,
 problem starts, every `ALERT_REPEAT_MIN` minutes while it lasts, and once on
 recovery.
 
+## Limits
+
+The object store is read while it serves, a moment after the database dump, so
+an archive is not one point in time. A file uploaded, replaced or deleted during
+those seconds may be missing, may be the older version, or may disagree with its
+database row; one replaced at the instant it is read could be unreadable. The
+retries cover only reads that fail. Files nobody is changing are not affected.
+
 ## Restoring for real
 
 1. `restore-verify.sh <archive> --keep` – checks it and leaves the decrypted
