@@ -1,0 +1,9 @@
+[Unit]
+Description=Copy and restore the newest Backplane Enterprise backup every 3 hours
+
+[Timer]
+OnCalendar=*-*-* 00/3:45:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

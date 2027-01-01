@@ -58,7 +58,8 @@ dc() {
   local args=(-f "$COMPOSE_FILE")
   [[ -n "$COMPOSE_PROJECT" ]] && args+=(-p "$COMPOSE_PROJECT")
   [[ -r "$ENV_FILE" ]] && args+=(--env-file "$ENV_FILE")
-  docker compose "${args[@]}" "$@"
+  # Compose parse errors can repeat values from the environment file.
+  docker compose "${args[@]}" "$@" 2>/dev/null || { log "compose $1 failed (diagnostics suppressed)"; return 1; }
 }
 
 # --- encryption choice -------------------------------------------------------
@@ -88,6 +89,7 @@ WORK="$(mktemp -d "$BACKUP_DIR/.work.XXXXXX")"
 OUT="$BACKUP_DIR/$NAME"
 cleanup() {
   rm -rf "$WORK"
+  rm -f "$BACKUP_DIR/.manifest.tmp"
   [[ -f "$OUT.partial" ]] && rm -f "$OUT.partial"
   return 0
 }
