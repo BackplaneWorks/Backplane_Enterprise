@@ -1511,10 +1511,10 @@ enum BotHomeBackend {
 }
 
 impl BotHomeBackend {
-    fn select(mode: Option<&str>, cloud: CloudVmBackend) -> anyhow::Result<Self> {
+    fn select(mode: Option<&str>, cloud_launches: bool) -> anyhow::Result<Self> {
         match mode.map(str::to_ascii_lowercase).as_deref() {
             None => Ok(Self::Unavailable),
-            Some("ec2") if cloud == CloudVmBackend::Ec2 => Ok(Self::Ec2),
+            Some("ec2") if cloud_launches => Ok(Self::Ec2),
             Some("ec2") => anyhow::bail!("BP_BOT_HOME_PROVISIONER=ec2 needs BP_VM_PROVISIONER=ec2"),
             Some("firecracker") => Ok(Self::Firecracker),
             Some(other) => anyhow::bail!("unknown BP_BOT_HOME_PROVISIONER {other:?} (expected ec2 or firecracker)"),
@@ -1554,9 +1554,21 @@ pub async fn tier_provisioner_from_env(
     db: Db,
     cipher: EnvelopeCipher,
 ) -> anyhow::Result<Arc<dyn VmProvisioner>> {
-    let bot_home_backend =
-        BotHomeBackend::select(env_any(&["BP_BOT_HOME_PROVISIONER"]).as_deref(), cloud_backend_from_env()?)?;
     let cloud_workspace = provisioner_from_env(db.clone(), cipher)?;
+    tier_provisioner_over(db, cloud_workspace).await
+}
+
+/// [`tier_provisioner_from_env`] over a given backend for cloud VMs: Bot Homes
+/// still come from `BP_BOT_HOME_PROVISIONER` alone, never from that backend
+/// unless the setting says so.
+pub async fn tier_provisioner_over(
+    db: Db,
+    cloud_workspace: Arc<dyn VmProvisioner>,
+) -> anyhow::Result<Arc<dyn VmProvisioner>> {
+    let bot_home_backend = BotHomeBackend::select(
+        env_any(&["BP_BOT_HOME_PROVISIONER"]).as_deref(),
+        cloud_workspace.launches_machines(),
+    )?;
     let bot_home: Arc<dyn VmProvisioner> = match bot_home_backend {
         BotHomeBackend::Unavailable => Arc::new(UnavailableProvisioner::bot_home()),
         BotHomeBackend::Ec2 => cloud_workspace.clone(),
@@ -1769,11 +1781,10 @@ mod tests {
 
     #[test]
     fn a_bot_home_needs_a_backend_named_for_it() {
-        use CloudVmBackend::*;
-        for cloud in [Ec2, Manual, Mock, Unavailable] {
-            assert_eq!(BotHomeBackend::select(None, cloud).unwrap(), BotHomeBackend::Unavailable);
-            assert_eq!(BotHomeBackend::select(Some("ec2"), cloud).is_ok(), cloud == Ec2);
-            assert!(BotHomeBackend::select(Some("mock"), cloud).is_err());
+        for cloud_launches in [true, false] {
+            assert_eq!(BotHomeBackend::select(None, cloud_launches).unwrap(), BotHomeBackend::Unavailable);
+            assert_eq!(BotHomeBackend::select(Some("ec2"), cloud_launches).is_ok(), cloud_launches);
+            assert!(BotHomeBackend::select(Some("mock"), cloud_launches).is_err());
         }
     }
     use crate::lifecycle::VmArch;

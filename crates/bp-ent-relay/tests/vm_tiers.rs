@@ -7,6 +7,7 @@ use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use bp_ent_core::testkit::{TestDb, TEST_ORIGIN};
 use bp_ent_core::{AuthKind, Role};
+use bp_ent_relay::lifecycle::VmTier;
 use bp_ent_relay::{client_router_with_state, migrator, BoatCa, LocalMockProvisioner, RelayState};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -177,19 +178,29 @@ async fn create_vm_supports_bot_home_tier_rules_and_desktop_sets_desktop_tier() 
 }
 
 /// With nothing configured to run Bot Homes, one can be neither created nor
-/// woken, and the refusal leaves no row, no state change and no audit entry.
+/// woken. The refusal leaves no row, no state change and no audit entry, and
+/// the mock behind cloud VMs is never asked to stand in.
 #[tokio::test]
 async fn a_bot_home_without_machines_behind_it_is_refused() {
     let Some(db) = TestDb::new([migrator()]).await else {
         return;
     };
+    for name in ["BP_BOT_HOME_PROVISIONER", "BP_SCHEDULER_DATABASE_URL"] {
+        assert!(std::env::var_os(name).is_none(), "{name} must be unset: this tests a server without Bot Home machines");
+    }
     let ctx = db.app_ctx();
+    // What the server itself builds from these settings refuses as well.
+    let server = bp_ent_relay::ec2_provisioner::tier_provisioner_from_env(ctx.db.clone(), ctx.cipher.clone())
+        .await
+        .unwrap();
+    assert!(server.refusal(VmTier::BotHome).is_some());
+
     let ca = BoatCa::generate_ephemeral("Test Tier CA").unwrap();
     let mut state = RelayState::with_ca(ctx.clone(), std::sync::Arc::new(ca));
-    state.provisioner =
-        bp_ent_relay::ec2_provisioner::tier_provisioner_from_env(ctx.db.clone(), ctx.cipher.clone())
-            .await
-            .unwrap();
+    let mock = std::sync::Arc::new(LocalMockProvisioner::default());
+    state.provisioner = bp_ent_relay::ec2_provisioner::tier_provisioner_over(ctx.db.clone(), mock.clone())
+        .await
+        .unwrap();
     let app = client_router_with_state(state);
     let tenant = db.tenant("no-machines").await;
     let admin = db.user(tenant, Role::OrgAdmin).await;
@@ -247,6 +258,16 @@ async fn a_bot_home_without_machines_behind_it_is_refused() {
         .unwrap();
         assert_eq!((vm_state.as_str(), audited), (recorded, 0));
     }
+
+    assert!(mock.actions.lock().await.is_empty(), "no Bot Home may reach the mock");
+
+    // The control: a cloud VM on the same server does reach it.
+    let (st, body) = call_session(&app, Method::POST, "/v1/vms", &cookie, Some(json!({ "name": "workspace" }))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let workspace: uuid::Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let (st, body) = call_session(&app, Method::POST, &format!("/v1/vms/{workspace}/wake"), &cookie, None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(*mock.actions.lock().await, vec![(tenant, workspace, "start")]);
 
     db.cleanup().await;
 }
