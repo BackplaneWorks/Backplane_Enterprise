@@ -517,6 +517,21 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
                 Ok(())
             }
         });
+        // Backups of a hub its person deleted, or of a closed workspace, are marked
+        // here and deleted by a role of their own (docs/HUB_DISK_BACKUP.md).
+        if let Some(sweep) = bp_ent_relay::hub_snapshots::RetireSweep::from_env(state.ctx.db.clone(), state.provisioner.clone())? {
+            let sweep = std::sync::Arc::new(sweep);
+            bp_ent_api::jobs::spawn_every("hub-snapshot-retire", Duration::from_secs(3600), move || {
+                let s = sweep.clone();
+                async move {
+                    let n = s.run_once().await.map_err(|e| e.to_string())?;
+                    if n > 0 {
+                        tracing::info!(snapshots = n, "marked the backups of deleted hubs for deletion");
+                    }
+                    Ok(())
+                }
+            });
+        }
         m.routers.push(client_relay_router);
     }
 

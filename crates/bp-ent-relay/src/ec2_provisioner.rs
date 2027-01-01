@@ -34,9 +34,14 @@ const CLOUD_INIT_TMPL: &str = include_str!("../../../infra/boat/cloud-init/user-
 const ENROLL_TOKEN_TTL_SECS: i64 = 15 * 60;
 const EC2_API_VERSION: &str = "2016-11-15";
 
-const TAG_MANAGED: &str = "backplane:managed";
-const TAG_TENANT: &str = "backplane:tenant_id";
-const TAG_VM: &str = "backplane:vm_id";
+pub(crate) const TAG_MANAGED: &str = "backplane:managed";
+pub(crate) const TAG_TENANT: &str = "backplane:tenant_id";
+pub(crate) const TAG_VM: &str = "backplane:vm_id";
+/// On a disk: the snapshot schedule takes every volume that carries it.
+pub(crate) const TAG_BACKUP: &str = "backplane:backup";
+/// On a disk: `boat_vms.assignment_gen` when it was launched, so a backup of one
+/// person's home is not restored for the next person the hub was given to.
+pub(crate) const TAG_ASSIGNMENT: &str = "backplane:assignment_gen";
 
 /// Configuration for [`Ec2VmProvisioner`].
 #[derive(Clone, Debug)]
@@ -336,6 +341,25 @@ pub fn render_vm_cloud_init_named(
     enrollment_token: &str,
     vm_name: &str,
 ) -> Result<String> {
+    render_cloud_init(cfg, tenant_id, vm_id, enrollment_token, vm_name, false)
+}
+
+/// On the first boot of a restored disk, before the network is up and so before
+/// bp-vm-cert-ensure.service: that unit would renew with the old machine's
+/// certificate while cloud-init enrolls anew, both writing the same key and
+/// certificate. Without the old certificate it does not run. Once per instance,
+/// and never on a machine that is only started again: nothing would enroll it.
+const RESTORED_BOOTCMD: &str =
+    "bootcmd:\n  - [cloud-init-per, instance, bp-drop-old-cert, rm, -f, /etc/backplane-boat/certs/device.crt, /etc/backplane-boat/certs/device.key]\n";
+
+fn render_cloud_init(
+    cfg: &Ec2Config,
+    tenant_id: TenantId,
+    vm_id: Uuid,
+    enrollment_token: &str,
+    vm_name: &str,
+    restored: bool,
+) -> Result<String> {
     cfg.validate().map_err(|e| Error::invalid(e.to_string()))?;
     check_env_token_safe("enrollment_token", enrollment_token)?;
     let rendered = CLOUD_INIT_TMPL
@@ -345,6 +369,7 @@ pub fn render_vm_cloud_init_named(
         .replace("${tenant_id}", &tenant_id.to_string())
         .replace("${vm_id}", &vm_id.to_string())
         .replace("${hostname}", &vm_hostname(vm_name, vm_id))
+        .replace("${restored_bootcmd}\n", if restored { RESTORED_BOOTCMD } else { "" })
         .replace("${enrollment_token}", enrollment_token);
     if rendered.contains("${") {
         return Err(Error::internal(anyhow::anyhow!(
@@ -634,21 +659,21 @@ impl Ec2Transport for HttpsEc2Transport {
 }
 
 #[derive(Debug, Clone)]
-struct Ec2InstanceInfo {
+pub(crate) struct Ec2InstanceInfo {
     instance_id: String,
     state: String,
-    tenant_id: Option<TenantId>,
-    vm_id: Option<Uuid>,
+    pub(crate) tenant_id: Option<TenantId>,
+    pub(crate) vm_id: Option<Uuid>,
 }
 
-fn child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Option<&'a str> {
+pub(crate) fn child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Option<&'a str> {
     node.children()
         .find(|n| n.is_element() && n.tag_name().name() == tag)
         .and_then(|n| n.text())
         .map(str::trim)
 }
 
-fn parse_ec2_error(xml: &str) -> Option<String> {
+pub(crate) fn parse_ec2_error(xml: &str) -> Option<String> {
     let doc = roxmltree::Document::parse(xml).ok()?;
     let err = doc
         .descendants()
@@ -674,7 +699,7 @@ fn ec2_error_code(e: &Error) -> Option<String> {
     (!code.is_empty() && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') && !code.starts_with("HTTP")).then(|| code.to_string())
 }
 
-fn parse_describe_instances(xml: &str) -> Result<(Vec<Ec2InstanceInfo>, Option<String>)> {
+pub(crate) fn parse_describe_instances(xml: &str) -> Result<(Vec<Ec2InstanceInfo>, Option<String>)> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|e| Error::upstream(anyhow::anyhow!("invalid EC2 XML response: {e}")))?;
     let root = doc.root_element();
@@ -768,6 +793,14 @@ fn parse_run_instances_id(xml: &str) -> Result<String> {
     Ok(inst_id.to_string())
 }
 
+/// What a hub is launched from.
+struct LaunchImage {
+    id: String,
+    /// `boat_vms.assignment_gen`, for the new disk's tag.
+    assignment: i64,
+    restored: bool,
+}
+
 struct PersistedAttempt {
     client_token: Uuid,
     enrollment_token_enc: Vec<u8>,
@@ -787,6 +820,7 @@ pub struct Ec2VmProvisioner {
     cfg: Ec2Config,
     transport: Arc<dyn Ec2Transport>,
     enforce_zero_iam: bool,
+    disk_backups: bool,
 }
 
 impl Ec2VmProvisioner {
@@ -800,6 +834,7 @@ impl Ec2VmProvisioner {
             cfg,
             transport,
             enforce_zero_iam: true,
+            disk_backups: crate::hub_snapshots::enabled_from_env(),
         })
     }
 
@@ -816,7 +851,16 @@ impl Ec2VmProvisioner {
             cfg,
             transport,
             enforce_zero_iam: false,
+            disk_backups: crate::hub_snapshots::enabled_from_env(),
         })
+    }
+
+    /// Whether the disks of this server's hubs are backed up (`BP_VM_DISK_BACKUPS`):
+    /// each new disk is tagged for the snapshot schedule, a lost hub is launched
+    /// from its restore image, and never silently launched empty.
+    pub fn with_disk_backups(mut self, on: bool) -> Self {
+        self.disk_backups = on;
+        self
     }
 
     /// Construct a hardened Tier 2 Cloud Workspace `Ec2VmProvisioner` with a custom
@@ -835,6 +879,7 @@ impl Ec2VmProvisioner {
             cfg,
             transport,
             enforce_zero_iam: true,
+            disk_backups: crate::hub_snapshots::enabled_from_env(),
         })
     }
 
@@ -1063,7 +1108,24 @@ impl Ec2VmProvisioner {
         .bind(instance_id)
         .execute(&mut *tx)
         .await?;
+        Self::note_disk(&mut tx, tenant_id, vm_id).await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// The hub has a machine, and so a disk. A restore that led to it is done: a
+    /// later launch must not go back to that image. Never touches `boat_vms`,
+    /// whose row the caller of `start_vm` holds locked in another transaction.
+    async fn note_disk(tx: &mut sqlx::PgConnection, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO boat_vm_disks (tenant_id, vm_id, launched_at) VALUES ($1, $2, now()) \
+             ON CONFLICT (tenant_id, vm_id) DO UPDATE SET launched_at = now(), restore_image_id = NULL \
+              WHERE boat_vm_disks.launched_at IS NULL OR boat_vm_disks.restore_image_id IS NOT NULL",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .execute(tx)
+        .await?;
         Ok(())
     }
 
@@ -1251,17 +1313,81 @@ impl Ec2VmProvisioner {
         }
     }
 
+    /// The image to launch a hub from: the standard one, or the operator's restore
+    /// image. A hub that already had a machine is never given an empty disk: its
+    /// person would find their home gone and the hub "running".
+    /// With it, the assignment number the new disk is launched under.
+    async fn launch_image(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<LaunchImage> {
+        let standard = |assignment| LaunchImage { id: self.cfg.ami_id.clone(), assignment, restored: false };
+        if !self.disk_backups {
+            return Ok(standard(0));
+        }
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+        // Hubs from before boat_vm_disks: a certificate is issued only to a machine
+        // that booted and enrolled.
+        let row: Option<(Option<String>, i64, bool)> = sqlx::query_as(
+            "SELECT d.restore_image_id, v.assignment_gen, \
+                    d.launched_at IS NOT NULL OR EXISTS (SELECT 1 FROM boat_device_certs c WHERE c.tenant_id = v.tenant_id AND c.vm_id = v.id) \
+               FROM boat_vms v LEFT JOIN boat_vm_disks d ON d.tenant_id = v.tenant_id AND d.vm_id = v.id \
+              WHERE v.tenant_id = $1 AND v.id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let (restore, assignment, had_machine) = row.ok_or(Error::NotFound)?;
+        match restore {
+            Some(image) => {
+                check_aws_id("restore_image_id", &image, "ami-").map_err(|e| Error::invalid(e.to_string()))?;
+                self.check_restore_image(tenant_id, vm_id, assignment, &image).await?;
+                tracing::warn!(%tenant_id, %vm_id, %image, "launching a Cloud Hub from its restore image");
+                Ok(LaunchImage { id: image, assignment, restored: true })
+            }
+            None if had_machine => Err(Error::conflict(
+                "the machine of this Cloud Hub is gone; it has to be restored from its backup before it can start",
+            )),
+            None => Ok(standard(assignment)),
+        }
+    }
+
+    /// A restore image holds one person's home. It may become the disk of that
+    /// hub, for the same person, and of no other, whatever the row says.
+    async fn check_restore_image(&self, tenant_id: TenantId, vm_id: Uuid, assignment: i64, image: &str) -> Result<()> {
+        let xml = self
+            .transport
+            .call(vec![
+                ("Action".into(), "DescribeImages".into()),
+                ("Owner.1".into(), "self".into()),
+                ("ImageId.1".into(), image.to_string()),
+            ])
+            .await?;
+        let images = crate::hub_snapshots::parse_tagged_items(&xml, "imagesSet", "imageId")?;
+        let ours = images.iter().any(|i| {
+            i.id == image
+                && i.tags.get(TAG_TENANT).is_some_and(|t| *t == tenant_id.to_string())
+                && i.tags.get(TAG_VM).is_some_and(|v| *v == vm_id.to_string())
+                && i.tags.get(TAG_ASSIGNMENT).is_some_and(|g| *g == assignment.to_string())
+        });
+        if !ours {
+            tracing::error!(%tenant_id, %vm_id, %image, "restore image is not tagged for this hub; refusing to launch it");
+            return Err(Error::conflict("the restore image does not belong to this Cloud Hub and the person it is assigned to"));
+        }
+        Ok(())
+    }
+
     async fn launch_instance(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+        let image = self.launch_image(tenant_id, vm_id).await?;
         let (client_token, token) = self.get_or_prepare_launch(tenant_id, vm_id).await?;
         let name = self.vm_name(tenant_id, vm_id).await?;
-        let user_data = render_vm_cloud_init_named(&self.cfg, tenant_id, vm_id, token.expose(), &name)?;
+        let user_data = render_cloud_init(&self.cfg, tenant_id, vm_id, token.expose(), &name, image.restored)?;
         drop(token);
         let user_data_b64 = B64.encode(user_data.as_bytes());
         drop(user_data);
 
         let mut params = vec![
             ("Action".into(), "RunInstances".into()),
-            ("ImageId".into(), self.cfg.ami_id.clone()),
+            ("ImageId".into(), image.id),
             ("InstanceType".into(), self.cfg.instance_type.clone()),
             ("MinCount".into(), "1".into()),
             ("MaxCount".into(), "1".into()),
@@ -1294,6 +1420,22 @@ impl Ec2VmProvisioner {
             ("TagSpecification.1.Tag.4.Key".into(), TAG_VM.into()),
             ("TagSpecification.1.Tag.4.Value".into(), vm_id.to_string()),
         ];
+
+        if self.disk_backups {
+            // Copied by the schedule onto each snapshot: whose home it is.
+            params.push(("TagSpecification.2.ResourceType".into(), "volume".into()));
+            let tags = [
+                (TAG_MANAGED, "true".to_string()),
+                (TAG_TENANT, tenant_id.to_string()),
+                (TAG_VM, vm_id.to_string()),
+                (TAG_BACKUP, "hub".to_string()),
+                (TAG_ASSIGNMENT, image.assignment.to_string()),
+            ];
+            for (i, (k, v)) in tags.into_iter().enumerate() {
+                params.push((format!("TagSpecification.2.Tag.{}.Key", i + 1), k.into()));
+                params.push((format!("TagSpecification.2.Tag.{}.Value", i + 1), v));
+            }
+        }
 
         if let Some(profile) = &self.cfg.instance_profile {
             if self.enforce_zero_iam {
@@ -1351,6 +1493,10 @@ impl VmProvisioner for Ec2VmProvisioner {
     async fn start_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
         let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
         if !existing.is_empty() {
+            // Also after a launch whose reply was lost: the disk is there.
+            let mut tx = self.db.tenant_tx(tenant_id).await?;
+            Self::note_disk(&mut tx, tenant_id, vm_id).await?;
+            tx.commit().await?;
             self.clear_pending_launch(tenant_id, vm_id).await;
             if existing
                 .iter()
@@ -1850,6 +1996,7 @@ mod tests {
             "BP_VM_INSTANCE_PROFILE",
             "BP_VM_VOLUME_GB",
             "BP_VM_ASSIGN_PUBLIC_IP",
+            "BP_VM_DISK_BACKUPS",
             "BP_VM_KICAD_VERSION",
             "BP_VM_WORKSPACE_S3_BUCKET",
             "BP_VM_WORKSPACE_S3_REGION",
@@ -1857,6 +2004,8 @@ mod tests {
             assert!(compose.contains(&format!("\n      {name}: ${{{name}:-}}\n")), "docker-compose.yml lacks {name}");
             assert!(helm.contains(&format!("\n  {name}: {{{{ .Values.vm.")), "configmap.yaml lacks {name}");
         }
+        assert!(compose.contains("\n      BP_VM_ALWAYS_ON_RESTART: ${BP_VM_ALWAYS_ON_RESTART:-0}\n"));
+        assert!(helm.contains("\n  BP_VM_ALWAYS_ON_RESTART: {{ .Values.vm.alwaysOnRestart | quote }}\n"));
     }
 
     #[test]

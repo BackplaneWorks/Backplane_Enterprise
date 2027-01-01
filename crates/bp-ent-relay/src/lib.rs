@@ -20,6 +20,7 @@ pub mod guard;
 pub mod lifecycle;
 pub mod login;
 pub mod hub_client;
+pub mod hub_snapshots;
 pub mod mtls_server;
 pub mod protocol;
 pub mod registry;

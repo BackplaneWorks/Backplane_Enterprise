@@ -36,6 +36,8 @@ data:
   BP_VM_INSTANCE_PROFILE: {{ .Values.vm.instanceProfile | quote }}
   BP_VM_VOLUME_GB: {{ .Values.vm.volumeGb | quote }}
   BP_VM_ASSIGN_PUBLIC_IP: {{ .Values.vm.assignPublicIp | quote }}
+  BP_VM_ALWAYS_ON_RESTART: {{ .Values.vm.alwaysOnRestart | quote }}
+  BP_VM_DISK_BACKUPS: {{ .Values.vm.diskBackups | quote }}
   BP_VM_KICAD_VERSION: {{ .Values.vm.kicadVersion | quote }}
   BP_VM_WORKSPACE_S3_BUCKET: {{ .Values.vm.workspaceS3Bucket | quote }}
   BP_VM_WORKSPACE_S3_REGION: {{ .Values.vm.workspaceS3Region | quote }}

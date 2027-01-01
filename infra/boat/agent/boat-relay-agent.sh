@@ -113,6 +113,8 @@ enroll_cert() {
   chmod 0644 "${CA_CERT}"
   chmod 0640 "${DEVICE_CERT}"
   chmod 0600 "${DEVICE_KEY}"
+  # The token is spent: a power cut now must not lose what it bought.
+  sync -f "${CERT_DIR}"
   if [[ -f "${ENROLL_ENV_FILE}" ]]; then
     rm -f "${ENROLL_ENV_FILE}" || true
   fi

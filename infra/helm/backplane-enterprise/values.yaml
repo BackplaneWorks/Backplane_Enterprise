@@ -65,6 +65,10 @@ vm:
   instanceProfile: ""
   volumeGb: ""
   assignPublicIp: ""
+  # "1" only after infra/ops/hub-snapshots/setup.sh has run (docs/HUB_DISK_BACKUP.md).
+  diskBackups: ""
+  # "1": start always-on cloud VMs again when they stop by themselves.
+  alwaysOnRestart: ""
   kicadVersion: ""
   workspaceS3Bucket: ""
   workspaceS3Region: ""
