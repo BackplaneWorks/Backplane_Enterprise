@@ -198,6 +198,15 @@ pub trait VmProvisioner: Send + Sync {
     async fn list_running_all(&self) -> Result<Option<Vec<(TenantId, Uuid)>>> {
         Ok(None)
     }
+    /// Resume only this machine, without falling back to a new launch.
+    async fn resume_vm(&self, _tenant: TenantId, _vm: Uuid, _instance: &str) -> Result<()> {
+        Err(Error::conflict("provider cannot resume an existing machine"))
+    }
+    /// What the provider holds for this VM right now, if it can tell: the
+    /// reconciler records it when a machine it expected to be running is not.
+    async fn describe_vm(&self, _tenant_id: TenantId, _vm_id: Uuid) -> Result<Option<VmSeen>> {
+        Ok(None)
+    }
     /// Whether starting a VM here launches its machine (and that machine
     /// enrolls itself). `false`: someone brings the machine and enrolls it
     /// with a token.
@@ -212,6 +221,14 @@ pub trait VmProvisioner: Send + Sync {
     fn kicad_version(&self) -> Option<String> {
         None
     }
+}
+
+/// A provider's machine for a VM, as seen at one moment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VmSeen {
+    pub instance_id: String,
+    /// The provider's own word for its state (EC2: `stopped`, `terminated`, ...).
+    pub state: String,
 }
 
 #[derive(Default)]
@@ -357,6 +374,14 @@ impl VmProvisioner for TierRouterProvisioner {
             .await?
             .start_vm(tenant_id, vm_id)
             .await
+    }
+
+    async fn describe_vm(&self, tenant: TenantId, vm: Uuid) -> Result<Option<VmSeen>> {
+        self.target(tenant, vm).await?.describe_vm(tenant, vm).await
+    }
+
+    async fn resume_vm(&self, tenant: TenantId, vm: Uuid, instance: &str) -> Result<()> {
+        self.target(tenant, vm).await?.resume_vm(tenant, vm, instance).await
     }
 
     async fn stop_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
