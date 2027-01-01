@@ -7,8 +7,11 @@ These replace GitHub-hosted runners. `ci.py` runs on one of our own machines. Fo
 | Job | Checks |
 | --- | --- |
 | `rust-supply-chain` | `cargo deny check`, `cargo audit` |
-| `rust-tests` | clippy, workspace tests and the security regression suite against PostgreSQL 16 |
-| `web` | `npm audit`, typecheck, unit and contract tests, production build, visual sweep in Chrome |
+| `rust-lint` | clippy, warnings denied |
+| `rust-tests` | workspace tests against PostgreSQL 16 |
+| `rust-security` | security regression suite, ignored tests included, against PostgreSQL 16 |
+| `web` | `npm audit`, typecheck, unit and contract tests, production build |
+| `web-visual` | visual sweep of the portal in Chrome |
 | `sbom` | CycloneDX files for the Rust crates and the portal |
 | `iac-and-secrets` | gitleaks, trivy on `infra/` |
 | `vm-image` | `packer validate` |

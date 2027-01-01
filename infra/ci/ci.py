@@ -26,8 +26,11 @@ STALE_PENDING = 3 * 3600
 # job: (machine size, most seconds the script may take). The VM outlives that by TTL_MARGIN at most.
 JOBS = {
     "rust-supply-chain": ("default", 1200),
+    "rust-lint": ("large", 1800),
     "rust-tests": ("xlarge", 3600),
+    "rust-security": ("large", 2400),
     "web": ("default", 1800),
+    "web-visual": ("default", 1800),
     "sbom": ("default", 1200),
     "iac-and-secrets": ("small", 900),
     "vm-image": ("small", 900),
