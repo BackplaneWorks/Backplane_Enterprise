@@ -1510,13 +1510,13 @@ impl CloudVmBackend {
     /// development server only. Anywhere else, asking for it stops the server
     /// at startup, and setting nothing means cloud VMs are refused.
     fn select(mode: Option<&str>, local_dev: bool) -> anyhow::Result<Self> {
-        match mode.map(str::to_ascii_lowercase).as_deref() {
+        match mode.filter(|m| !m.is_empty()).map(str::to_ascii_lowercase).as_deref() {
             Some("ec2") => Ok(Self::Ec2),
             Some("manual") => Ok(Self::Manual),
             Some("mock") if local_dev => Ok(Self::Mock),
             Some("mock") => anyhow::bail!(
                 "BP_VM_PROVISIONER=mock launches nothing and is only for local development \
-                 (BP_INSECURE_COOKIES=1); use ec2, or manual when people enroll their own machines"
+                 (BP_INSECURE_COOKIES=1 and an http BP_PUBLIC_ORIGIN); use ec2, or manual when people enroll their own machines"
             ),
             None if local_dev => Ok(Self::Mock),
             None => Ok(Self::Unavailable),
@@ -1537,7 +1537,7 @@ enum BotHomeBackend {
 
 impl BotHomeBackend {
     fn select(mode: Option<&str>, cloud_launches: bool) -> anyhow::Result<Self> {
-        match mode.map(str::to_ascii_lowercase).as_deref() {
+        match mode.filter(|m| !m.is_empty()).map(str::to_ascii_lowercase).as_deref() {
             None => Ok(Self::Unavailable),
             Some("ec2") if cloud_launches => Ok(Self::Ec2),
             Some("ec2") => anyhow::bail!("BP_BOT_HOME_PROVISIONER=ec2 needs BP_VM_PROVISIONER=ec2"),
@@ -1547,10 +1547,20 @@ impl BotHomeBackend {
     }
 }
 
+/// A local development server allows cookies over http and is itself served
+/// over http. The cookie flag alone is not enough: the Compose file turns it
+/// on by default, so a real https server may carry it too.
+fn is_local_dev(insecure_cookies: bool, public_origin: Option<&str>) -> bool {
+    insecure_cookies && public_origin.is_some_and(|o| o.to_ascii_lowercase().starts_with("http://"))
+}
+
 fn cloud_backend_from_env() -> anyhow::Result<CloudVmBackend> {
     CloudVmBackend::select(
         env_any(&["BP_VM_PROVISIONER", "BP_BOAT_PROVISIONER"]).as_deref(),
-        bp_ent_core::config::env_flag("BP_INSECURE_COOKIES"),
+        is_local_dev(
+            bp_ent_core::config::env_flag("BP_INSECURE_COOKIES"),
+            env_any(&["BP_PUBLIC_ORIGIN"]).as_deref(),
+        ),
     )
 }
 
@@ -1802,6 +1812,51 @@ mod tests {
         assert_eq!(pick(Some("manual"), false).unwrap(), Manual);
         assert_eq!(pick(None, true).unwrap(), Mock);
         assert!(pick(Some("ec3"), true).is_err());
+        // Compose and Helm pass an unset setting as an empty string.
+        assert_eq!(pick(Some(""), false).unwrap(), Unavailable);
+    }
+
+    #[test]
+    fn an_https_server_never_counts_as_local_development() {
+        assert!(is_local_dev(true, Some("http://localhost:8080")));
+        assert!(!is_local_dev(false, Some("http://localhost:8080")));
+        assert!(!is_local_dev(true, None));
+        for origin in ["https://enterprise.example.com", "HTTPS://enterprise.example.com"] {
+            let local = is_local_dev(true, Some(origin));
+            assert!(!local, "{origin}");
+            assert_eq!(CloudVmBackend::select(None, local).unwrap(), CloudVmBackend::Unavailable);
+            assert!(CloudVmBackend::select(Some("mock"), local).is_err());
+        }
+    }
+
+    /// A setting the deployment files do not pass on never reaches the server,
+    /// however carefully it is set.
+    #[test]
+    fn compose_and_helm_pass_on_the_machine_settings() {
+        let compose = include_str!("../../../infra/docker/docker-compose.yml");
+        let helm = include_str!("../../../infra/helm/backplane-enterprise/templates/configmap.yaml");
+        for name in [
+            "BP_VM_PROVISIONER",
+            "BP_BOT_HOME_PROVISIONER",
+            "BP_VM_AWS_REGION",
+            "BP_VM_AMI_ID",
+            "BP_VM_SUBNET_ID",
+            "BP_VM_SECURITY_GROUP_ID",
+            "BP_VM_RELAY_MTLS_URL",
+            "BP_VM_RELAY_API_URL",
+            "BP_VM_RELAY_MTLS_API_URL",
+            "BP_VM_ARCH",
+            "BP_VM_INSTANCE_TYPE",
+            "BP_VM_INSTANCE_PROFILE",
+            "BP_VM_VOLUME_GB",
+            "BP_VM_ASSIGN_PUBLIC_IP",
+            "BP_VM_KICAD_VERSION",
+            "BP_VM_WORKSPACE_S3_BUCKET",
+            "BP_VM_WORKSPACE_S3_REGION",
+        ] {
+            assert!(compose.contains(&format!("\n      {name}: ${{{name}:-}}\n")), "docker-compose.yml lacks {name}");
+            assert!(helm.contains(&format!("\n  {name}: {{{{ .Values.vm.")), "configmap.yaml lacks {name}");
+        }
     }
 
     #[test]
@@ -1809,6 +1864,7 @@ mod tests {
         for cloud_launches in [true, false] {
             assert_eq!(BotHomeBackend::select(None, cloud_launches).unwrap(), BotHomeBackend::Unavailable);
             assert_eq!(BotHomeBackend::select(Some("ec2"), cloud_launches).is_ok(), cloud_launches);
+            assert_eq!(BotHomeBackend::select(Some(""), cloud_launches).unwrap(), BotHomeBackend::Unavailable);
             assert!(BotHomeBackend::select(Some("mock"), cloud_launches).is_err());
         }
     }

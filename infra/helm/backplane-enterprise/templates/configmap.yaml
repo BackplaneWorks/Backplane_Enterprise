@@ -22,6 +22,23 @@ data:
   BP_RELAY_MTLS_ADDR: "0.0.0.0:{{ .Values.api.mtlsPort }}"
   BP_RELAY_MTLS_HOST: {{ .Values.relay.mtlsHost | quote }}
   BP_RELAY_IDLE_TIMEOUT_SECS: {{ .Values.relay.idleTimeoutSecs | quote }}
+  BP_VM_PROVISIONER: {{ .Values.vm.provisioner | quote }}
+  BP_BOT_HOME_PROVISIONER: {{ .Values.vm.botHomeProvisioner | quote }}
+  BP_VM_AWS_REGION: {{ .Values.vm.awsRegion | quote }}
+  BP_VM_AMI_ID: {{ .Values.vm.amiId | quote }}
+  BP_VM_SUBNET_ID: {{ .Values.vm.subnetId | quote }}
+  BP_VM_SECURITY_GROUP_ID: {{ .Values.vm.securityGroupId | quote }}
+  BP_VM_RELAY_MTLS_URL: {{ .Values.vm.relayMtlsUrl | quote }}
+  BP_VM_RELAY_API_URL: {{ .Values.vm.relayApiUrl | quote }}
+  BP_VM_RELAY_MTLS_API_URL: {{ .Values.vm.relayMtlsApiUrl | quote }}
+  BP_VM_ARCH: {{ .Values.vm.arch | quote }}
+  BP_VM_INSTANCE_TYPE: {{ .Values.vm.instanceType | quote }}
+  BP_VM_INSTANCE_PROFILE: {{ .Values.vm.instanceProfile | quote }}
+  BP_VM_VOLUME_GB: {{ .Values.vm.volumeGb | quote }}
+  BP_VM_ASSIGN_PUBLIC_IP: {{ .Values.vm.assignPublicIp | quote }}
+  BP_VM_KICAD_VERSION: {{ .Values.vm.kicadVersion | quote }}
+  BP_VM_WORKSPACE_S3_BUCKET: {{ .Values.vm.workspaceS3Bucket | quote }}
+  BP_VM_WORKSPACE_S3_REGION: {{ .Values.vm.workspaceS3Region | quote }}
   STRIPE_API_BASE: {{ .Values.billing.stripeApiBase | quote }}
   STRIPE_SEAT_PRICE_ID: {{ .Values.billing.stripeSeatPriceId | quote }}
   STRIPE_VM_PRICE_ID: {{ .Values.billing.stripeVmPriceId | quote }}
