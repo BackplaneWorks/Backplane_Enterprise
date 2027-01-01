@@ -89,6 +89,16 @@ async fn vm(db: &TestDb, tenant: TenantId) -> VerifiedBoatIdentity {
     VerifiedBoatIdentity { tenant_id: tenant, vm_id: id, serial_hex: serial, spiffe_uri: uri, not_before: now, not_after: now + Duration::from_secs(3600) }
 }
 
+/// Who the VM belongs to: the one person it may act for.
+async fn assign(db: &TestDb, hub: &VerifiedBoatIdentity, to: Option<&Principal>) {
+    sqlx::query("UPDATE boat_vms SET assigned_user_id = $2 WHERE id = $1")
+        .bind(hub.vm_id)
+        .bind(to.map(|p| p.user_id.0))
+        .execute(db.admin_pool())
+        .await
+        .unwrap();
+}
+
 async fn bot(db: &TestDb, tenant: TenantId, by: &Principal, handle: &str) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query(
@@ -273,13 +283,26 @@ async fn a_hub_leases_a_bot_acts_and_reports_the_outcome() {
     assert_eq!(s, StatusCode::CREATED);
     assert_eq!(vm_call(&mtls, Some(&hub_a), ACT, Some(&tok_a), act("a3", "design.write", "acme/secret", DIGEST)).await.1["reasonCode"], "bot.deny.grant_explicitly_denied");
 
-    // Acting for a person takes that person's permission too.
+    // A hub assigned to nobody acts for nobody, whoever it names.
     let mut for_reviewer = act("a4", "design.write", "acme/psu", DIGEST);
     for_reviewer["onBehalfOf"] = json!(reviewer.user_id.0);
+    let (s, r) = vm_call(&mtls, Some(&hub_a), ACT, Some(&tok_a), for_reviewer.clone()).await;
+    assert_eq!((s, r["decision"].as_str()), (StatusCode::FORBIDDEN, None), "{r}");
+    // Acting for the person it is assigned to takes that person's permission too.
+    assign(&db, &hub_a, Some(&reviewer)).await;
     assert_eq!(vm_call(&mtls, Some(&hub_a), ACT, Some(&tok_a), for_reviewer.clone()).await.1["reasonCode"], "bot.deny.human_lacks_permission");
-    for_reviewer["onBehalfOf"] = json!(outsider.user_id.0);
-    assert_eq!(vm_call(&mtls, Some(&hub_a), ACT, Some(&tok_a), for_reviewer.clone()).await.1["reasonCode"], "bot.deny.human_inactive");
+    // Naming nobody means the assigned person, never "no person to check".
+    assert_eq!(vm_call(&mtls, Some(&hub_a), ACT, Some(&tok_a), act("a4", "design.write", "acme/psu", DIGEST)).await.1["reasonCode"], "bot.deny.human_lacks_permission");
+    assign(&db, &hub_a, Some(&eng)).await;
+    for someone_else in [&reviewer, &outsider] {
+        for_reviewer["onBehalfOf"] = json!(someone_else.user_id.0);
+        let (s, r) = vm_call(&mtls, Some(&hub_a), ACT, Some(&tok_a), for_reviewer.clone()).await;
+        assert_eq!((s, r["decision"].as_str()), (StatusCode::FORBIDDEN, None), "{r}");
+    }
     for_reviewer["onBehalfOf"] = json!(eng.user_id.0);
+    sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1").bind(eng.user_id.0).execute(db.admin_pool()).await.unwrap();
+    assert_eq!(vm_call(&mtls, Some(&hub_a), ACT, Some(&tok_a), for_reviewer.clone()).await.1["reasonCode"], "bot.deny.human_inactive");
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1").bind(eng.user_id.0).execute(db.admin_pool()).await.unwrap();
     assert_eq!(vm_call(&mtls, Some(&hub_a), ACT, Some(&tok_a), for_reviewer.clone()).await.0, StatusCode::OK);
     // The engineer's effective permissions count, not the role's defaults: an
     // explicit deny on their account also stops the bot acting in their name.
@@ -289,6 +312,7 @@ async fn a_hub_leases_a_bot_acts_and_reports_the_outcome() {
     assert_eq!(vm_call(&mtls, Some(&hub_a), ACT, Some(&tok_a), for_reviewer.clone()).await.1["reasonCode"], "bot.deny.human_lacks_permission");
     sqlx::query("DELETE FROM user_permission_overrides WHERE user_id = $1").bind(eng.user_id.0).execute(db.admin_pool()).await.unwrap();
     assert_eq!(vm_call(&mtls, Some(&hub_a), ACT, Some(&tok_a), for_reviewer).await.0, StatusCode::OK);
+    assign(&db, &hub_a, None).await;
 
     // A revoked certificate, a stopped hub or a suspended org ends it mid-lease.
     // The stopped hub still proves who it is, so it is forbidden, not unauthorized.
@@ -413,18 +437,26 @@ async fn a_bot_wakes_a_workspace_only_on_the_acting_persons_credits() {
     };
     let denied = |rule: &str| (StatusCode::FORBIDDEN, rule.to_string());
 
-    // Ann has credits. The bot can spend them only while acting for Ann.
+    // Ann has credits. Only a hub of hers can spend them: not one that belongs
+    // to nobody, and not Bob's, whichever of the two it names.
     account(&ann, 100, Some(60), 10, 0).await;
-    assert_eq!(wake(Some(&ann), None, 20).await, denied("credits.sponsor_must_be_acting_human"));
-    assert_eq!(wake(Some(&ann), Some(&bob), 20).await, denied("credits.sponsor_must_be_acting_human"));
-    assert_eq!(wake(None, Some(&ann), 20).await, denied("credits.sponsor_must_be_acting_human"));
+    assert_eq!(wake(Some(&ann), Some(&ann), 20).await, denied(""));
+    assert_eq!(wake(None, None, 20).await, denied("credits.sponsor_must_be_acting_human"));
+    assign(&db, &hub, Some(&bob)).await;
+    assert_eq!(wake(Some(&ann), Some(&ann), 20).await, denied(""));
+    assert_eq!(wake(Some(&ann), None, 20).await, denied(""));
+    assert_eq!(wake(Some(&ann), Some(&bob), 20).await, denied(""));
+    assert_eq!(wake(None, Some(&ann), 20).await, denied(""));
+    assign(&db, &hub, Some(&ann)).await;
     // A wake with no reservation attached never falls through to a plain admit.
     let (s, r) = vm_call(&mtls, Some(&hub), ACT, Some(&tok), json!({ "actionId": "bare", "inputDigestHex": DIGEST, "capability": "workspace.wake", "resourceKind": "workspace", "resource": workspace.to_string(), "onBehalfOf": ann.user_id.0 })).await;
     assert_eq!((s, r["rule"].as_str()), (StatusCode::FORBIDDEN, Some("credits.reservation_required")));
     // A balance claimed on the wire is ignored: only the account row counts.
+    assign(&db, &hub, Some(&bob)).await;
     let (s, r) = vm_call(&mtls, Some(&hub), ACT, Some(&tok), json!({ "actionId": "forged", "inputDigestHex": DIGEST, "capability": "workspace.wake", "resourceKind": "workspace", "resource": workspace.to_string(), "onBehalfOf": bob.user_id.0,
         "workspaceWake": { "workspaceVmId": workspace, "reserveCredits": 20, "sponsorUserId": bob.user_id.0, "availableCredits": 9999, "spendCapCredits": 9999 } })).await;
     assert_eq!((s, r["rule"].as_str()), (StatusCode::FORBIDDEN, Some("credits.insufficient_balance")), "Bob has no account: {r}");
+    assign(&db, &hub, Some(&ann)).await;
 
     assert_eq!(wake(Some(&ann), Some(&ann), 20).await, (StatusCode::OK, "admitted".to_string()));
     assert_eq!(wake(Some(&ann), Some(&ann), 0).await, denied("credits.reservation_must_be_positive"));
