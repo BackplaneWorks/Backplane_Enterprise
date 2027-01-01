@@ -18,7 +18,8 @@ infra/ops/test-migration-release.sh "$PREVIOUS_BINARY" "$CANDIDATE_BINARY"
 The test starts its own socket-only cluster, migrates with the old binary,
 adds a tenant, restores a dump, runs the candidate twice and checks the
 ledger and grants RLS. It changes the tenant, restores again and verifies
-the old row, schema and binary. Compose operations are simulated here.
+the old row, schema and binary. It also checks that rollback disconnects a
+session in the target database while a session in another database survives. Compose operations are simulated here.
 
 ## Host rehearsal and cutover
 
@@ -30,7 +31,10 @@ cluster roles, credentials, infrastructure, or object storage in this release.
 Require a current independent backup and enough disk for a dump and a second
 database. Ensure the app, object store and database are healthy, and the old
 image is retained. The script requires Bash, flock, Python 3, Docker Compose
-with --wait support and the existing host configuration.
+with --wait support, PostgreSQL 13 or newer and the existing host configuration.
+Pause scheduled backups. Recovery forcibly disconnects clients in the target
+database and aborts their transactions. Resolve any prepared transactions
+or active logical replication slots before starting.
 
 This release refuses cloud VMs unless the server names what runs them. Before
 cutover, check that the app's environment sets `BP_VM_PROVISIONER` (`ec2`, or
@@ -82,7 +86,14 @@ export APP_TAG="$PREVIOUS"
 compose() { docker compose --env-file "$ENV_FILE" "$@"; }
 compose stop app
 (cd "$SAVE" && sha256sum -c checksum)
-compose exec -T postgres sh -ec 'pg_restore --exit-on-error --clean --if-exists --create -U "$POSTGRES_USER" -d postgres' < "$SAVE/before.dump"
+case "$ENVIRONMENT" in
+  staging) expected=backplane_enterprise_staging ;;
+  production) expected=backplane_enterprise ;;
+  *) exit 1 ;;
+esac
+test "$(compose exec -T postgres printenv POSTGRES_DB)" = "$expected"
+compose exec -T postgres sh -ec 'dropdb --force --if-exists -U "$POSTGRES_USER" "$POSTGRES_DB"'
+compose exec -T postgres sh -ec 'pg_restore --exit-on-error --create -U "$POSTGRES_USER" -d postgres' < "$SAVE/before.dump"
 cp "$SAVE/compose" docker-compose.yml
 if [ "$ENVIRONMENT" = staging ]; then printf '%s\n' "$PREVIOUS" > release; fi
 compose up -d --no-deps --pull never --wait --wait-timeout 150 app

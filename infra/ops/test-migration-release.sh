@@ -27,6 +27,19 @@ restore
 verify_upgrade
 [[ $(query "$db" "SELECT name FROM tenants WHERE slug='probe'") == Before ]]
 query "$db" "UPDATE tenants SET name='After' WHERE slug='probe'"
+# Hold one session in each database. Rollback must evict only the target.
+for database in "$db" postgres; do
+    PGAPPNAME=rollback_probe psql -X -U "$owner" -d "$database" -c 'SELECT pg_sleep(60)' >"$save/$database.log" 2>&1 &
+    if [[ $database == postgres ]]; then control=$!; else blocker=$!; fi
+done
+sessions() {
+    query postgres "SELECT count(*) FROM pg_stat_activity WHERE application_name='rollback_probe' AND datname='$1' AND state='active'"
+}
+for _ in {1..50}; do
+    if [[ $(sessions "$db") == 1 && $(sessions postgres) == 1 ]]; then break; fi
+    sleep 0.1
+done
+[[ $(sessions "$db") == 1 && $(sessions postgres) == 1 ]]
 # Simulate a failure after cutover, with real restore and stubbed Compose.
 (
     cd "$save"
@@ -38,6 +51,11 @@ query "$db" "UPDATE tenants SET name='After' WHERE slug='probe'"
     start_app() { [[ $tag == "$previous" && $(cat release) == "$previous" && $(cat docker-compose.yml) == old ]]; }
     recover
 )
+if wait "$blocker"; then echo "Target session survived rollback" >&2; exit 1; fi
+[[ $(sessions postgres) == 1 ]]
+kill "$control"
+wait "$control" || true
+echo "Only target database sessions were evicted."
 [[ $(query "$db" "SELECT name FROM tenants WHERE slug='probe'") == Before ]]
 "$before" migrate
 echo "Rollback restored data and schema. Previous release migrates cleanly."

@@ -28,8 +28,10 @@ backup() {
 
 restore() {
     (cd "$save" && sha256sum -c checksum)
-    # Recreate the database itself so even candidate-only objects disappear.
-    pg pg_restore --exit-on-error --clean --if-exists --create -U "$owner" -d postgres < "$save/before.dump"
+    # FORCE disconnects sessions under the database lock, avoiding a race
+    # between terminating a lingering client and dropping the database.
+    pg dropdb --force --if-exists -U "$owner" "$db"
+    pg pg_restore --exit-on-error --create -U "$owner" -d postgres < "$save/before.dump"
     ledger "$db" > "$save/restored"
     cmp "$save/versions" "$save/restored"
     [[ $(query "$db" "SELECT to_regclass('public.workspace_credit_grants') IS NULL") == t ]]
