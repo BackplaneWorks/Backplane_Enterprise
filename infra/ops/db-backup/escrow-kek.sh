@@ -17,18 +17,18 @@ usage() { sed -n '5,6s/^# *//p' "$0" >&2; exit 2; }
 die() { echo "escrow-kek: ERROR: $*" >&2; exit 1; }
 command -v age >/dev/null || die "age is not installed"
 
-# <id>:<base64 of 32 bytes>, exactly one of them.
-KEK_RE='[A-Za-z0-9_-]+:[A-Za-z0-9+/]{43}='
+# True for <id>:<canonical base64 of 32 bytes>. awk, so that the key is never in
+# a shell variable, where `bash -x` would print it.
+VALID='v ~ /^[A-Za-z0-9_-]+:[A-Za-z0-9+\/]+[AEIMQUYcgkosw048]=$/ && length(v) - index(v, ":") == 44'
 
 save() {
   local remote="$1" out="$2" env_file="${3:-/etc/backplane-enterprise.env}" read_kek
   [[ "$env_file" =~ ^[A-Za-z0-9/._-]+$ ]] || die "unexpected settings path"
   [[ ! -e "$out" && ! -L "$out" ]] || die "$out exists; choose another name"
-  # One read on the server, checked there: nothing is sent unless it is one valid key.
-  read_kek="v=\$(sudo sed -n 's/^BP_KEK=//p' $env_file) || exit 1
-    [ \"\$(printf '%s\\n' \"\$v\" | wc -l)\" -eq 1 ] || exit 1
-    printf '%s\\n' \"\$v\" | grep -Eqx '$KEK_RE' || exit 1
-    printf '%s' \"\$v\""
+  # One read on the server, checked there: nothing is sent unless the settings
+  # hold exactly one BP_KEK line and it is a valid key.
+  read_kek="sudo env LC_ALL=C awk '/^BP_KEK=/ { n++; v = substr(\$0, 8) }
+    END { if (n == 1 && $VALID) printf \"%s\", v; else exit 1 }' $env_file"
   PARTIAL="$(mktemp "$(dirname -- "$out")/.kek-escrow.XXXXXX")" || die "cannot write beside $out"
   trap 'rm -f -- "${PARTIAL:?}"' EXIT
   echo "Type a passphrase of six or more random words. Nobody can recover it for you." >&2
@@ -42,11 +42,13 @@ save() {
 }
 
 check() {
-  local file="$1" meta="$2" want key
+  local file="$1" meta="$2" want got
   want="$(jq -er '.env.BP_KEK | ltrimstr("sha256:")' "$meta" 2>/dev/null)" || die "no BP_KEK fingerprint in $meta"
   [[ "$want" =~ ^[0-9a-f]{16}$ ]] || die "no BP_KEK fingerprint in $meta"
-  if key="$(age --decrypt "$file")" && [[ "$key" =~ ^$KEK_RE$ ]] &&
-    [[ "$(printf '%s' "$key" | sha256sum | cut -c1-16)" == "$want" ]]; then
+  # The separator never occurs, so a stray newline stays in v and is refused.
+  if got="$(age --decrypt "$file" |
+    LC_ALL=C awk 'BEGIN { RS = "\001" } { n++; v = $0 } END { if (n == 1 && '"$VALID"') printf "%s", v; else exit 1 }' |
+    sha256sum | cut -c1-16)" && [[ "$got" == "$want" ]]; then
     echo "match"
   else
     echo "no match"

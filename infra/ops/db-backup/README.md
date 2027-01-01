@@ -51,7 +51,9 @@ a bucket the server's role may write to but not read, list or delete from; each
 archive is locked for 35 days and then expires; an e-mail goes out when nothing
 has arrived for 13 hours. An administrator creates the stack with
 `CAPABILITY_IAM`, confirms the e-mail subscription, installs AWS CLI v2 on the
-server and sets `BACKUP_S3_URI` from the stack's output. Before relying on it,
+server and sets `BACKUP_S3_URI` from the stack's output. The alarm
+sends nothing until that subscription is confirmed, fires once when the stack is
+new and empty, and can be an hour or so late. Before relying on it,
 check from the server that an upload works and that reading, listing and deleting
 are refused, and restore one archive fetched by the administrator.
 

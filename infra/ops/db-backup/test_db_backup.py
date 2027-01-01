@@ -179,7 +179,8 @@ class Escrow(Base):
 
     def test_anything_but_one_valid_key_saves_nothing(self):
         for why, text in {"missing": "OTHER=x\n", "empty": "BP_KEK=\n", "malformed": "BP_KEK=k1:short\n",
-                          "duplicate": f"BP_KEK={self.KEK}\nBP_KEK={self.KEK}\n", "no file": None}.items():
+                          "duplicate": f"BP_KEK={self.KEK}\nBP_KEK={self.KEK}\n",
+                          "empty duplicate": f"BP_KEK={self.KEK}\nBP_KEK=\n", "bad padding": f"BP_KEK={self.KEK[:-2]}B=\n", "no file": None}.items():
             with self.subTest(why):
                 self.settings.unlink(missing_ok=True)
                 if text is not None:
@@ -200,12 +201,21 @@ class Escrow(Base):
         self.assertEqual("mine\n", self.out.read_text())
         self.assertEqual([], list(self.dir.glob(".kek*")))
 
-    def test_an_escrowed_empty_value_never_matches(self):
-        empty = hashlib.sha256(b"").hexdigest()[:16]
-        self.meta.write_text(json.dumps({"env": {"BP_KEK": "sha256:" + empty}}))
-        script(self.bin / "age", "exit 0\n")  # opens, but holds nothing
-        code, text = self.terminal(["check", self.out, self.meta])
-        self.assertEqual((1, "no match"), (code, text.strip().splitlines()[-1]))
+    def test_an_escrowed_value_that_is_not_a_key_never_matches(self):
+        for why, held in {"empty": "", "newline": self.KEK + "\n", "bad padding": self.KEK[:-2] + "B=", "two": f"{self.KEK}\n{self.KEK}"}.items():
+            with self.subTest(why):
+                self.meta.write_text(json.dumps({"env": {"BP_KEK": "sha256:" + hashlib.sha256(held.encode()).hexdigest()[:16]}}))
+                (self.dir / "held").write_text(held)
+                script(self.bin / "age", f"cat {self.dir}/held\n")  # a file that opens to this
+                code, text = self.terminal(["check", self.out, self.meta])
+                self.assertEqual((1, "no match"), (code, text.strip().splitlines()[-1]))
+
+    def test_tracing_does_not_print_the_key(self):
+        self.env["SHELLOPTS"] = "xtrace"
+        self.assertNotIn(self.KEK, self.save()[1])
+        code, text = self.terminal(["check", self.out, self.meta], "correct horse")
+        self.assertEqual(0, code, text)
+        self.assertNotIn(self.KEK, text)
 
     def test_check_without_a_key_to_compare_never_matches(self):
         self.assertEqual(0, self.save()[0])
