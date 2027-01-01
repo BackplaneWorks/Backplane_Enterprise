@@ -20,6 +20,7 @@ elif a[0] == "new":
 elif a[0] == "delete": note("delete", a[-1])
 elif a[0] == "exec" and (m := re.search(r"jobs/([a-z-]+)[.]sh", a[-1])):
     note("job", m[1]); print("::step setup", flush=True)
+    if os.path.exists(R + "/loud"): print(("x" * 99 + "\\n") * 5000, flush=True)
     while os.path.exists(R + "/hold"): time.sleep(.05)
     f = R + "/exit-" + m[1]; print("::exit " + (open(f).read() if os.path.exists(f) else "0"), flush=True)
 ''')
@@ -54,7 +55,7 @@ def set_main(sha):
 
 class Case(unittest.TestCase):
     def setUp(self):
-        subprocess.run(["rm", "-rf", ROOT / "state", ROOT / "repo", ROOT / "hold", ROOT / "calls", *ROOT.glob("exit-*")], check=True)
+        subprocess.run(["rm", "-rf", ROOT / "state", ROOT / "repo", ROOT / "hold", ROOT / "loud", ROOT / "calls", *ROOT.glob("exit-*")], check=True)
         (ROOT / "repo").mkdir()
         (ROOT / "calls").touch()
         (ROOT / "left").write_text("300")
@@ -86,6 +87,10 @@ class Case(unittest.TestCase):
     def ran(self):
         return sorted(c[0] for c in self.calls("job"))
 
+    def green_main(self):
+        self.assertTrue(self.go(self.main, narrow=False))
+        (ROOT / "calls").write_text("")
+
     def go(self, sha, **kw):
         return ci.run(ci.MIRROR, sha, list(ci.JOBS), True, narrow=kw.pop("narrow", True), **kw)
 
@@ -113,14 +118,78 @@ class Reach(Case):
         self.assertEqual(self.reach({"docs/a.md": "b", "unknown": "b"}), everything)
         self.assertEqual(self.reach({"web/src/a.ts": None, "docs/a.ts": "a"}), always | {"web", "web-visual", "release-image"})  # moved away
 
+    def test_renamed_and_deleted_files_count_where_they_were(self):
+        always = {"iac-and-secrets"}
+        source = (ROOT / "repo/crates/a/src/lib.rs").read_text()
+        self.assertEqual(self.reach({"crates/a/src/lib.rs": None, "docs/lib.rs": source}), always | set(ci.RUST))
+        self.assertEqual(self.reach({"docs/a.md": None, "crates/a/src/a.md": "a"}), always | set(ci.RUST))
+        self.assertEqual(self.reach({"Cargo.lock": None}), set(ci.JOBS))
+        self.assertEqual(self.reach({"infra/helm/x/map.yaml": None}), always | set(ci.RUST))  # still named by the Rust code
+        self.assertEqual(self.reach({"infra/helm/x/map.yaml": None, "infra/helm/x/map2.yaml": "a", "crates/a/src/lib.rs": source.replace("map.", "map2.")}), always | set(ci.RUST))
+
+    def test_everything_runs_when_the_rust_code_cannot_be_searched(self):
+        sha, real = commit(self.main, {"docs/a.md": "b"}), ci.sh
+        ci.sh = lambda *a, **k: subprocess.CompletedProcess(a, 128, "", "fatal") if a[:2] == ("git", "grep") else real(*a, **k)
+        try:
+            self.assertEqual(ci.affected(ci.MIRROR, sha, self.main), set(ci.JOBS))
+        finally:
+            ci.sh = real
+
     def test_skipped_jobs_say_so_and_start_nothing(self):
+        self.green_main()
         sha = commit(self.main, {"docs/a.md": "b"})
         self.assertTrue(self.go(sha))
         self.assertEqual(self.ran(), ["iac-and-secrets"])
         self.assertEqual(set(self.posted[sha]), set(ci.JOBS))  # every name is green
         state, text = self.posted[sha]["rust-tests"]
         self.assertEqual(state, "success")
-        self.assertRegex(text, rf"^skipped: .* on main {self.main[:8]}$")
+        self.assertRegex(text, rf"^skipped: .* last passed in run \S+-{self.main[:10]}, on main {self.main[:8]}$")
+
+    def test_skips_only_what_is_green_on_main(self):
+        sha = commit(self.main, {"docs/a.md": "b"})
+        self.assertTrue(self.go(sha))  # nothing known about main
+        self.assertEqual(self.ran(), sorted(ci.JOBS))
+        for state in ("failure", "error", "pending", None):
+            with self.subTest(state):
+                self.setUp()
+                self.green_main()
+                if state:
+                    self.posted[self.main]["web"] = (state, "x")
+                else:
+                    del self.posted[self.main]["web"]
+                self.assertTrue(self.go(commit(self.main, {"docs/a.md": "b"})))
+                self.assertEqual(self.ran(), ["iac-and-secrets", "web"])
+
+    def test_a_green_status_on_main_without_a_known_pass_does_not_count(self):
+        self.posted[self.main] = {j: ("success", "skipped: x") for j in ci.JOBS}
+        self.assertTrue(self.go(commit(self.main, {"docs/a.md": "b"})))
+        self.assertEqual(self.ran(), sorted(ci.JOBS))
+
+    def test_skips_lead_back_to_the_real_pass_through_merges(self):
+        self.green_main()
+        first, main = self.main, self.main
+        for n in range(3):
+            sha = commit(main, {"docs/a.md": f"change {n}"})
+            self.assertTrue(self.go(sha))
+            self.assertRegex(self.posted[sha]["rust-tests"][1], rf"^skipped: .* in run \S+-{first[:10]}, on main {main[:8]}$")
+            main = merge(main, sha)
+            set_main(main)
+            self.assertTrue(self.go(main))
+            self.assertRegex(self.posted[main]["rust-tests"][1], rf"^skipped: .* in run \S+-{first[:10]}, on main {main[:8]}$")
+        self.assertEqual(self.ran(), ["iac-and-secrets"] * 3)
+
+    def test_a_failure_on_main_is_not_hidden_by_merging_an_older_skip(self):
+        self.green_main()
+        sha = commit(self.main, {"docs/a.md": "b"})
+        self.assertTrue(self.go(sha))
+        (ROOT / "exit-web").write_text("1")
+        self.assertFalse(self.go(self.main, narrow=False))  # the nightly run
+        (ROOT / "calls").write_text("")
+        merged = merge(self.main, sha)
+        set_main(merged)
+        self.assertFalse(self.go(merged))
+        self.assertEqual(self.ran(), ["web"])
+        self.assertEqual(self.posted[merged]["web"][0], "failure")
 
     def test_nightly_and_a_named_job_skip_nothing(self):
         sha = commit(self.main, {"docs/a.md": "b"})
@@ -169,6 +238,7 @@ class Machines(Case):
 
 class SameFiles(Case):
     def test_main_takes_the_results_of_the_merged_pull_request(self):
+        self.green_main()
         sha = commit(self.main, {"web/src/a.ts": "b"})
         self.assertTrue(self.go(sha))
         n = len(self.calls("new"))
@@ -181,6 +251,7 @@ class SameFiles(Case):
         self.assertRegex(self.posted[merged]["rust-tests"][1], "^skipped")
 
     def test_not_copied(self):
+        self.green_main()
         (ROOT / "exit-web").write_text("1")
         sha = commit(self.main, {"web/src/a.ts": "b"})
         self.assertFalse(self.go(sha))
@@ -197,13 +268,14 @@ class SameFiles(Case):
         (ROOT / "calls").write_text("")
         self.go(other)
         self.assertEqual(self.ran(), sorted(ci.JOBS))
-        for f in (ci.STATE / "passed").glob("*"):  # too old
+        for f in (ci.STATE / "results").glob("*"):  # too old
             f.write_text(json.dumps({j: {**k, "at": k["at"] - 25 * 3600} for j, k in json.loads(f.read_text()).items()}))
         (ROOT / "calls").write_text("")
         self.go(other)
         self.assertEqual(self.ran(), sorted(ci.JOBS))
 
     def test_a_skip_is_not_reused_against_another_main(self):
+        self.green_main()
         sha = commit(self.main, {"web/src/a.ts": "b"})
         self.assertTrue(self.go(sha))  # rust skipped for these files
         other = commit(self.main, {"web/src/a.ts": "b", "crates/a/src/lib.rs": "changed"})
@@ -227,9 +299,35 @@ class Cancel(Case):
         self.assertEqual(result, [None])
         self.assertEqual({(s, x.startswith(ci.REPLACED)) for s, x in self.posted[self.main].values()}, {("pending", True)})
         self.assertNotIn("success", [h[2] for h in self.history])
-        self.assertEqual(ci.known_results(git("rev-parse", self.main + "^{tree}")), {})
+        self.assertEqual(ci.results_for(git("rev-parse", self.main + "^{tree}")), {})
         self.assertEqual(sorted(b for b, _ in self.calls("new")), sorted(b for b, in self.calls("delete")))
         self.assertIn('"event": "cancel"', (ci.STATE / "machines.jsonl").read_text())
+
+    def test_a_job_that_prints_more_than_a_pipe_holds(self):
+        (ROOT / "loud").touch()
+        ctl, result = ci.Control(), []
+        t = threading.Thread(target=lambda: result.append(ci.run(ci.MIRROR, self.main, ["web"], True, ctl)))
+        t.start()
+        try:
+            self.wait(lambda: result, "finished: the output is not read")
+        finally:
+            ctl.cancel()
+            t.join()
+        self.assertEqual(result, [True])
+        self.assertEqual(self.ran(), ["web"])
+
+    def test_a_push_between_two_jobs_on_the_shared_machine(self):
+        ctl, result, real = ci.Control(), [], ci.status
+        def cancel_after_the_first(sha, job, state, text, report):
+            real(sha, job, state, text, report)
+            if job == ci.SHARED[0] and state == "success":
+                ctl.cancel()
+        ci.status = cancel_after_the_first
+        result = ci.run(ci.MIRROR, self.main, list(ci.SHARED), True, ctl)
+        self.assertIsNone(result)
+        self.assertEqual(self.ran(), [ci.SHARED[0]])  # the next one never starts
+        self.assertEqual({j: s for j, (s, _) in self.posted[self.main].items()}, {**dict.fromkeys(ci.SHARED, "pending"), ci.SHARED[0]: "success"})
+        self.assertEqual(len(self.calls("new")), len(self.calls("delete")))
 
     def test_cancelled_after_the_job_ended_but_before_it_is_reported(self):
         real, ctl = ci.on_machine, ci.Control()
@@ -309,13 +407,15 @@ class Serve(Case):
         old, next_ = commit(self.main, {"web/src/a.ts": "1"}), commit(self.main, {"docs/a.md": "n"})
         self.prs = {1: (old, []), 2: (next_, [ci.NEXT_LABEL])}
         self.look()
-        self.wait(lambda: len(self.calls("job")) == 4)  # web, web-visual, release-image and the two secret scans: one waits for a slot or all run
+        self.wait(lambda: len(self.calls("job")) == 5)  # web, web-visual, release-image, and iac-and-secrets for each
+        replaced = {box for box, _ in self.calls("new")}
         new = commit(self.main, {"web/src/a.ts": "2"})
         moved = commit(self.main, {"infra/terraform/x": "x"})
         self.prs[1] = (new, [])
         set_main(moved)
         self.look()
-        self.wait(lambda: not ci.being_tested(old) and not ci.being_tested(next_), "cancelled")
+        # next_ may already run again, on the new main: what counts is that the machines of the replaced runs are gone.
+        self.wait(lambda: not ci.being_tested(old) and replaced <= {box for box, in self.calls("delete")}, "cancelled")
         self.assertNotIn("success", [s for s, text in self.posted[old].values() if not text.startswith("skipped")])
         self.assertEqual(self.posted[next_]["iac-and-secrets"][0], "pending")
         (ROOT / "hold").unlink()
@@ -323,7 +423,34 @@ class Serve(Case):
         self.idle(new, moved)
         self.look()
         self.wait(lambda: all(moved[:8] in text and s == "success" for s, text in self.posted[next_].values()), "tested on the new main")
-        self.assertEqual(sorted(b for b, _ in self.calls("new")), sorted(b for b, in self.calls("delete")))
+        self.wait(lambda: sorted(b for b, _ in self.calls("new")) == sorted(b for b, in self.calls("delete")), "all deleted")  # just after the last status
+
+    def test_after_a_merge_main_copies_first_and_the_next_one_skips(self):
+        a, b = commit(self.main, {"web/src/a.ts": "a2"}), commit(self.main, {"docs/a.md": "b2"})
+        self.look()
+        self.idle(self.main)
+        self.prs = {1: (a, [ci.NEXT_LABEL])}
+        self.look()
+        self.idle(a)
+        merged = merge(self.main, a)
+        set_main(merged)
+        (ROOT / "calls").write_text("")
+        self.prs = {2: (b, [ci.NEXT_LABEL])}
+        self.look()
+        self.idle(merged, b)
+        self.assertEqual(self.ran(), ["iac-and-secrets"])
+
+    def test_a_failure_on_main_ends_a_skip_that_waits_to_be_merged(self):
+        sha = commit(self.main, {"docs/a.md": "x"})
+        self.look()
+        self.idle(self.main)
+        self.prs = {1: (sha, [ci.NEXT_LABEL])}
+        self.look()
+        self.idle(sha)
+        (ROOT / "calls").write_text("")
+        self.posted[self.main]["web"] = ("failure", f"failed, on main {self.main[:8]}")
+        self.look()
+        self.wait(lambda: self.ran() == ["web"] and self.posted[sha]["web"][1].startswith("passed"))
 
     def test_main_is_cancelled_when_main_moves(self):
         (ROOT / "hold").touch()

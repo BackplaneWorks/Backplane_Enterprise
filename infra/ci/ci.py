@@ -61,6 +61,7 @@ REACH = (
     (r"(docs|e2e|scripts)/|(README\.md|LICENSE)$", ()),
 )
 SAME_FILES_HOURS = 24  # how long a pass counts for another commit with exactly the same files
+KEEP_RESULTS_DAYS = 14
 ABSENT = set()  # (commit, main, job) found to have no script
 
 
@@ -80,7 +81,7 @@ class Control:
     """Lets `serve` stop a run: it ends the commands on its machines and keeps new ones from starting."""
 
     def __init__(self):
-        self.stop, self.procs, self.lock = threading.Event(), set(), threading.Lock()
+        self.stop, self.settled, self.procs, self.lock, self.base = threading.Event(), threading.Event(), set(), threading.Lock(), None
 
     def cancel(self):
         with self.lock:
@@ -155,33 +156,42 @@ def delete_leftovers():
             delete_machine(f.name, "leftover", job=owner["job"], sha=owner["sha"])
 
 
-def known_results(tree):
-    """{job: how it went} for exactly these files, in the last SAME_FILES_HOURS."""
+def results_for(tree):
+    """{job: the latest result} for exactly these files. `pass` names the run that really did the job, also for a skip."""
     try:
-        have = json.loads((STATE / "passed" / tree).read_text())
+        return json.loads((STATE / "results" / tree).read_text())
     except (OSError, ValueError):
         return {}
-    return {j: k for j, k in have.items() if time.time() - k["at"] < SAME_FILES_HOURS * 3600}
 
 
-def remember(tree, job, how, sha, run_name):
+def remember(tree, job, how, sha, real=None, base=None):
+    """how: passed, failed or skipped. real: the run that passed. base: for a skip, the main it was compared with."""
     with BOOKS:
-        f = STATE / "passed" / tree
+        f = STATE / "results" / tree
         f.parent.mkdir(exist_ok=True)
-        have = json.loads(f.read_text()) if f.exists() else {}
-        have[job] = {"how": how, "sha": sha, "run": run_name, "at": time.time()}
+        have = results_for(tree)
+        have[job] = {"how": how, "sha": sha, "pass": real, "base": base, "at": time.time()}
         new = f.with_suffix(".new")
         new.write_text(json.dumps(have))
         new.replace(f)
+
+
+def main_passes(repo, main):
+    """{job: the run that passed} for the jobs whose latest result on this main commit is green and leads back to a real pass."""
+    kept = results_for(sh("git", "rev-parse", main + "^{tree}", cwd=repo).stdout.strip())
+    green = {j for j, (state, _) in statuses(main).items() if state == "success"}
+    return {j: k["pass"] for j, k in kept.items() if j in green and k["how"] != "failed" and k["pass"]}
 
 
 def affected(repo, tree, base):
     """The jobs that a change from `base` to `tree` can reach."""
     paths = sh("git", "diff", "--no-renames", "--name-only", "-z", base, tree, cwd=repo).stdout.split("\0")[:-1]
     # Files outside crates/ that Rust code compiles in, by relative path, count as Rust.
-    found = sh("git", "grep", "-noE", r'"(\.\./)+[^"]+"', tree, "--", "crates/*.rs", cwd=repo, ok=False).stdout
+    found = sh("git", "grep", "-noE", r'"(\.\./)+[^"]+"', tree, "--", "crates/*.rs", cwd=repo, ok=False)
+    if found.returncode > 1:  # 1: nothing found
+        return set(JOBS)
     compiled_in = set()
-    for line in found.splitlines():
+    for line in found.stdout.splitlines():
         _, source, _, text = line.split(":", 3)
         compiled_in.add(posixpath.normpath(posixpath.join(posixpath.dirname(source), text.strip('"'))))
     jobs = set(ALWAYS)
@@ -293,7 +303,7 @@ def on_machine(box, job, steps, log, out, ctl):
                     step = line[7:]
                 elif m := re.fullmatch(r"::exit (\d+)", line):
                     code = int(m[1])
-                p.wait()
+            p.wait()
         killer.cancel()
         p.stdout.close()
     ctl.check()  # before anything is made of the exit code
@@ -304,7 +314,7 @@ def on_machine(box, job, steps, log, out, ctl):
     return code, step
 
 
-def run_jobs(jobs, src, sha, base, steps, folder, report, ctl, passed=lambda job: None):
+def run_jobs(jobs, src, sha, base, steps, folder, report, ctl, keep=lambda job, ok: None):
     """Run these jobs on one machine. {job: True passed, False did not, None not finished}"""
     done, todo, attempt, told = {}, list(jobs), 1, False
     on = f"on main {base[:8]}"
@@ -322,7 +332,7 @@ def run_jobs(jobs, src, sha, base, steps, folder, report, ctl, passed=lambda job
                         status(sha, job, "failure", f"{'timed out in' if code == 124 else 'failed at'}: {step} ({took})", report)
                     else:
                         status(sha, job, "success", f"passed ({took})", report)
-                        passed(job)
+                    keep(job, code == 0)
                     done[job] = code == 0
                     todo.remove(job)
         except Cancelled:
@@ -349,19 +359,26 @@ def run_jobs(jobs, src, sha, base, steps, folder, report, ctl, passed=lambda job
     return done
 
 
-def settle_without_machine(repo, tree, base, sha, jobs, run_name):
-    """Report the jobs whose result is known already, or that the change does not reach. Returns the jobs left to run."""
-    on, is_main, known = f"on main {base[:8]}", sha == base, known_results(tree)
+def settle_without_machine(repo, tree, base, sha, jobs):
+    """Report the jobs that need no machine. Returns the jobs left to run.
+
+    The same files passed lately, or the change does not reach the job and it is green on main. A skip always leads
+    back to a run that did the job: without one, the job runs."""
+    on, is_main, known = f"on main {base[:8]}", sha == base, results_for(tree)
     reach = set(jobs) if is_main else affected(repo, tree, base)
+    on_main = {} if is_main else main_passes(repo, base)
     left = []
     for job in jobs:
-        k = known.get(job)
-        if k and (k["how"] == "passed" or is_main):  # a skip holds for the main it was compared with, and for the merge itself
-            what = "passed" if k["how"] == "passed" else "skipped, the change does not reach it,"
-            status(sha, job, "success", f"{what} in run {k['run']}, which had the same files, {on}", True)
-        elif job not in reach:
-            status(sha, job, "success", f"skipped: nothing this change touches reaches it, {on}", True)
-            remember(tree, job, "skipped", sha, run_name)
+        k = known.get(job) or {"how": None}
+        if k["how"] == "passed" and time.time() - k["at"] < SAME_FILES_HOURS * 3600:
+            status(sha, job, "success", f"passed in run {k['pass']}, which had the same files, {on}", True)
+        elif is_main and k["how"] == "skipped" and main_passes(repo, k["base"]).get(job):  # still green on the main before the merge
+            real = main_passes(repo, k["base"])[job]
+            status(sha, job, "success", f"skipped: the merged change does not reach it, last passed in run {real}, {on}", True)
+            remember(tree, job, "skipped", sha, real, k["base"])
+        elif job not in reach and on_main.get(job):
+            status(sha, job, "success", f"skipped: this change does not reach it, last passed in run {on_main[job]}, {on}", True)
+            remember(tree, job, "skipped", sha, on_main[job], base)
         else:
             left.append(job)
     return left
@@ -398,11 +415,13 @@ def run(repo, sha, jobs, report, ctl=None, narrow=False):
             return None
         name = f"{dt.datetime.now():%Y%m%d-%H%M%S}-{sha[:10]}"
         if narrow and report:
-            jobs = settle_without_machine(repo, tree, base, sha, jobs, name)
+            jobs = settle_without_machine(repo, tree, base, sha, jobs)
+            ctl.settled.set()
         elif narrow:
-            reach = affected(repo, tree, base)
-            say(f"{sha[:10]}: not reached by this change: {', '.join(j for j in jobs if j not in reach) or 'none'}")
-            jobs = [j for j in jobs if j in reach]
+            reach, on_main = affected(repo, tree, base), main_passes(repo, base)
+            left = [j for j in jobs if j in reach or j not in on_main]
+            say(f"{sha[:10]}: not reached by this change, and green on main: {', '.join(j for j in jobs if j not in left) or 'none'}")
+            jobs = left
         if not jobs:
             say(f"{sha[:10]}: no machine needed")
             return True
@@ -412,10 +431,10 @@ def run(repo, sha, jobs, report, ctl=None, narrow=False):
             src = Path(tmp) / "src.tgz"
             sh("git", "archive", "-o", src, tree, cwd=repo)
             steps = {j: set(re.findall(r"^step ([a-z0-9 -]{1,60})$", scripts[j], re.M)) for j in jobs}
-            passed = (lambda job: remember(tree, job, "passed", sha, name)) if report else (lambda job: None)
+            keep = (lambda job, ok: remember(tree, job, "passed" if ok else "failed", sha, name if ok else None)) if report else (lambda job, ok: None)
             groups = [g for g in [[j for j in jobs if j in SHARED], *([j] for j in jobs if j not in SHARED)] if g]
             with cf.ThreadPoolExecutor(len(groups)) as pool:
-                results = [v for d in pool.map(lambda g: run_jobs(g, src, sha, base, steps, folder, report, ctl, passed), groups) for v in d.values()]
+                results = [v for d in pool.map(lambda g: run_jobs(g, src, sha, base, steps, folder, report, ctl, keep), groups) for v in d.values()]
         if ctl.stop.is_set():
             log_event("cancel", sha=sha, run=name, unfinished=results.count(None))
         say(f"{sha[:10]}: {results.count(True)}/{len(jobs)} passed, {results.count(None)} not finished{', cancelled' if ctl.stop.is_set() else ''}; logs in {folder}")
@@ -482,10 +501,11 @@ def serve(every):
             if nightly:
                 nightly_file.write_text(str(dt.date.today()))
                 notify(f"The nightly run did not finish: {e}"[:200])
+        finally:
+            ctl.settled.set()
     def start(sha, jobs, nightly=False):
         if jobs and not (sha in busy and busy[sha][0].is_alive()):
             ctl = Control()
-            ctl.base = None
             t = threading.Thread(target=go, args=(sha, jobs, ctl, nightly), daemon=True)
             busy[sha] = (t, ctl)
             t.start()
@@ -508,7 +528,7 @@ def serve(every):
             last = nightly_file.read_text().strip() if nightly_file.exists() else ""
             if now.time() >= NIGHTLY and last != str(now.date()):
                 start(main, list(JOBS), True)
-            for sha in heads:
+            for sha in sorted(heads, key=lambda x: x != main):  # main first: the others build on its results
                 if sha in busy and busy[sha][0].is_alive() or being_tested(sha):
                     continue
                 have = statuses(sha)
@@ -518,9 +538,13 @@ def serve(every):
                         status(sha, job, "pending", TURN, True)
                         have[job] = ("pending", TURN)
                 todo = unfinished(have if sha != main else {j: (s, f"on main {main[:8]}") for j, (s, _) in have.items()}, main, sha in (main, turn))
-                start(sha, [j for j in todo if (sha, main, j) not in ABSENT])
-            for old in (STATE / "passed").glob("*"):
-                if time.time() - old.stat().st_mtime > SAME_FILES_HOURS * 3600:
+                if sha == turn and sha != main:  # a skip does not outlive a failure on main
+                    red = {j for j, (state, _) in statuses(main).items() if state in ("failure", "error")}
+                    todo += [j for j in red & set(have) if have[j][1].startswith("skipped") and j not in todo]
+                if start(sha, [j for j in todo if (sha, main, j) not in ABSENT]) and sha == main:
+                    busy[sha][1].settled.wait(120)  # copied results first, then the pull requests
+            for old in (STATE / "results").glob("*"):
+                if time.time() - old.stat().st_mtime > KEEP_RESULTS_DAYS * 86400:
                     old.unlink(missing_ok=True)
             for old in (STATE / "runs").glob("*"):
                 if time.time() - old.stat().st_mtime > KEEP_DAYS * 86400:

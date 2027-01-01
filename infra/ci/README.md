@@ -25,8 +25,10 @@ A commit is tested as merged into main at that moment, and the status names that
   the results are copied and name that run.
 - **Every night after 05:17 local time:** all jobs on main, nothing skipped or copied.
 
-Only jobs that the change can reach run; `REACH` in `ci.py` says which. The others get a success status that says they
-were skipped. A path that `REACH` does not know runs everything. A run that a newer commit or a newer main replaces is
+A job is skipped only if the change cannot reach it (`REACH` in `ci.py`) and its latest result on main is green. It then
+gets a success status that names the run that last did the job. If main's result is red, missing or not in yet, the job
+runs. A path that `REACH` does not know runs everything. `ci.py run SHA --all` skips and copies nothing: use it on the
+commit that is to be released. A run that a newer commit or a newer main replaces is
 cancelled, its machines are deleted, and its statuses stay pending.
 
 The number of new VMs is limited for the whole account. The checks leave most of them for other work and wait when there
