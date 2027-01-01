@@ -273,7 +273,7 @@ describe('credentials on a Cloud Hub', () => {
   });
 
   it('lets the owner delete a Cloud Hub after inline confirmation with name and region and removes it', async () => {
-    const { writes } = serve({ tunnelState: 'stopped', state: 'stopped', name: 'Backplane-Cloud', region: 'us-east-1' });
+    const { writes } = serve({ tunnelState: 'stopped', state: 'stopped', name: 'Backplane-Cloud', region: 'us-east-2' });
     window.history.replaceState(null, '', '/#/workspace/machines');
     render(<App />);
     await waitFor(() => expect(screen.getByText('Backplane-Cloud')).toBeInTheDocument());
@@ -284,7 +284,7 @@ describe('credentials on a Cloud Hub', () => {
     expect(writes).toHaveLength(0);
     const dialog = screen.getByRole('alertdialog', { name: 'Confirm deletion of Backplane-Cloud' });
     expect(dialog).toHaveTextContent('Backplane-Cloud');
-    expect(dialog).toHaveTextContent('us-east-1');
+    expect(dialog).toHaveTextContent('us-east-2');
     expect(dialog).toHaveTextContent(/terminates its cloud VM/i);
     expect(document.body.textContent ?? '').not.toMatch(/boat/i);
 

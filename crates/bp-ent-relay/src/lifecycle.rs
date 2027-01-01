@@ -1408,6 +1408,7 @@ async fn reap_single_idle_vm(
            AND NOT EXISTS ( \
              SELECT 1 FROM workspace_meter_intervals i \
               WHERE i.tenant_id = boat_vms.tenant_id AND i.vm_id = boat_vms.id \
+                AND (i.kind <> 'outage' OR i.sponsor_user_id IS NOT NULL) \
            ) \
          FOR UPDATE SKIP LOCKED",
     )
@@ -1573,6 +1574,7 @@ pub async fn reap_idle_vms_with_busy_ceiling(
                    AND NOT EXISTS ( \
                      SELECT 1 FROM workspace_meter_intervals i \
                       WHERE i.tenant_id = boat_vms.tenant_id AND i.vm_id = boat_vms.id \
+                        AND (i.kind <> 'outage' OR i.sponsor_user_id IS NOT NULL) \
                    )",
             )
             .bind(tenant.0)

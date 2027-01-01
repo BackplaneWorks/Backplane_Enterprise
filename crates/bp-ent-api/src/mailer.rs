@@ -112,7 +112,7 @@ pub fn from_env(http: SafeHttp) -> anyhow::Result<Arc<dyn Mailer>> {
         }
         #[cfg(feature = "orders")]
         "ses" => {
-            let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".into());
+            let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-2".into());
             let ses = bp_ent_orders::mail::ses::Ses::new(bp_ent_orders::net::client(true), &region, &from)
                 .ok_or_else(|| anyhow::anyhow!("BP_MAIL_PROVIDER=ses needs a valid AWS_REGION and BP_MAIL_FROM"))?;
             Ok(Arc::new(SesMailer(ses)))

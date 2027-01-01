@@ -6,6 +6,8 @@
 //! - CSR one-time enrollment token + single-use replay rejection + mTLS CSR renewal
 //! - Stopped VM self-resurrection blocked (`403`)
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use bp_ent_core::testkit::TestDb;
@@ -132,11 +134,24 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
             let r = app.clone().oneshot(req).await.unwrap();
             assert_eq!(r.status(), want, "{who} on /{path}");
             let text = String::from_utf8(axum::body::to_bytes(r.into_body(), 65536).await.unwrap().to_vec()).unwrap();
-            assert!(!text.contains("PRIVATE KEY") && !text.contains("bpe_enroll_"), "{who} on /{path}: {text}");
+            assert!(!text.contains("PRIVATE KEY") && !text.contains("bpe_enroll_"), "{who} on /{path}");
             if who == "the admin" {
-                assert!(text.contains("\"code\":\"forbidden\"") && text.contains("the person it is assigned to"), "the admin is told why: {text}");
+                assert!(text.contains("\"code\":\"forbidden\"") && text.contains("the person it is assigned to"), "the admin is told why");
             }
         }
+    }
+    // A script may enroll via CSR, but cannot retrieve even its own VM's key.
+    let uri = format!("/v1/vms/{vm_id}/cert");
+    let session = tdb.token(&eng_a1, AuthKind::Session).await;
+    let mut no_csrf = common::session_post(&uri, &session).body(Body::from("{}")).unwrap();
+    no_csrf.headers_mut().remove(bp_ent_core::http::CSRF_HEADER);
+    let bearer = Request::post(&uri)
+        .header(header::AUTHORIZATION, format!("Bearer {tok_eng_a1}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}")).unwrap();
+    for request in [bearer, no_csrf] {
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
     let (certs, tokens): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM boat_device_certs WHERE vm_id = $1), (SELECT count(*) FROM boat_enrollment_tokens WHERE vm_id = $1)",
@@ -234,6 +249,7 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
         assert!(v["assignedUserId"].is_null(), "{v}");
         v["id"].as_str().unwrap().to_string()
     };
+    let admin_session = tdb.token(&admin_a, AuthKind::Session).await;
     for (who, tok, want) in [("an engineer", &tok_eng_a1, StatusCode::FORBIDDEN), ("the admin", &tok_admin_a, StatusCode::OK)] {
         for path in ["enroll", "cert"] {
             let req = Request::builder()
@@ -243,9 +259,16 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from("{}"))
                 .unwrap();
-            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), want, "{who} on an unassigned VM's /{path}");
+            let expected = if path == "cert" { StatusCode::FORBIDDEN } else { want };
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected, "{who} on an unassigned VM's /{path}");
         }
     }
+
+    let req = common::session_post(&format!("/v1/vms/{unassigned}/cert"), &admin_session)
+        .body(Body::from("{}")).unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
 
     // 4. Enrollment token -> CSR enroll -> single-use replay rejection.
     let r_enroll_tok = app
@@ -261,6 +284,7 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
         .await
         .unwrap();
     assert_eq!(r_enroll_tok.status(), StatusCode::OK);
+    assert_eq!(r_enroll_tok.headers()[header::CACHE_CONTROL], "no-store");
     let enroll_json: serde_json::Value =
         serde_json::from_slice(&axum::body::to_bytes(r_enroll_tok.into_body(), 65536).await.unwrap())
             .unwrap();
@@ -435,11 +459,7 @@ async fn boat_vms_enforce_tenant_isolation_billing_and_csr_lifecycle() {
     let r_cert_bad = app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/v1/vms/{vm_id}/cert"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok_eng_a1}"))
-                .header(header::CONTENT_TYPE, "application/json")
+            common::session_post(&format!("/v1/vms/{vm_id}/cert"), &tdb.token(&eng_a1, AuthKind::Session).await)
                 .body(Body::from(r#"{"ttlSecs": 90000}"#))
                 .unwrap(),
         )
@@ -520,11 +540,7 @@ async fn bidirectional_relay_bridge_forwards_allowlisted_paths_and_blocks_ssrf()
     let cert_resp = app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/v1/vms/{vm_id}/cert"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok_admin}"))
-                .header(header::CONTENT_TYPE, "application/json")
+            common::session_post(&format!("/v1/vms/{vm_id}/cert"), &tdb.token(&admin, AuthKind::Session).await)
                 .body(Body::from("{}"))
                 .unwrap(),
         )
@@ -795,11 +811,7 @@ async fn relay_enforces_per_user_isolation_surface_separation_and_far_ws_bridgin
     let cert_resp = client_app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/v1/vms/{vm_id}/cert"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok_eng_a1}"))
-                .header(header::CONTENT_TYPE, "application/json")
+            common::session_post(&format!("/v1/vms/{vm_id}/cert"), &tdb.token(&eng_a1, AuthKind::Session).await)
                 .body(Body::from("{}"))
                 .unwrap(),
         )
@@ -1159,11 +1171,7 @@ async fn solidcraft_ipc_channel_round_trips_through_relay() {
     let cert_resp = client_app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/v1/vms/{vm_id}/cert"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok_eng}"))
-                .header(header::CONTENT_TYPE, "application/json")
+            common::session_post(&format!("/v1/vms/{vm_id}/cert"), &tdb.token(&eng, AuthKind::Session).await)
                 .body(Body::from("{}"))
                 .unwrap(),
         )
@@ -1421,11 +1429,7 @@ async fn health_ping_does_not_prevent_idle_reaper_while_workload_traffic_updates
     let cert_resp = client_app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/v1/vms/{vm_id}/cert"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok_eng}"))
-                .header(header::CONTENT_TYPE, "application/json")
+            common::session_post(&format!("/v1/vms/{vm_id}/cert"), &tdb.token(&eng, AuthKind::Session).await)
                 .body(Body::from("{}"))
                 .unwrap(),
         )
@@ -1731,11 +1735,7 @@ async fn idle_reaper_isolates_tenant_failures_and_disconnects_reaped_mtls_tunnel
 
     let cert_resp = client_app
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/v1/vms/{vm_ok}/cert"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok_eng_ok}"))
-                .header(header::CONTENT_TYPE, "application/json")
+            common::session_post(&format!("/v1/vms/{vm_ok}/cert"), &tdb.token(&eng_ok, AuthKind::Session).await)
                 .body(Body::from("{}"))
                 .unwrap(),
         )
@@ -1925,7 +1925,54 @@ async fn desktop_ws_connect_with_wake_zero_refuses_stopped_vm_and_reconnects_aft
         .unwrap();
     assert_eq!(stopped.status(), 200);
     assert_eq!(ws_status("?wake=0").await, 409);
+    // Older relay versions wrote this free outage for every tunnel disconnect,
+    // even after a normal hub stop with no credit reservation.
+    sqlx::query(
+        "INSERT INTO workspace_meter_intervals
+           (tenant_id, vm_id, generation, transition_id, sponsor_tenant_id, kind, rate_microcredits_per_sec)
+         VALUES ($1, $2, 1, $3, $1, 'outage', 0)",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .bind(Uuid::new_v4())
+    .execute(tdb.admin_pool())
+    .await
+    .unwrap();
+    let action = |verb: &'static str| {
+        let req = http.post(format!("http://{addr}/v1/vms/{vm_id}/{verb}")).bearer_auth(&tok_owner);
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(action("wake").await, 200, "free disconnect history must allow restart");
+    assert_eq!(action("stop").await, 200);
     assert_eq!(ws_status("").await, 101, "first connect without wake=0 still auto-wakes");
+
+    sqlx::query("UPDATE boat_vms SET last_active_at = now() - interval '2 hours' WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant.0)
+        .bind(vm_id)
+        .execute(tdb.admin_pool())
+        .await
+        .unwrap();
+    let reaped = bp_ent_relay::reap_idle_vms(
+        &state.ctx.db, &state.provisioner, &state.meter_sink, std::time::Duration::from_secs(3600),
+    ).await.unwrap();
+    assert_eq!(reaped, 1, "free outage history must not exempt a hub from idle stop");
+
+    // Even a released reservation must keep legacy start paths closed.
+    sqlx::query(
+        "INSERT INTO workspace_generation_reservations
+           (id, tenant_id, vm_id, generation, sponsor_tenant_id, sponsor_user_id, reserved_microcredits, status)
+         VALUES ($1, $2, $3, 1, $2, $4, 1000, 'released')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant.0)
+    .bind(vm_id)
+    .bind(owner.user_id.0)
+    .execute(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(action("wake").await, 409);
+    assert_eq!(action("stop").await, 409);
+    assert_eq!(ws_status("").await, 409);
 
     srv.abort();
     tdb.cleanup().await;

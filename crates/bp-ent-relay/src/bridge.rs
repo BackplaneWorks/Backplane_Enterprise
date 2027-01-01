@@ -1585,9 +1585,9 @@ async fn forward_local(
 
 pub async fn connect_boat_mtls_ws(
     relay_url: &str,
-    ca_cert_path: &PathBuf,
-    client_cert_path: &PathBuf,
-    client_key_path: &PathBuf,
+    ca_cert_path: &Path,
+    client_cert_path: &Path,
+    client_key_path: &Path,
 ) -> anyhow::Result<WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>> {
     let ca_pem = std::fs::read(ca_cert_path).context("read CA cert")?;
     let cert_pem = std::fs::read(client_cert_path).context("read client cert")?;

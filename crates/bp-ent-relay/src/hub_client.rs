@@ -1584,4 +1584,36 @@ mod tests {
         let f = RelayFrame::decode_bin(&b).unwrap();
         assert_eq!(Msg::decode(&f.payload), Some(Msg::HttpCancel { id }));
     }
+
+    #[test]
+    fn busy_of_parses_json_and_cbor_hello_payloads() {
+        // JSON payloads (tests and legacy hubs).
+        assert_eq!(busy_of(br#"{"backplane":"0.14.0","busy":0,"commit":"abc"}"#), 0);
+        assert_eq!(busy_of(br#"{"backplane":"0.14.0","busy":3,"commit":"abc"}"#), 3);
+        assert_eq!(busy_of(br#"{"backplane":"0.14.0","commit":"abc"}"#), 0);
+        assert_eq!(busy_of(br#"{"busy":-1}"#), 0);
+        assert_eq!(busy_of(b""), 0);
+
+        // CBOR map {"busy": N} across 1-byte inline (0..=23), u8 (0x18), u16 (0x19).
+        let mut cbor_small = vec![0xa1, 0x64];
+        cbor_small.extend_from_slice(b"busy");
+        cbor_small.push(0x02);
+        assert_eq!(busy_of(&cbor_small), 2);
+
+        let mut cbor_u8 = vec![0xa1, 0x64];
+        cbor_u8.extend_from_slice(b"busy");
+        cbor_u8.extend_from_slice(&[0x18, 25]);
+        assert_eq!(busy_of(&cbor_u8), 25);
+
+        let mut cbor_u16 = vec![0xa1, 0x64];
+        cbor_u16.extend_from_slice(b"busy");
+        cbor_u16.extend_from_slice(&[0x19, 0x01, 0x04]);
+        assert_eq!(busy_of(&cbor_u16), 260);
+
+        // Malformed / truncated CBOR after key returns 0 safely.
+        let mut cbor_trunc = vec![0xa1, 0x64];
+        cbor_trunc.extend_from_slice(b"busy");
+        cbor_trunc.push(0x18);
+        assert_eq!(busy_of(&cbor_trunc), 0);
+    }
 }

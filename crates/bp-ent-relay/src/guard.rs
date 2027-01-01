@@ -84,34 +84,38 @@ pub struct GuardConfig {
 impl Default for GuardConfig {
     fn default() -> Self {
         Self {
-            monthly_minutes_per_seat: Some(6_000),
+            // 250,000 VM-minutes/seat/month covers >5 always-on hubs (1 always-on
+            // hub = 44,640 min in a 31-day month) while keeping an anti-abuse cap.
+            monthly_minutes_per_seat: Some(250_000),
             stuck_after: Duration::from_secs(600),
         }
     }
 }
 
+fn parse_monthly_minutes_per_seat(raw: Option<&str>, default: Option<i64>) -> anyhow::Result<Option<i64>> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()) {
+        None => Ok(default),
+        Some(v) if v.is_empty() => Ok(default),
+        Some(v) if v == "off" => Ok(None),
+        Some(v) => Ok(Some(
+            v.parse::<i64>()
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "BP_VM_MONTHLY_MINUTES_PER_SEAT must be a number of minutes or `off`"
+                    )
+                })?
+                .max(0),
+        )),
+    }
+}
+
 impl GuardConfig {
-    /// `BP_VM_MONTHLY_MINUTES_PER_SEAT` (default 6000 = 100 h; `off` for no
-    /// default cap) and `BP_VM_STUCK_AFTER_SECS` (default 600, min 60).
+    /// `BP_VM_MONTHLY_MINUTES_PER_SEAT` (default 250000 = >5 always-on hubs;
+    /// `off` for no default cap) and `BP_VM_STUCK_AFTER_SECS` (default 600, min 60).
     pub fn from_env() -> anyhow::Result<Self> {
         let d = Self::default();
-        let per_seat = match std::env::var("BP_VM_MONTHLY_MINUTES_PER_SEAT")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-        {
-            None => d.monthly_minutes_per_seat,
-            Some(v) if v.is_empty() => d.monthly_minutes_per_seat,
-            Some(v) if v == "off" => None,
-            Some(v) => Some(
-                v.parse::<i64>()
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "BP_VM_MONTHLY_MINUTES_PER_SEAT must be a number of minutes or `off`"
-                        )
-                    })?
-                    .max(0),
-            ),
-        };
+        let raw = std::env::var("BP_VM_MONTHLY_MINUTES_PER_SEAT").ok();
+        let per_seat = parse_monthly_minutes_per_seat(raw.as_deref(), d.monthly_minutes_per_seat)?;
         Ok(Self {
             monthly_minutes_per_seat: per_seat,
             stuck_after: Duration::from_secs(
@@ -594,5 +598,26 @@ mod tests {
         let c = GuardConfig::default();
         assert!(c.monthly_minutes_per_seat.is_some_and(|m| m > 0));
         assert!(c.stuck_after >= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn default_cap_covers_more_than_two_always_on_hubs() {
+        const MINUTES_PER_31D_MONTH: i64 = 31 * 24 * 60;
+        let cap = GuardConfig::default().monthly_minutes_per_seat.unwrap();
+        assert!(
+            cap > 3 * MINUTES_PER_31D_MONTH,
+            "default cap {cap} must comfortably cover >2 always-on hubs ({} min for 3)",
+            3 * MINUTES_PER_31D_MONTH
+        );
+    }
+
+    #[test]
+    fn parse_monthly_minutes_handles_default_numeric_and_off() {
+        assert_eq!(parse_monthly_minutes_per_seat(None, Some(250_000)).unwrap(), Some(250_000));
+        assert_eq!(parse_monthly_minutes_per_seat(Some("  "), Some(250_000)).unwrap(), Some(250_000));
+        assert_eq!(parse_monthly_minutes_per_seat(Some("OFF"), Some(250_000)).unwrap(), None);
+        assert_eq!(parse_monthly_minutes_per_seat(Some("300000"), Some(250_000)).unwrap(), Some(300_000));
+        assert_eq!(parse_monthly_minutes_per_seat(Some("-5"), Some(250_000)).unwrap(), Some(0));
+        assert!(parse_monthly_minutes_per_seat(Some("abc"), Some(250_000)).is_err());
     }
 }

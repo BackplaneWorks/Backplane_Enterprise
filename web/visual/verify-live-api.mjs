@@ -17,10 +17,10 @@ const out = join(here, 'out-permissions');
 mkdirSync(out, { recursive: true });
 
 const PSQL = process.env.PSQL_BIN || '/tmp/bp-compute-postgres/engine/usr/lib/postgresql/18/bin/psql';
-const PG_ADMIN = process.env.BP_TEST_ADMIN_DATABASE_URL || 'postgres://h@127.0.0.1:5467/postgres';
+const PG_ADMIN = process.env.BP_TEST_ADMIN_DATABASE_URL || 'postgres://postgres@127.0.0.1:5467/postgres';
 const API_BIN =
   process.env.BP_ENT_API_BIN ||
-  '/home/h/Documents/Backplane/backplane-enterprise/.backplane/worktrees/ent-per-user-perms/target/debug/bp-ent-api';
+  new URL('../../target/debug/bp-ent-api', import.meta.url).pathname;
 const CHROME =
   process.env.CHROME_BIN ||
   ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find((p) => existsSync(p));
@@ -50,7 +50,7 @@ function psql(dbUrl, sql) {
 }
 
 const dbName = `bpe_ux_e2e_${Date.now()}`;
-const dbAdminUrl = `postgres://h@127.0.0.1:5467/${dbName}`;
+const dbAdminUrl = `postgres://postgres@127.0.0.1:5467/${dbName}`;
 const appPass = 'bp_app_live_e2e';
 const dbAppUrl = `postgres://bp_app:${appPass}@127.0.0.1:5467/${dbName}`;
 const kekHex = `local-v1:${randomBytes(32).toString('base64')}`;

@@ -83,3 +83,19 @@ recovery.
    (owner 10001, key mode 0640) and `objects.tar` into `minio_data`.
 4. Set the escrowed `BP_KEK` (its fingerprint must match `env-meta.json`),
    start the stack, run `migrate`, and check `/readyz`.
+
+## Cloud Hub AWS posture
+
+`aws-cloud-hub-setup.sh <control-plane-instance-id>` makes the hub subnet, the
+zero-inbound security group and the control plane's role. Its policy lets IAM
+itself refuse a hub launch that is untagged, IMDSv1, hop limit above 1,
+unencrypted, from an image another account owns, or outside that subnet and
+group, so a bug in the server cannot launch a weaker machine. Rerunning it on a
+live server replaces the role's inline policy in place (no restart needed).
+
+`aws-cloud-hub-verify.sh [control-plane-instance-id]` checks all of that
+read-only (set `BP_EXPECT_ACCOUNT` to refuse the wrong account): the group has
+no inbound rule, every `backplane:managed=true` instance is IMDSv2 hop 1 with
+no instance profile, encrypted disks and this account's private image, and the
+role policy, run through the IAM policy simulator, refuses each weaker launch.
+It reads no user data and prints no secret; it exits 1 on any failure.

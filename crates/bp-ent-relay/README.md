@@ -19,3 +19,9 @@ Manages Backplane Enterprise Boat VMs (`boat_vms`), short-lived (`<= 24h`) X.509
 1. The person the VM is assigned to (or, for a VM assigned to nobody, an admin) calls `POST /v1/vms/{id}/enroll` to mint a 15-minute single-use `bpe_enroll_...` token. Nobody else is handed a VM's identity, an org admin included; a server that launches its VMs itself refuses the request for everyone.
 2. On boot, the Boat VM generates an ECDSA keypair locally and exchanges `(enrollmentToken, csrPem)` at `POST /v1/relay/boat/enroll` for its initial `<= 24h` mTLS cert.
 3. Every 18 hours, the Boat VM generates a fresh keypair + CSR and calls `POST /v1/relay/boat/renew` over its active mTLS connection (`Extension<VerifiedBoatIdentity>`).
+
+For automated BYO enrollment, use the CSR flow above with the owner's API token.
+The legacy `POST /v1/vms/{id}/cert` endpoint returns a server-generated private key.
+It requires the same ownership checks plus an interactive session cookie, the
+portal origin and the `X-BP-CSRF` header. Servers that launch their own Cloud
+Hubs refuse both manual issuance paths and enroll those hubs at boot.

@@ -12,9 +12,13 @@
 #   - a security group for the VMs with no inbound rule at all
 #   - an IAM role for the control plane instance that may launch, start, stop
 #     and terminate instances ONLY in that subnet with that security group, and
-#     only instances tagged backplane:managed=true
+#     only instances tagged backplane:managed=true; a launch is refused by IAM
+#     itself unless IMDSv2 is required with hop limit 1, the disk is encrypted
+#     and the image is this account's own (no instance profile can be passed:
+#     the role has no iam:PassRole)
 # and lets the control plane's containers reach the instance's role
 # credentials (metadata hop limit 2; IMDSv2 stays required).
+# Check the result at any time, read-only: infra/ops/aws-cloud-hub-verify.sh
 # Prints the BP_VM_* settings for the server's environment.
 set -euo pipefail
 export AWS_PAGER=""
@@ -54,16 +58,22 @@ POLICY="$(cat <<JSON
     { "Sid": "See", "Effect": "Allow", "Action": "ec2:DescribeInstances", "Resource": "*" },
     { "Sid": "LaunchTaggedInstance", "Effect": "Allow", "Action": "ec2:RunInstances",
       "Resource": "arn:aws:ec2:$REGION:$ACCOUNT:instance/*",
-      "Condition": { "StringEquals": { "aws:RequestTag/backplane:managed": "true" } } },
+      "Condition": {
+        "StringEquals": { "aws:RequestTag/backplane:managed": "true", "ec2:MetadataHttpTokens": "required" },
+        "NumericLessThanEquals": { "ec2:MetadataHttpPutResponseHopLimit": "1" } } },
     { "Sid": "LaunchOnlyThere", "Effect": "Allow", "Action": "ec2:RunInstances",
       "Resource": [
         "arn:aws:ec2:$REGION:$ACCOUNT:subnet/$SUBNET",
         "arn:aws:ec2:$REGION:$ACCOUNT:security-group/$SG",
         "arn:aws:ec2:$REGION:$ACCOUNT:network-interface/*",
-        "arn:aws:ec2:$REGION:$ACCOUNT:volume/*",
-        "arn:aws:ec2:$REGION::image/*",
         "arn:aws:ec2:$REGION::snapshot/*"
       ] },
+    { "Sid": "LaunchEncryptedDiskOnly", "Effect": "Allow", "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:$REGION:$ACCOUNT:volume/*",
+      "Condition": { "Bool": { "ec2:Encrypted": "true" } } },
+    { "Sid": "LaunchOwnImagesOnly", "Effect": "Allow", "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:$REGION::image/*",
+      "Condition": { "StringEquals": { "ec2:Owner": "$ACCOUNT" } } },
     { "Sid": "TagAtLaunchOnly", "Effect": "Allow", "Action": "ec2:CreateTags",
       "Resource": "arn:aws:ec2:$REGION:$ACCOUNT:instance/*",
       "Condition": { "StringEquals": { "ec2:CreateAction": "RunInstances" } } },

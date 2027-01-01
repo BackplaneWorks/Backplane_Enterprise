@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for operator-pinned Cloud Hub updates
+
+[Timer]
+OnBootSec=45
+OnUnitInactiveSec=12
+AccuracySec=1
+
+[Install]
+WantedBy=timers.target

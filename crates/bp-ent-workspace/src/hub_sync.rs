@@ -49,7 +49,56 @@ pub fn vm_mtls_router(ctx: AppCtx) -> Router {
 pub fn vm_mtls_router_with_rate(ctx: AppCtx, per_min: u32) -> Router {
     Router::new()
         .route("/v1/relay/vm/config", post(vm_hub_config))
+        .route("/v1/relay/vm/update/{job}/{action}", post(vm_update))
         .with_state(SyncState { ctx, rate: RateLimiter::new(per_min, Duration::from_secs(60)) })
+}
+
+// Only an operator with container access can stage a file. No client upload,
+// listing, caller-selected VM or arbitrary filename. IMDS separately pins bytes.
+async fn vm_update(
+    State(st): State<SyncState>,
+    identity: Option<Extension<VerifiedBoatIdentity>>,
+    axum::extract::Path((job, action)): axum::extract::Path<(String, String)>,
+) -> Result<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let Extension(id) = identity.ok_or(Error::Unauthorized)?;
+    if job.len() != 32 || !job.bytes().all(|c| c.is_ascii_hexdigit())
+        || !matches!(action.as_str(), "fetch" | "ok" | "busy" | "failed" | "restored")
+    {
+        return Err(Error::NotFound);
+    }
+    if !st.rate.allow_n(&format!("update:{}:{}", id.tenant_id, id.vm_id), 10) {
+        return Err(Error::TooManyRequests);
+    }
+    let mut tx = st.ctx.db.tenant_tx(id.tenant_id).await?;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM boat_vms v JOIN boat_device_certs c
+         ON v.tenant_id = c.tenant_id AND v.id = c.vm_id
+         WHERE v.tenant_id = $1 AND v.id = $2 AND v.state = 'running'
+         AND c.serial_hex = $3 AND c.revoked_at IS NULL AND c.expires_at > now())",
+    )
+    .bind(id.tenant_id.0)
+    .bind(id.vm_id)
+    .bind(&id.serial_hex)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if !valid {
+        return Err(Error::Unauthorized);
+    }
+    let path = format!("/tmp/bp-update-{}-{}-{job}", id.tenant_id, id.vm_id);
+    let meta = tokio::fs::symlink_metadata(&path).await.map_err(|_| Error::NotFound)?;
+    if !meta.is_file() || meta.len() > 48 * 1024 * 1024
+        || !matches!(meta.modified().and_then(|t| t.elapsed().map_err(std::io::Error::other)), Ok(age) if age.as_secs() < 240)
+    {
+        return Err(Error::NotFound);
+    }
+    if action != "fetch" {
+        tracing::info!("hub-update {} {} {} {}", id.tenant_id, id.vm_id, job, action);
+        return Ok(http::StatusCode::NO_CONTENT.into_response());
+    }
+    let bytes = tokio::fs::read(path).await.map_err(|_| Error::NotFound)?;
+    Ok(([(http::header::CACHE_CONTROL, "no-store")], bytes).into_response())
 }
 
 // ------------------------------------------------------------------- DTOs

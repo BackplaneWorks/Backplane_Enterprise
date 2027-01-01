@@ -1,0 +1,17 @@
+[Unit]
+Description=Backplane Enterprise VM: instance metadata for root only
+Documentation=https://github.com/BackplaneWorks/backplane-enterprise
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target cloud-init.service bp-vm-cert-ensure.service bp-boat-hub.service bp-vm-uberbot.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/bp-imds-guard.nft
+# Prove both rules (imds-v4, imds-v6) are in place at every boot, not merely that nft exited 0.
+ExecStartPost=/bin/sh -c '/usr/sbin/nft list chain inet bp_imds_guard output | grep -c -e imds-v4 -e imds-v6 | grep -qx 2'
+
+[Install]
+WantedBy=sysinit.target
