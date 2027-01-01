@@ -1,0 +1,110 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Monthly account spend alerts and optional disposable EC2 stop
+Parameters:
+  MonthlyUSD:
+    Type: Number
+    MinValue: 1
+  AlertEmail:
+    Type: String
+    NoEcho: true
+    AllowedPattern: '[^@\s]+@[^@\s]+'
+  DisposableIds:
+    Type: String
+    Default: ''
+    Description: Comma-separated EC2 instance IDs in TargetRegion. Empty disables action.
+    AllowedPattern: '^(i-[0-9a-f]{17}(,i-[0-9a-f]{17}){0,99})?$'
+  TargetRegion:
+    Type: String
+    AllowedPattern: '[a-z]{2}(-[a-z]+){1,2}-[0-9]'
+Conditions:
+  StopEnabled: !Not [!Equals [!Ref DisposableIds, '']]
+Resources:
+  Monthly:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub '${AWS::StackName}-monthly'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: !Ref MonthlyUSD, Unit: USD}
+        CostTypes:
+          IncludeCredit: false
+          IncludeRefund: false
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            ThresholdType: PERCENTAGE
+            Threshold: 50
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail}
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            ThresholdType: PERCENTAGE
+            Threshold: 75
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail}
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            ThresholdType: PERCENTAGE
+            Threshold: 90
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail}
+  StopRole:
+    Type: AWS::IAM::Role
+    Condition: StopEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: budgets.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: DisposableOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ssm:StartAutomationExecution
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${TargetRegion}::document/AWS-StopEC2Instance'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${TargetRegion}::automation-definition/AWS-StopEC2Instance:*'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${TargetRegion}:${AWS::AccountId}:automation-execution/*'
+              - Effect: Allow
+                Action: ec2:DescribeInstanceStatus
+                Resource: '*'
+              - Effect: Allow
+                Action: ec2:StopInstances
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${TargetRegion}:${AWS::AccountId}:instance/*'
+                Condition:
+                  ForAnyValue:StringEquals:
+                    aws:CalledVia: [ssm.amazonaws.com]
+                  StringEquals:
+                    ec2:ResourceTag/BudgetClass: disposable
+                  'Null':
+                    ec2:ResourceTag/backplane:managed: 'true'
+                    ec2:ResourceTag/backplane:vm_id: 'true'
+                    ec2:ResourceTag/backplane:tenant_id: 'true'
+  StopDisposable:
+    Type: AWS::Budgets::BudgetsAction
+    Condition: StopEnabled
+    Properties:
+      BudgetName: !Ref Monthly
+      ActionType: RUN_SSM_DOCUMENTS
+      ApprovalModel: AUTOMATIC
+      ActionThreshold: {Type: PERCENTAGE, Value: 75}
+      NotificationType: ACTUAL
+      ExecutionRoleArn: !GetAtt StopRole.Arn
+      Definition:
+        SsmActionDefinition:
+          InstanceIds: !Split [',', !Ref DisposableIds]
+          Region: !Ref TargetRegion
+          Subtype: STOP_EC2_INSTANCES
+      Subscribers:
+        - {Type: EMAIL, Address: !Ref AlertEmail}
