@@ -42,6 +42,10 @@ class Infra(Exception):
     """The machine failed, not the check."""
 
 
+class Busy(Infra):
+    """The hourly limit on new machines is used up."""
+
+
 def sh(*cmd, cwd=None, timeout=300, ok=True):
     p = subprocess.run([str(c) for c in cmd], cwd=cwd, timeout=timeout, text=True, capture_output=True)
     if ok and p.returncode:
@@ -53,7 +57,7 @@ def boat(*args, timeout=300):
     try:
         return sh(BOAT, *args, timeout=timeout).stdout
     except (RuntimeError, subprocess.TimeoutExpired) as e:
-        raise Infra(str(e)) from e
+        raise (Busy if "rate_limited" in str(e) else Infra)(str(e)) from e
 
 
 def say(text):
@@ -151,14 +155,23 @@ def run_job(job, src, sha, base, steps, folder, report):
     started = time.time()
     status(sha, job, "pending", f"running on main {base[:8]}", report)
     log, out = folder / f"{job}.log", folder / f"{job}.tgz"
-    for attempt in (1, 2):
+    attempt, give_up = 1, started + 5400
+    while attempt < 3:
         try:
             code, step = on_machine(job, src, sha, steps, log, out)
             break
+        except Busy as e:
+            if time.time() > give_up:
+                say(f"{sha[:10]} {job}: still no machine: {e}")
+                attempt = 3
+                continue
+            status(sha, job, "pending", f"waiting for a machine, on main {base[:8]}", report)
+            time.sleep(120)
         except Infra as e:
             say(f"{sha[:10]} {job}: machine trouble, attempt {attempt}: {e}")
+            attempt += 1
     else:
-        status(sha, job, "error", f"the machine failed twice; the check did not finish (on main {base[:8]})", report)
+        status(sha, job, "error", f"no working machine; the check did not finish (on main {base[:8]})", report)
         return False
     took = f"{(time.time() - started) / 60:.1f} min, on main {base[:8]}"
     if code:
