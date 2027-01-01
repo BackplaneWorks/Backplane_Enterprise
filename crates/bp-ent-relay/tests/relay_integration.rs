@@ -2209,3 +2209,125 @@ async fn cloud_hub_delete_enforces_rbac_isolation_desktop_rejection_idempotency_
 
     tdb.cleanup().await;
 }
+
+#[tokio::test]
+async fn readiness_follows_the_vm_tunnel_across_separate_http_connections() {
+    use bp_ent_relay::{mtls_router_with_state, MtlsRelayServer};
+    use rustls::pki_types::ServerName;
+    use serde_json::{json, Value};
+    use std::time::Duration;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let Some(db) = TestDb::new([migrator()]).await else { return };
+    let tenant = db.tenant("tunnel-readiness").await;
+    let sponsor = db.user(tenant, Role::Engineer).await;
+    let vm = Uuid::new_v4();
+    let (state, _, ca) = test_state(&db);
+    let cert = ca.issue_device_cert(tenant, vm, Duration::from_secs(3600)).unwrap();
+    sqlx::query("INSERT INTO boat_vms (id,tenant_id,name,state,vm_tier,s3_manifest_rev)
+                 VALUES ($1,$2,'bench','running','cloud_workspace',41)")
+        .bind(vm).bind(tenant.0).execute(db.admin_pool()).await.unwrap();
+    sqlx::query("INSERT INTO boat_device_certs (tenant_id,vm_id,serial_hex,spiffe_uri,expires_at)
+                 VALUES ($1,$2,$3,$4,$5)")
+        .bind(tenant.0).bind(vm).bind(&cert.serial_hex).bind(&cert.spiffe_uri)
+        .bind(cert.expires_at).execute(db.admin_pool()).await.unwrap();
+    let ledger = bp_ent_relay::WorkspaceCreditLedger::new(state.ctx.db.clone());
+    ledger.upsert_credit_account(tenant, sponsor.user_id.0, 2_000_000, None, 0).await.unwrap();
+    let wake = ledger.wake_reserve_generation(tenant, vm, 1, sponsor.user_id.0, 1_000_000).await.unwrap();
+
+    let gate = state.readiness_gate.clone();
+    gate.begin_generation(tenant, vm, wake.generation, wake.s3_manifest_rev);
+    let server = MtlsRelayServer::with_readiness_gate(
+        &ca, &["localhost"], mtls_router_with_state(state.clone()), gate.clone(),
+    ).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { server.serve(listener).await });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve("localhost", addr)
+        .timeout(Duration::from_secs(5))
+        .pool_max_idle_per_host(0)
+        .add_root_certificate(reqwest::Certificate::from_pem(cert.ca_cert_pem.as_bytes()).unwrap())
+        .identity(reqwest::Identity::from_pem(
+            format!("{}\n{}", cert.cert_pem, cert.key_pem.expose()).as_bytes(),
+        ).unwrap())
+        .build().unwrap();
+    let post = |path: &str| client.post(format!("https://localhost:{}/v1/relay/{path}", addr.port()));
+    assert_eq!(post("readiness-attempt").send().await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca.ca_cert_der()).unwrap();
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions().unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            rustls_pemfile::certs(&mut cert.cert_pem.as_bytes()).collect::<Result<_, _>>().unwrap(),
+            rustls_pemfile::private_key(&mut cert.key_pem.expose().as_bytes()).unwrap().unwrap(),
+        ).unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+    let connect = || async {
+        let tls = connector.connect(ServerName::try_from("localhost").unwrap(),
+            TcpStream::connect(addr).await.unwrap()).await.unwrap();
+        tokio_tungstenite::client_async(
+            format!("wss://localhost:{}/v1/relay/boat/connect", addr.port()), tls,
+        ).await.unwrap().0
+    };
+    let mut socket = connect().await;
+    let attempt = || async {
+        let a = post("readiness-attempt").send().await.unwrap().error_for_status().unwrap()
+            .json::<Value>().await.unwrap();
+        assert_eq!(a["generation"], wake.generation);
+        assert_eq!(a["expectedManifestRev"], 41);
+        json!({"generation": a["generation"], "attemptNonce": a["attemptNonce"],
+               "hydratedManifestRev": 41, "toolReadyOk": true, "toolName": "editor"})
+    };
+    let first = attempt().await;
+    let submit = |body: &Value| post("readiness-receipt").json(body).send();
+    assert_eq!(submit(&first).await.unwrap().status(), StatusCode::OK);
+    assert!(gate.snapshot(tenant, vm).billing_active);
+    gate.advance_ready_cursor(tenant, vm, 5).unwrap();
+
+    // Register the replacement before the old socket finishes shutting down.
+    let mut replacement = connect().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gate.snapshot(tenant, vm).billing_active {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let second = attempt().await;
+    assert_ne!(first["attemptNonce"], second["attemptNonce"]);
+    assert_eq!(submit(&first).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(submit(&second).await.unwrap().status(), StatusCode::OK);
+    let _ = socket.close(None).await;
+    assert_eq!(gate.advance_ready_cursor(tenant, vm, 2).unwrap(), 7);
+    replacement.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gate.snapshot(tenant, vm).billing_active {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(post("readiness-attempt").send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    // A bounce before the next tick consumes zero seconds, even at a
+    // nonzero cursor. No overlapping range or extra settlement is allowed.
+    let mut bounced = connect().await;
+    assert_eq!(submit(&attempt().await).await.unwrap().status(), StatusCode::OK);
+    bounced.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gate.snapshot(tenant, vm).billing_active {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(post("readiness-attempt").send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    let intervals: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT cursor_start_sec,cursor_end_sec FROM workspace_meter_intervals
+         WHERE vm_id=$1 AND kind='paid' ORDER BY cursor_start_sec",
+    ).bind(vm).fetch_all(db.admin_pool()).await.unwrap();
+    assert_eq!(intervals, [(0, 5), (5, 7)]);
+    let settlements: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM workspace_settlement_outbox WHERE vm_id=$1",
+    ).bind(vm).fetch_one(db.admin_pool()).await.unwrap();
+    assert_eq!(settlements, 2);
+    task.abort();
+    db.cleanup().await;
+}

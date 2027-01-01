@@ -17,7 +17,7 @@ use bp_ent_core::user_policy::{
     self, Capability, CapabilityDiffEntry, CapabilityMeta, EffectiveUserPolicy, OrgGovernancePolicy,
     OverrideState, SeatTierInfo, UserPermissionOverrides, UserPolicyConstraints,
 };
-use bp_ent_core::{audit, auth, Error, Permission, Principal, Result, Role, SeatTier, Tx, UserId};
+use bp_ent_core::{audit, auth, AuthKind, Error, Permission, Principal, Result, Role, SeatTier, Tx, UserId};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1480,14 +1480,21 @@ struct ApprovalsQuery {
 /// The approval queue. Visible to admins and to any role that is an approver
 /// for at least one gate; each caller only sees the gates they can approve.
 async fn list_approvals(State(st): State<ApiState>, p: Principal, Query(q): Query<ApprovalsQuery>) -> Result<Json<Vec<ApprovalOut>>> {
+    if p.auth == AuthKind::DeviceToken {
+        return Err(Error::Forbidden);
+    }
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
     let (_, gates) = policy::load(&mut tx, p.tenant_id).await?;
     let admin = p.can(Permission::AdminManage);
-    let my_gates: Vec<String> = ApprovalGates::GATES
-        .iter()
-        .filter(|g| gates.rule(g).map(|r| r.approvers.contains(&p.role)).unwrap_or(false))
-        .map(|g| g.to_string())
-        .collect();
+    let my_gates: Vec<String> = if p.scopes == bp_ent_core::rbac::Scopes::All {
+        ApprovalGates::GATES
+            .iter()
+            .filter(|g| gates.rule(g).map(|r| r.approvers.contains(&p.role)).unwrap_or(false))
+            .map(|g| g.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
     if !admin && my_gates.is_empty() {
         return Err(Error::Forbidden);
     }
@@ -1624,6 +1631,7 @@ async fn decide_approval(State(st): State<ApiState>, p: Principal, Path(id): Pat
         if !is_bot_approval_gate(&gate) {
             return Err(Error::invalid("scoped grants are only supported for bot approval gates"));
         }
+        p.require(Permission::BotsGrant)?;
         let subject: String = row.get("subject");
         let bot_id: Uuid = row.get("requested_by");
         // Subject format from `admit_action`: "bot:<bot_id>:<capability>:<resource_kind>:<resource>"

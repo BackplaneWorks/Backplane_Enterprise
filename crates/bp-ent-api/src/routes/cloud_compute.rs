@@ -7,10 +7,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use bp_ent_core::{http::with_auth, Error, Permission, Principal, Result};
+use bp_ent_core::{audit, http::with_auth, user_policy, Error, Permission, Principal, Result};
 use bp_ent_relay::{
     credit_ledger::{
-        GenerationBillingSnapshot, IntervalKind, SponsorHandoffWithReservationRequest,
+        CreditGrantKind, GenerationBillingSnapshot, IntervalKind, SponsorHandoffWithReservationRequest,
         WorkspaceCreditLedger, STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
     },
     lifecycle::{CheckpointOutcome, WorkspaceLifecycleController, WorkspaceMeterRuntime},
@@ -47,6 +47,8 @@ pub fn router(relay: RelayState, readiness: ReadinessGate) -> Router {
         Router::new()
             .route("/v1/cloud-compute", get(status).post(command))
             .route("/v1/cloud-compute/export", post(export_files))
+            .route("/v1/cloud-compute/credits", get(list_credits))
+            .route("/v1/cloud-compute/credits/grant", post(grant_credits))
             .with_state(ComputeState {
                 relay,
                 readiness,
@@ -350,6 +352,155 @@ async fn export_files(
     ))
 }
 
+#[derive(Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+struct CreditAccountRow {
+    user_id: Uuid,
+    name: String,
+    email: String,
+    #[serde(serialize_with = "as_credits")]
+    balance_credits: i64,
+    #[serde(serialize_with = "as_credits")]
+    reserved_credits: i64,
+    #[serde(serialize_with = "as_credits")]
+    spent_this_period_credits: i64,
+    #[serde(serialize_with = "as_optional_credits")]
+    monthly_cap_credits: Option<i64>,
+}
+
+fn as_credits<S: serde::Serializer>(microcredits: &i64, s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_f64(*microcredits as f64 / MICROCREDITS_PER_CREDIT)
+}
+
+fn as_optional_credits<S: serde::Serializer>(
+    microcredits: &Option<i64>,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match microcredits {
+        Some(value) => as_credits(value, s),
+        None => s.serialize_none(),
+    }
+}
+
+#[derive(Serialize)]
+struct CreditAccounts {
+    accounts: Vec<CreditAccountRow>,
+}
+
+const CREDIT_ACCOUNT_SELECT: &str = "SELECT u.id AS user_id, COALESCE(u.name, '') AS name, u.email::text AS email,
+            COALESCE(a.balance_microcredits, 0) AS balance_credits,
+            COALESCE(a.reserved_microcredits, 0) AS reserved_credits,
+            CASE WHEN a.period_started_at
+                      < date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                 THEN 0 ELSE COALESCE(a.spent_this_period_microcredits, 0)
+            END AS spent_this_period_credits,
+            a.monthly_cap_microcredits AS monthly_cap_credits
+       FROM users u
+       LEFT JOIN workspace_credit_accounts a
+         ON (a.tenant_id, a.user_id) = (u.tenant_id, u.id)
+      WHERE u.tenant_id = $1";
+
+/// Every member's Cloud Workspace credit account (zeroes for members who have
+/// never been granted credits), for whoever manages billing.
+async fn list_credits(
+    State(state): State<ComputeState>,
+    principal: Principal,
+) -> Result<Json<CreditAccounts>> {
+    principal.require(Permission::BillingManage)?;
+    let mut tx = state.relay.ctx.db.tenant_tx(principal.tenant_id).await?;
+    let accounts = sqlx::query_as::<_, CreditAccountRow>(&format!(
+        "{CREDIT_ACCOUNT_SELECT} AND u.status = 'active' ORDER BY lower(u.email::text), u.id"
+    ))
+    .bind(principal.tenant_id.0)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(CreditAccounts { accounts }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GrantRequest {
+    user_id: Uuid,
+    /// Whole credits; negative claws back unreserved credits.
+    credits: i64,
+    reason: Option<String>,
+    idempotency_key: String,
+}
+
+#[derive(Serialize)]
+struct GrantResponse {
+    /// `false` when this idempotency key had already been applied.
+    applied: bool,
+    account: CreditAccountRow,
+}
+
+/// The most one grant may move (10,000 credits = $100): a typo is not a windfall.
+const MAX_GRANT_CREDITS: i64 = 10_000;
+
+/// Add credits to a member's account (or claw unreserved credits back). This is
+/// the only way credits enter an account until plan-included and purchased
+/// credits are wired to billing; it is audited and idempotent.
+async fn grant_credits(
+    State(state): State<ComputeState>,
+    principal: Principal,
+    Json(request): Json<GrantRequest>,
+) -> Result<Json<GrantResponse>> {
+    principal.require(Permission::BillingManage)?;
+    if request.credits == 0 || request.credits.abs() > MAX_GRANT_CREDITS {
+        return Err(Error::invalid(
+            "credits must be a non-zero whole number of at most 10,000 either way",
+        ));
+    }
+    let reason = request
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty());
+    if reason.is_some_and(|reason| reason.chars().any(char::is_control)) {
+        return Err(Error::invalid("reason must be one line of text"));
+    }
+    let tenant = principal.tenant_id;
+    let mut tx = state.relay.ctx.db.tenant_tx(tenant).await?;
+    let outcome = WorkspaceCreditLedger::grant_credits_tx(
+        &mut tx,
+        tenant,
+        request.user_id,
+        request.credits * MICROCREDITS_PER_CREDIT as i64,
+        CreditGrantKind::AdminGrant,
+        reason,
+        Some(principal.user_id.0),
+        &request.idempotency_key,
+    )
+    .await?;
+    if outcome.applied {
+        audit::append(
+            &mut tx,
+            &principal,
+            "cloud_compute.credits_granted",
+            &format!("user:{}", request.user_id),
+            serde_json::json!({
+                "credits": request.credits,
+                "reason": reason,
+                "balance_microcredits": outcome.account.balance_microcredits,
+            }),
+        )
+        .await?;
+    }
+    let account = sqlx::query_as::<_, CreditAccountRow>(&format!(
+        "{CREDIT_ACCOUNT_SELECT} AND u.id = $2"
+    ))
+    .bind(tenant.0)
+    .bind(request.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(GrantResponse {
+        applied: outcome.applied,
+        account,
+    }))
+}
+
 async fn read_status(state: &ComputeState, principal: &Principal) -> Result<ComputeStatus> {
     if !principal.can(Permission::VmManage) {
         principal.require(Permission::VmUse)?;
@@ -391,6 +542,20 @@ async fn read_status(state: &ComputeState, principal: &Principal) -> Result<Comp
     .bind(user)
     .fetch_optional(&mut *tx)
     .await?;
+    // The admin-set compute credit cap (org policy, tightened per user) is the
+    // source of truth for the account's monthly cap. Every wake and handoff
+    // reads status first, so the ledger always reserves against the current cap.
+    let org_policy = user_policy::load_org_governance_policy(&mut tx, tenant).await?;
+    let overrides = user_policy::load_user_overrides(&mut tx, tenant, principal.user_id).await?;
+    let policy_cap = match (
+        org_policy.monthly_compute_credit_cap,
+        overrides.constraints.monthly_compute_credit_cap,
+    ) {
+        (Some(org), Some(own)) => Some(org.min(own)),
+        (cap, None) | (None, cap) => cap,
+    }
+    .map(|credits| credits.saturating_mul(MICROCREDITS_PER_CREDIT as i64));
+    WorkspaceCreditLedger::set_monthly_cap_tx(&mut tx, tenant, user, policy_cap).await?;
     tx.commit().await?;
 
     let home = if let Some(row) = home {
@@ -657,6 +822,7 @@ mod tests {
         let tenant = db.tenant("compute").await;
         let owner = db.user(tenant, Role::OrgAdmin).await;
         let other = db.user(tenant, Role::Engineer).await;
+        let other_id = other.user_id.0;
         let ctx = db.app_ctx();
         let vm = Uuid::new_v4();
         let mut tx = ctx.db.tenant_tx(tenant).await.unwrap();
@@ -670,7 +836,8 @@ mod tests {
             .await
             .unwrap();
         let ca = Arc::new(bp_ent_relay::BoatCa::generate_ephemeral("compute-test").unwrap());
-        let relay = RelayState::with_ca(ctx.clone(), ca);
+        let mut relay = RelayState::with_ca(ctx.clone(), ca);
+        relay.provisioner = Arc::new(bp_ent_relay::LocalMockProvisioner::default());
         let readiness = relay.readiness_gate.clone();
         let controller = Arc::new(WorkspaceLifecycleController::with_store_and_checkpoint(
             relay.provisioner.clone(),
@@ -893,6 +1060,14 @@ mod tests {
         assert_eq!(receipt.ready_seconds, 270);
         assert_eq!(receipt.viewer_charges, 1.99998);
         assert_eq!(receipt.charges, 2.99997);
+        // The session's spend left the payers' balances; nothing stays reserved.
+        assert!((stopped.viewer_balance_credits - (50.0 - 1.99998)).abs() < 1e-9);
+        let other_account = ledger
+            .get_credit_account(tenant, other_id)
+            .await
+            .unwrap();
+        assert_eq!(other_account.balance_microcredits, 50_000_000 - 999_990);
+        assert_eq!(other_account.reserved_microcredits, 0);
         assert!(
             !ledger
                 .summarize_generation(tenant, vm, generation)
@@ -900,6 +1075,147 @@ mod tests {
                 .unwrap()
                 .billing_active
         );
+    }
+
+    #[tokio::test]
+    async fn credits_are_granted_by_billing_admins_and_capped_by_policy() {
+        use bp_ent_core::{testkit::TestDb, Role};
+        let Some(db) = TestDb::new(crate::migrators().into_iter().skip(1)).await else {
+            return;
+        };
+        let tenant = db.tenant("credits").await;
+        let admin = db.user(tenant, Role::OrgAdmin).await;
+        let engineer = db.user(tenant, Role::Engineer).await;
+        let ctx = db.app_ctx();
+        let vm = Uuid::new_v4();
+        let mut tx = ctx.db.tenant_tx(tenant).await.unwrap();
+        sqlx::query("INSERT INTO boat_vms (id, tenant_id, assigned_user_id, name) VALUES ($1, $2, $3, 'Bench')")
+            .bind(vm).bind(tenant.0).bind(engineer.user_id.0).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let ca = Arc::new(bp_ent_relay::BoatCa::generate_ephemeral("credits-test").unwrap());
+        let mut relay = RelayState::with_ca(ctx.clone(), ca);
+        relay.provisioner = Arc::new(bp_ent_relay::LocalMockProvisioner::default());
+        let readiness = relay.readiness_gate.clone();
+        let controller = Arc::new(WorkspaceLifecycleController::production(
+            ctx.db.clone(),
+            relay.provisioner.clone(),
+            readiness.clone(),
+            relay.registry.clone(),
+        ));
+        let meter = Arc::new(WorkspaceMeterRuntime::new(
+            ctx.db.clone(),
+            readiness.clone(),
+            controller,
+        ));
+        let state = ComputeState {
+            relay,
+            readiness,
+            meter,
+        };
+        let grant = |credits: i64, key: &str| {
+            Json(
+                serde_json::from_value::<GrantRequest>(serde_json::json!({
+                    "userId": engineer.user_id.0, "credits": credits,
+                    "reason": "pilot", "idempotencyKey": key,
+                }))
+                .unwrap(),
+            )
+        };
+
+        // Unfunded: the workspace exists but the portal has nothing to offer yet.
+        assert!(read_status(&state, &engineer).await.unwrap().workspace.is_none());
+        // Only whoever manages billing sees accounts or moves credits.
+        assert!(matches!(
+            list_credits(State(state.clone()), engineer.clone()).await,
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(
+            grant_credits(State(state.clone()), engineer.clone(), grant(50, "grant-key-1")).await,
+            Err(Error::Forbidden)
+        ));
+        for bad in [0, 10_001, -10_001] {
+            assert!(matches!(
+                grant_credits(State(state.clone()), admin.clone(), grant(bad, "grant-key-0")).await,
+                Err(Error::Invalid(_))
+            ));
+        }
+
+        let Json(first) = grant_credits(State(state.clone()), admin.clone(), grant(50, "grant-key-1"))
+            .await
+            .unwrap();
+        assert!(first.applied);
+        let Json(replay) = grant_credits(State(state.clone()), admin.clone(), grant(50, "grant-key-1"))
+            .await
+            .unwrap();
+        assert!(!replay.applied);
+        assert_eq!(replay.account.balance_credits, 50_000_000);
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE tenant_id = $1 AND action = 'cloud_compute.credits_granted'",
+        )
+        .bind(tenant.0)
+        .fetch_one(db.admin_pool())
+        .await
+        .unwrap();
+        assert_eq!(audited, 1, "a replay is not a second grant");
+
+        let Json(listed) = list_credits(State(state.clone()), admin.clone()).await.unwrap();
+        let listed = serde_json::to_value(&listed).unwrap();
+        let row = listed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["userId"] == serde_json::json!(engineer.user_id.0))
+            .unwrap();
+        assert_eq!(row["balanceCredits"], 50.0);
+        assert_eq!(row["monthlyCapCredits"], serde_json::Value::Null);
+        assert_eq!(listed["accounts"].as_array().unwrap().len(), 2);
+
+        // Funded: the workspace appears and can be woken.
+        let asleep = read_status(&state, &engineer).await.unwrap().workspace.unwrap();
+        assert!(asleep.can_wake);
+        assert_eq!(asleep.viewer_balance_credits, 50.0);
+
+        // The org's compute credit cap now binds the ledger, not just the settings page.
+        let mut tx = ctx.db.tenant_tx(tenant).await.unwrap();
+        user_policy::save_org_governance_policy(
+            &mut tx,
+            &admin,
+            &user_policy::OrgGovernancePolicy {
+                monthly_compute_credit_cap: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let capped = read_status(&state, &engineer).await.unwrap().workspace.unwrap();
+        assert_eq!(capped.viewer_balance_credits, 10.0);
+        let wake = |cap: i64| {
+            Json(
+                serde_json::from_value::<CommandRequest>(serde_json::json!({
+                    "action": "wake", "capCredits": cap, "revision": capped.revision,
+                }))
+                .unwrap(),
+            )
+        };
+        assert!(matches!(
+            command(State(state.clone()), engineer.clone(), wake(20)).await,
+            Err(Error::Conflict(_))
+        ));
+        let (_, Json(woken)) = command(State(state.clone()), engineer.clone(), wake(10))
+            .await
+            .unwrap();
+        assert_eq!(woken.workspace.unwrap().cap_credits, Some(10.0));
+        let Json(listed) = list_credits(State(state), admin).await.unwrap();
+        let listed = serde_json::to_value(&listed).unwrap();
+        let row = listed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["userId"] == serde_json::json!(engineer.user_id.0))
+            .unwrap();
+        assert_eq!((&row["reservedCredits"], &row["monthlyCapCredits"]), (&serde_json::json!(10.0), &serde_json::json!(10.0)));
+        db.cleanup().await;
     }
 
     #[test]

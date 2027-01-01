@@ -92,15 +92,33 @@ struct ActiveTunnel {
     hub: crate::hub_client::HubMux,
 }
 
+// Serialize readiness writes and tunnel handoffs for one VM only. The socket
+// keeps the Arc alive until its disconnect work finishes, even after revocation
+// removes it from the routing table.
+pub(crate) type VmSession = Mutex<Option<(Uuid, String)>>;
+
 #[derive(Clone, Default)]
 pub struct TunnelRegistry {
     tunnels: Arc<RwLock<HashMap<VmKey, ActiveTunnel>>>,
+    sessions: Arc<Mutex<HashMap<VmKey, std::sync::Weak<VmSession>>>>,
     wake_waiters: Arc<RwLock<HashMap<VmKey, Arc<Notify>>>>,
 }
 
 impl TunnelRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) async fn vm_session(&self, tenant_id: TenantId, vm_id: Uuid) -> Arc<VmSession> {
+        let key = VmKey::new(tenant_id, vm_id);
+        let mut sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get(&key).and_then(std::sync::Weak::upgrade) {
+            return session;
+        }
+        sessions.retain(|_, entry| entry.strong_count() != 0);
+        let session = Arc::new(Mutex::new(None));
+        sessions.insert(key, Arc::downgrade(&session));
+        session
     }
 
     /// Register a newly authenticated Boat VM outbound mTLS tunnel.
@@ -390,9 +408,9 @@ impl TunnelRegistry {
     }
 
     /// A hub-client frame payload from the VM: to the control plane's own mux, never to the desktop session.
-    pub async fn hub_client_from_vm(&self, tenant_id: TenantId, vm_id: Uuid, payload: &[u8]) {
+    pub async fn hub_client_from_vm(&self, tenant_id: TenantId, vm_id: Uuid, session_id: Uuid, payload: &[u8]) {
         let tunnel = self.tunnels.read().await.get(&VmKey::new(tenant_id, vm_id)).cloned();
-        if let Some(t) = tunnel {
+        if let Some(t) = tunnel.filter(|t| t.session_id == session_id) {
             *t.last_heartbeat.lock().await = OffsetDateTime::now_utc();
             t.hub.deliver(payload).await;
         }
@@ -405,6 +423,7 @@ impl TunnelRegistry {
         &self,
         tenant_id: TenantId,
         vm_id: Uuid,
+        session_id: Uuid,
         packet: TunnelPacket,
     ) -> Result<()> {
         let key = VmKey::new(tenant_id, vm_id);
@@ -413,6 +432,7 @@ impl TunnelRegistry {
             .read()
             .await
             .get(&key)
+            .filter(|t| t.session_id == session_id)
             .cloned()
             .ok_or(Error::NotFound)?;
         *tunnel.last_heartbeat.lock().await = OffsetDateTime::now_utc();
@@ -505,7 +525,7 @@ mod tests {
 
         // Frames from the VM fan out to both concurrent clients.
         let reply = TunnelPacket::Bin(b"vm-broadcast".to_vec());
-        reg.forward_from_vm(tenant_a, vm_id, reply.clone()).await.unwrap();
+        reg.forward_from_vm(tenant_a, vm_id, sess_a, reply.clone()).await.unwrap();
         assert_eq!(from_vm_1.recv().await.unwrap(), reply);
         assert_eq!(from_vm_2.recv().await.unwrap(), reply);
 
@@ -513,7 +533,7 @@ mod tests {
         reg.detach_client(tenant_a, vm_id, c1).await;
         assert_eq!(reg.active_client_count(tenant_a, vm_id).await, 1);
         let reply2 = TunnelPacket::Bin(b"only-c2".to_vec());
-        reg.forward_from_vm(tenant_a, vm_id, reply2.clone()).await.unwrap();
+        reg.forward_from_vm(tenant_a, vm_id, sess_a, reply2.clone()).await.unwrap();
         assert_eq!(from_vm_2.recv().await.unwrap(), reply2);
 
         // Enforcing MAX_CLIENTS_PER_VM returns 409 Conflict when full.
@@ -535,11 +555,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retiring_socket_cannot_deliver_to_replacement_clients() {
+        let reg = TunnelRegistry::new();
+        let tenant = TenantId::new();
+        let vm = Uuid::new_v4();
+        let (old, _, shutdown) = reg.register_vm(tenant, vm).await;
+        let (new, _, _) = reg.register_vm(tenant, vm).await;
+        assert!(*shutdown.borrow());
+        let (_, mut rx, _) = reg.attach_client(tenant, vm, Uuid::new_v4()).await.unwrap();
+        let packet = TunnelPacket::Bin(vec![42]);
+        assert!(reg.forward_from_vm(tenant, vm, old, packet.clone()).await.is_err());
+        reg.unregister_vm(tenant, vm, old).await;
+        assert!(rx.try_recv().is_err());
+        reg.forward_from_vm(tenant, vm, new, packet.clone()).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), packet);
+    }
+
+    #[tokio::test]
     async fn stalled_observer_never_blocks_fan_out_to_live_client() {
         let reg = TunnelRegistry::new();
         let tenant = TenantId::new();
         let vm_id = Uuid::new_v4();
-        let (_sess, _vm_rx, _shut) = reg.register_vm(tenant, vm_id).await;
+        let (sess, _vm_rx, _shut) = reg.register_vm(tenant, vm_id).await;
 
         // c_slow never reads its receiver; c_live actively consumes frames.
         let c_slow = Uuid::new_v4();
@@ -551,7 +588,7 @@ mod tests {
         let start = std::time::Instant::now();
         for i in 0..260u32 {
             let pkt = TunnelPacket::Bin(i.to_be_bytes().to_vec());
-            reg.forward_from_vm(tenant, vm_id, pkt.clone()).await.unwrap();
+            reg.forward_from_vm(tenant, vm_id, sess, pkt.clone()).await.unwrap();
             assert_eq!(rx_live.recv().await.unwrap(), pkt);
         }
         assert!(

@@ -15,12 +15,13 @@
 use crate::common::RateLimiter;
 use crate::mcp::{self, Kv, SealedConfig};
 use crate::skills;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use bp_ent_core::crypto::sha256;
 use bp_ent_core::policy::{self, McpSkillPolicy};
-use bp_ent_core::{AppCtx, AuthKind, Error, Permission, Principal, Result, Role, TenantId, Tx};
+use bp_ent_core::user_policy;
+use bp_ent_core::{AppCtx, AuthKind, Error, Permission, Principal, Result, Role, SeatTier, TenantId, Tx, UserId};
 use bp_ent_relay::VerifiedBoatIdentity;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -363,7 +364,18 @@ fn fingerprint(pol: &McpSkillPolicy, servers: &[HubMcpServer], skills: &[HubSkil
 
 // ---------------------------------------------------------------- handlers
 
-async fn user_hub_config(State(ctx): State<AppCtx>, p: Principal) -> Result<Json<HubConfigOut>> {
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UserConfigQuery {
+    #[serde(default)]
+    have_fingerprint: Option<String>,
+}
+
+async fn user_hub_config(
+    State(ctx): State<AppCtx>,
+    p: Principal,
+    Query(q): Query<UserConfigQuery>,
+) -> Result<Json<HubConfigOut>> {
     if p.auth == AuthKind::DeviceToken {
         return Err(Error::Forbidden);
     }
@@ -371,7 +383,7 @@ async fn user_hub_config(State(ctx): State<AppCtx>, p: Principal) -> Result<Json
         return Err(Error::Forbidden);
     }
     let mut tx = ctx.db.tenant_tx(p.tenant_id).await?;
-    let out = build_hub_config(&ctx, &mut tx, p.tenant_id, Some((p.user_id.0, p.role)), None).await?;
+    let out = build_hub_config(&ctx, &mut tx, p.tenant_id, Some((p.user_id.0, p.role)), q.have_fingerprint.as_deref()).await?;
     tx.commit().await?;
     Ok(Json(out))
 }
@@ -387,6 +399,16 @@ async fn vm_hub_config(
     }
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let mut tx = st.ctx.db.tenant_tx(identity.tenant_id).await?;
+
+    let tenant_active: Option<bool> = sqlx::query_scalar(
+        "SELECT status = 'active' FROM tenants WHERE id = $1",
+    )
+    .bind(identity.tenant_id.0)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if tenant_active != Some(true) {
+        return Err(Error::Forbidden);
+    }
 
     let vm_row = sqlx::query("SELECT state, assigned_user_id FROM boat_vms WHERE tenant_id = $1 AND id = $2")
         .bind(identity.tenant_id.0)
@@ -413,19 +435,39 @@ async fn vm_hub_config(
         return Err(Error::Unauthorized);
     }
 
-    // Resolve the assigned active user (if any) so personal servers/skills and
-    // role-scoped org entries match the person using this remote hub.
+    // Resolve the assigned active user (if any) using their effective policy
+    // (role + seat_tier + per-user overrides + org hard-denies) so personal
+    // servers/skills and role-scoped org entries match what they are actually
+    // allowed to use on this remote hub.
     let assigned_id: Option<Uuid> = vm_row.get("assigned_user_id");
     let user = match assigned_id {
         Some(uid) => {
-            let urow = sqlx::query("SELECT role, status FROM users WHERE tenant_id = $1 AND id = $2")
+            let urow = sqlx::query("SELECT role, status, seat_tier FROM users WHERE tenant_id = $1 AND id = $2")
                 .bind(identity.tenant_id.0)
                 .bind(uid)
                 .fetch_optional(&mut *tx)
                 .await?;
             match urow {
                 Some(r) if r.get::<String, _>("status") == "active" => {
-                    Role::parse(&r.get::<String, _>("role")).ok().filter(|role| role.has(Permission::LlmUse) || role.has(Permission::AdminManage)).map(|role| (uid, role))
+                    if let Ok(role) = Role::parse(&r.get::<String, _>("role")) {
+                        let seat_tier = SeatTier::parse(&r.get::<String, _>("seat_tier"))
+                            .unwrap_or(SeatTier::EnterpriseFull);
+                        let (perms, _) = user_policy::resolve_principal_policy(
+                            &mut tx,
+                            identity.tenant_id,
+                            UserId(uid),
+                            role,
+                            seat_tier,
+                        )
+                        .await?;
+                        if perms.contains(&Permission::LlmUse) || perms.contains(&Permission::AdminManage) {
+                            Some((uid, role))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             }

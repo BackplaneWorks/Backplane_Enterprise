@@ -1,0 +1,47 @@
+[Unit]
+Description=Backplane Enterprise Remote Hub Config Sync (MCP Servers & Skills)
+Documentation=https://github.com/BackplaneWorks/backplane-enterprise
+After=network-online.target bp-vm-cert-ensure.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=boat
+Group=boat
+Environment=HOME=/var/lib/backplane
+Environment=BOAT_HOME=/var/lib/backplane/home
+Environment=CERT_DIR=/etc/backplane-boat/certs
+Environment=CONFIG_SYNC_INTERVAL_SECS=60
+EnvironmentFile=-/etc/backplane-boat/config.env
+
+# Fetches the effective, policy-filtered MCP servers and custom skills for this
+# remote hub over its own mTLS device certificate (`POST /v1/relay/vm/config`),
+# writing mcp.enterprise.json, enterprise-hub-config.json, and managed inline
+# skills under ${BOAT_HOME}/skills/. Revoked or policy-blocked items are removed.
+ExecStart=/usr/local/bin/bp-ent-relay vm-config-sync \
+  --api-url ${RELAY_MTLS_API_URL} \
+  --ca-cert ${CERT_DIR}/ca.pem \
+  --client-cert ${CERT_DIR}/device.crt \
+  --client-key ${CERT_DIR}/device.key \
+  --home ${BOAT_HOME} \
+  --watch ${CONFIG_SYNC_INTERVAL_SECS}
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/backplane/home
+ReadOnlyPaths=/etc/backplane-boat
+
+[Install]
+WantedBy=multi-user.target

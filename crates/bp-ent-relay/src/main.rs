@@ -5,6 +5,7 @@
 //! - `login` / `status` / `logout`: sign a Backplane hub in to Enterprise (browser, no files to edit)
 //! - `connect`: bridge this machine's hub to the person's remote hub with that sign-in
 //! - `vm-secrets-sync`: on a remote hub, fetch the credentials its person granted it
+//! - `vm-config-sync`: on a remote hub, sync policy-filtered MCP servers and custom skills
 //! - `vm-pairing`: on a remote hub, let its person's desktop pair with it (nobody is at the VM)
 //! - `vm-secrets-applied`: on a remote hub, record which sign-in the hub was started with
 
@@ -13,7 +14,7 @@
 use anyhow::{bail, Context};
 use bp_ent_core::{config::env_parse, AppCtx};
 use bp_ent_relay::{
-    bridge, login, vm_pairing, vm_secrets, client_router_with_state, mtls_router_with_state, reap_idle_vms_with_registry,
+    bridge, login, vm_config, vm_pairing, vm_secrets, client_router_with_state, mtls_router_with_state, reap_idle_vms_with_registry,
     MtlsRelayServer, RelayConfig, RelayState,
 };
 use std::collections::HashMap;
@@ -230,12 +231,32 @@ async fn main() -> anyhow::Result<()> {
             let code = vm_secrets::run(cfg, every, f.contains_key("exit-on-provider-change")).await?;
             std::process::exit(code);
         }
+        Some("vm-config-sync") => {
+            let f = parse_flags(&args[1..])?;
+            let cfg = vm_config::ConfigSyncConfig {
+                api_url: one(&f, "api-url")?.to_string(),
+                ca_cert: PathBuf::from(one(&f, "ca-cert")?),
+                client_cert: PathBuf::from(one(&f, "client-cert")?),
+                client_key: PathBuf::from(one(&f, "client-key")?),
+                home: PathBuf::from(one(&f, "home")?),
+            };
+            let every = match f.get("watch") {
+                Some(s) => Some(Duration::from_secs(s.parse::<u64>().context("--watch takes seconds")?.max(5))),
+                None => None,
+            };
+            return vm_config::run(cfg, every).await;
+        }
         Some("serve") | None => {}
-        Some(other) => bail!("unknown subcommand {other:?} (expected serve | login | status | connect | logout | boat-agent | desktop-bridge | desktop-link | desktop-unlink | vm-secrets-sync | vm-secrets-applied | vm-pairing)"),
+        Some(other) => bail!("unknown subcommand {other:?} (expected serve | login | status | connect | logout | boat-agent | desktop-bridge | desktop-link | desktop-unlink | vm-secrets-sync | vm-secrets-applied | vm-config-sync | vm-pairing)"),
     }
 
     let ctx = AppCtx::from_env().await?;
     let mut state = RelayState::from_ctx(ctx)?;
+    state.provisioner = bp_ent_relay::ec2_provisioner::tier_provisioner_from_env(
+        state.ctx.db.clone(),
+        state.ctx.cipher.clone(),
+    )
+    .await?;
     let idle_secs: u64 = env_parse("BP_RELAY_IDLE_TIMEOUT_SECS", 900)?;
     state.config = RelayConfig {
         idle_timeout: Duration::from_secs(idle_secs),

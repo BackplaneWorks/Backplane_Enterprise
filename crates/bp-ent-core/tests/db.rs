@@ -67,6 +67,7 @@ async fn rls_refuses_writes_into_another_tenant() {
     let me = db.user(a, Role::Engineer).await;
     let res = sqlx::query("UPDATE users SET tenant_id = $2 WHERE id = $1").bind(me.user_id.0).bind(b.0).execute(&mut *tx).await;
     assert!(res.is_err());
+    drop(tx);
     db.cleanup().await;
 }
 
@@ -197,6 +198,7 @@ async fn concurrent_audit_appends_keep_one_unbroken_chain() {
     }
     let mut tx = ctx.db.tenant_tx(a).await.unwrap();
     assert_eq!(audit::verify_chain(&mut tx, a).await.unwrap(), 25);
+    drop(tx);
     db.cleanup().await;
 }
 
@@ -366,6 +368,7 @@ async fn approval_gate_needs_a_second_person_in_a_browser() {
         assert!(actions.iter().any(|a| a == want), "{want} missing from {actions:?}");
     }
     audit::verify_chain(&mut tx, a).await.unwrap();
+    drop(tx);
     db.cleanup().await;
 }
 
@@ -400,6 +403,7 @@ async fn policy_changes_need_an_admin_and_are_audited() {
     let actions: Vec<String> = audit::list(&mut tx, a, None, 10).await.unwrap().into_iter().map(|e| e.action).collect();
     assert!(actions.contains(&"llm_policy.updated".to_string()));
     assert!(actions.contains(&"approval_gates.updated".to_string()));
+    drop(tx);
     db.cleanup().await;
 }
 

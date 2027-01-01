@@ -21,7 +21,11 @@ grep -q '192\.168\.0\.0/16' "${NFT_FILE}"
 grep -q '169\.254\.169\.254/32' "${NFT_FILE}"
 grep -q 'fd00:ec2::254/128' "${NFT_FILE}"
 if command -v nft >/dev/null 2>&1; then
-    nft -c -f "${NFT_FILE}"
+    if [[ "$(id -u)" -eq 0 ]]; then
+        nft -c -f "${NFT_FILE}"
+    else
+        echo "  (skipping live 'nft -c' check: requires root/CAP_NET_ADMIN)"
+    fi
 fi
 
 echo "[3/6] Verifying Firecracker jailer hardening invariants..."
@@ -36,6 +40,9 @@ grep -q '25000 100000' "${JAILER_SH}"
 grep -q '296M' "${JAILER_SH}"
 grep -q '128' "${JAILER_SH}"
 grep -q '"mem_size_mib": 256' "${JAILER_SH}"
+grep -q 'stage_file_ro "\${KERNEL_IMG}" "\${CHROOT_ROOT}/vmlinux"' "${JAILER_SH}"
+grep -q 'stage_file_ro "\${ROOTFS_SQFS}" "\${CHROOT_ROOT}/rootfs.squashfs"' "${JAILER_SH}"
+grep -q 'mknod "\${CHROOT_ROOT}/overlay.ext4" b' "${JAILER_SH}"
 
 echo "[4/6] Verifying LUKS2 ephemeral overlay invariants (RAM-only key, zero host mount)..."
 LUKS_SH="${MICROVM_DIR}/luks2-overlay.sh"

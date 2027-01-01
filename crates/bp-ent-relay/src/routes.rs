@@ -4,7 +4,7 @@
 use crate::guard::{ensure_may_start, AllowAll, ComputeGate, GuardConfig};
 use crate::ca::{BoatCa, VerifiedBoatIdentity, MAX_DEVICE_CERT_TTL_SECS};
 use crate::lifecycle::{
-    record_usage_in_tx, LocalMockProvisioner, NoopUsageMeterSink, UsageMeterSink, UsageRecord,
+    record_usage_in_tx, NoopUsageMeterSink, UsageMeterSink, UsageRecord,
     VmProvisioner, VmState,
 };
 use crate::protocol::{RelayChannel, RelayFrame, MAX_WS_MESSAGE_BYTES};
@@ -93,7 +93,8 @@ impl RelayState {
             ctx,
             ca,
             registry: TunnelRegistry::new(),
-            provisioner: Arc::new(LocalMockProvisioner::default()),
+            // Refuses until the server (or a test) says what backs its VMs.
+            provisioner: Arc::new(crate::lifecycle::UnavailableProvisioner::cloud_workspace()),
             meter_sink: Arc::new(NoopUsageMeterSink),
             config: RelayConfig::default(),
             gate: Arc::new(AllowAll),
@@ -192,6 +193,8 @@ pub struct BoatVmDto {
     /// so the response is unchanged for every deployment that has it off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Compute tier: `"bot_home"`, `"cloud_workspace"`, or `"desktop"`.
+    pub vm_tier: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,6 +205,9 @@ pub struct CreateVmRequest {
     pub region: Option<String>,
     pub kicad_version: Option<String>,
     pub always_on: Option<bool>,
+    /// Compute tier: `"cloud_workspace"` (default) or `"bot_home"`.
+    #[serde(default, alias = "tier")]
+    pub vm_tier: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,7 +283,7 @@ async fn load_vm_dto(
 ) -> Result<BoatVmDto> {
     let row = sqlx::query(
         "SELECT v.id, v.name, v.assigned_user_id, COALESCE(u.email, '') AS assigned_email, \
-                v.region, v.kicad_version, v.state, v.last_active_at, v.kind, v.always_on, \
+                v.region, v.kicad_version, v.state, v.last_active_at, v.kind, v.vm_tier, v.always_on, \
                 (SELECT max(c.expires_at) FROM boat_device_certs c \
                   WHERE c.tenant_id = v.tenant_id AND c.vm_id = v.id AND c.revoked_at IS NULL) AS cert_exp, \
                 COALESCE((SELECT sum(r.duration_seconds) FROM boat_vm_usage_records r \
@@ -343,6 +349,7 @@ async fn row_to_dto(
         always_on: row.get("always_on"),
         managed: kind != KIND_DESKTOP && launches,
         kind: autolink.then_some(kind),
+        vm_tier: row.get("vm_tier"),
     })
 }
 
@@ -467,7 +474,7 @@ async fn list_vms(
     let rows = if is_mgr {
         sqlx::query(
             "SELECT v.id, v.name, v.assigned_user_id, COALESCE(u.email, '') AS assigned_email, \
-                    v.region, v.kicad_version, v.state, v.last_active_at, v.kind, v.always_on, \
+                    v.region, v.kicad_version, v.state, v.last_active_at, v.kind, v.vm_tier, v.always_on, \
                     (SELECT max(c.expires_at) FROM boat_device_certs c \
                       WHERE c.tenant_id = v.tenant_id AND c.vm_id = v.id AND c.revoked_at IS NULL) AS cert_exp, \
                     COALESCE((SELECT sum(r.duration_seconds) FROM boat_vm_usage_records r \
@@ -486,7 +493,7 @@ async fn list_vms(
     } else {
         sqlx::query(
             "SELECT v.id, v.name, v.assigned_user_id, COALESCE(u.email, '') AS assigned_email, \
-                    v.region, v.kicad_version, v.state, v.last_active_at, v.kind, v.always_on, \
+                    v.region, v.kicad_version, v.state, v.last_active_at, v.kind, v.vm_tier, v.always_on, \
                     (SELECT max(c.expires_at) FROM boat_device_certs c \
                       WHERE c.tenant_id = v.tenant_id AND c.vm_id = v.id AND c.revoked_at IS NULL) AS cert_exp, \
                     COALESCE((SELECT sum(r.duration_seconds) FROM boat_vm_usage_records r \
@@ -546,11 +553,52 @@ async fn create_vm(
             v
         }
     };
-    let always_on = req.always_on.unwrap_or(false);
+    let vm_tier = match req.vm_tier.as_deref().map(str::trim) {
+        None | Some("") | Some("cloud_workspace") => "cloud_workspace",
+        Some("bot_home") => "bot_home",
+        Some(_) => {
+            return Err(Error::invalid(
+                "vmTier must be 'cloud_workspace' or 'bot_home'",
+            ));
+        }
+    };
+    if vm_tier == "bot_home" && req.assigned_user_id.is_none() {
+        return Err(Error::invalid("a Bot Home must be assigned to a user"));
+    }
+    if let Some(why) = state.provisioner.refusal(crate::lifecycle::VmTier::parse(vm_tier)?) {
+        return Err(Error::conflict(why));
+    }
+    let always_on = if vm_tier == "bot_home" {
+        true
+    } else {
+        req.always_on.unwrap_or(false)
+    };
 
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     // No VMs at all without entitlement and minutes left (anti-abuse gate).
     ensure_may_start(&mut tx, state.gate.as_ref(), &state.guard, principal.tenant_id).await?;
+    // One active Bot Home per seat holder.
+    if vm_tier == "bot_home" {
+        if let Some(uid) = req.assigned_user_id {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("boat_vm_bot_home|{}|{uid}", principal.tenant_id.0))
+                .execute(&mut *tx)
+                .await?;
+            let existing_home: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM boat_vms WHERE tenant_id = $1 AND assigned_user_id = $2 \
+                 AND vm_tier = 'bot_home' AND state <> 'terminated' LIMIT 1",
+            )
+            .bind(principal.tenant_id.0)
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if existing_home.is_some() {
+                return Err(Error::conflict(
+                    "that person already has an active Bot Home",
+                ));
+            }
+        }
+    }
     // One name, one Cloud Hub, per person (and among those assigned to nobody):
     // two of a person's machines under one name cannot be told apart in any list.
     // The lock makes two requests at once take turns; it ends with the transaction.
@@ -577,8 +625,8 @@ async fn create_vm(
         }));
     }
     sqlx::query(
-        "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, region, kicad_version, state, always_on) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'stopped', $7)",
+        "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, region, kicad_version, state, always_on, vm_tier) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'stopped', $7, $8)",
     )
     .bind(vm_id)
     .bind(principal.tenant_id.0)
@@ -587,6 +635,7 @@ async fn create_vm(
     .bind(&region)
     .bind(&kicad_version)
     .bind(always_on)
+    .bind(vm_tier)
     .execute(&mut *tx)
     .await?;
 
@@ -595,7 +644,7 @@ async fn create_vm(
         &principal,
         "boat_vm.created",
         &format!("vm:{vm_id}"),
-        serde_json::json!({ "region": region, "kicad_version": kicad_version, "always_on": always_on }),
+        serde_json::json!({ "region": region, "kicad_version": kicad_version, "always_on": always_on, "vm_tier": vm_tier }),
     )
     .await?;
 
@@ -634,7 +683,7 @@ async fn update_vm(
     principal.require(Permission::VmManage)?;
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     let row = sqlx::query(
-        "SELECT state, kind, always_on FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+        "SELECT state, kind, vm_tier, always_on FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
     )
     .bind(principal.tenant_id.0)
     .bind(vm_id)
@@ -644,6 +693,11 @@ async fn update_vm(
     refuse_desktop(&state, &row, "a desktop hub starts and stops on its own computer")?;
     if VmState::parse(&row.get::<String, _>("state"))? == VmState::Terminated {
         return Err(Error::conflict("this VM has been terminated"));
+    }
+    if row.get::<String, _>("vm_tier") == "bot_home" && !req.always_on {
+        return Err(Error::invalid(
+            "a Bot Home is always on and cannot be set to idle-stop",
+        ));
     }
     if row.get::<bool, _>("always_on") != req.always_on {
         // Turning it off starts the idle clock now, not at the last connection.
@@ -717,7 +771,7 @@ async fn wake_vm(
 ) -> Result<Json<BoatVmDto>> {
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     let row = sqlx::query(
-        "SELECT assigned_user_id, state, kind FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+        "SELECT assigned_user_id, state, kind, vm_tier FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
     )
     .bind(principal.tenant_id.0)
     .bind(vm_id)
@@ -732,6 +786,11 @@ async fn wake_vm(
     let cur = VmState::parse(&row.get::<String, _>("state"))?;
     if cur == VmState::Terminated {
         return Err(Error::conflict("this VM has been terminated"));
+    }
+    // Also for a row that says `running`: with nothing behind it, "awake" would be untrue.
+    let tier = crate::lifecycle::VmTier::parse(&row.get::<String, _>("vm_tier"))?;
+    if let Some(why) = state.provisioner.refusal(tier) {
+        return Err(Error::conflict(why));
     }
 
     let now = OffsetDateTime::now_utc();
@@ -1584,7 +1643,7 @@ async fn desktop_link(
     let (vm_id, action) = match reuse {
         Some(id) => {
             sqlx::query(
-                "UPDATE boat_vms SET name = $3, link_token_id = $4, state = 'running', last_active_at = now() \
+                "UPDATE boat_vms SET name = $3, link_token_id = $4, state = 'running', vm_tier = 'desktop', last_active_at = now() \
                  WHERE tenant_id = $1 AND id = $2",
             )
             .bind(principal.tenant_id.0)
@@ -1620,8 +1679,8 @@ async fn desktop_link(
             }
             let id = Uuid::new_v4();
             sqlx::query(
-                "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, region, state, kind, device_id, link_token_id) \
-                 VALUES ($1, $2, $3, $4, '', 'running', 'desktop', $5, $6)",
+                "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, region, state, kind, vm_tier, device_id, link_token_id) \
+                 VALUES ($1, $2, $3, $4, '', 'running', 'desktop', 'desktop', $5, $6)",
             )
             .bind(id)
             .bind(principal.tenant_id.0)
@@ -1969,51 +2028,53 @@ async fn desktop_ws_connect(
 }
 
 pub(crate) async fn desktop_session_still_valid(state: &RelayState, principal: &Principal, vm_id: Uuid) -> bool {
-    let Ok(mut tx) = state.ctx.db.tenant_tx(principal.tenant_id).await else {
-        return false;
-    };
-    let tok_row = sqlx::query(
-        "SELECT (t.revoked_at IS NULL AND t.expires_at > now() AND u.status = 'active') AS ok, u.role \
-         FROM auth_tokens t JOIN users u ON u.tenant_id = t.tenant_id AND u.id = t.user_id \
-         WHERE t.tenant_id = $1 AND t.id = $2",
-    )
-    .bind(principal.tenant_id.0)
-    .bind(principal.token_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .ok()
-    .flatten();
+    // Both desktop and phone sockets outlive their handshake principal.
+    // Re-resolve governance and permissions just as a fresh sign-in would.
+    let check = async {
+        let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
+        let kind = match principal.auth {
+            AuthKind::Session => "s",
+            AuthKind::UserToken => "u",
+            AuthKind::DeviceToken => return Err(Error::Forbidden),
+        };
+        let row = sqlx::query(
+            "SELECT u.role, u.seat_tier, t.scopes, v.assigned_user_id \
+             FROM auth_tokens t \
+             JOIN tenants o ON o.id = t.tenant_id \
+             JOIN users u ON u.tenant_id = t.tenant_id AND u.id = t.user_id \
+             JOIN boat_vms v ON v.tenant_id = t.tenant_id AND v.id = $5 \
+             WHERE t.tenant_id = $1 AND t.id = $2 AND t.user_id = $3 AND t.kind = $4 \
+               AND t.revoked_at IS NULL AND t.expires_at > now() \
+               AND u.status = 'active' AND o.status = 'active' AND v.state = 'running' \
+               AND (v.kind = 'cloud' OR ($6 AND v.assigned_user_id = t.user_id))",
+        )
+        .bind(principal.tenant_id.0)
+        .bind(principal.token_id)
+        .bind(principal.user_id.0)
+        .bind(kind)
+        .bind(vm_id)
+        .bind(state.desktop_autolink)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Forbidden)?;
 
-    let vm_row = sqlx::query(
-        "SELECT state, assigned_user_id FROM boat_vms \
-         WHERE tenant_id = $1 AND id = $2 AND (kind = 'cloud' OR ($3 AND assigned_user_id = $4))",
-    )
-    .bind(principal.tenant_id.0)
-    .bind(vm_id)
-    .bind(state.desktop_autolink)
-    .bind(principal.user_id.0)
-    .fetch_optional(&mut *tx)
-    .await
-    .ok()
-    .flatten();
-
-    let _ = tx.commit().await;
-    let (Some(tok_row), Some(vm_row)) = (tok_row, vm_row) else {
-        return false;
+        let mut refreshed = principal.clone();
+        refreshed.role = bp_ent_core::Role::parse(row.get("role"))?;
+        refreshed.seat_tier = bp_ent_core::SeatTier::parse(row.get("seat_tier"))?;
+        refreshed.scopes = bp_ent_core::rbac::Scopes::parse(&row.get::<Vec<String>, _>("scopes"));
+        let (permissions, capabilities) = bp_ent_core::user_policy::resolve_principal_policy(
+            &mut tx,
+            refreshed.tenant_id,
+            refreshed.user_id,
+            refreshed.role,
+            refreshed.seat_tier,
+        ).await?;
+        refreshed.effective_permissions = Some(permissions);
+        refreshed.effective_capabilities = Some(capabilities);
+        tx.commit().await?;
+        check_vm_connect_access(&refreshed, row.get("assigned_user_id"))
     };
-    let tok_ok: bool = tok_row.get("ok");
-    let role_str: String = tok_row.get("role");
-    let Ok(current_role) = bp_ent_core::Role::parse(&role_str) else {
-        return false;
-    };
-    let mut refreshed = principal.clone();
-    refreshed.role = current_role;
-
-    let vm_state: String = vm_row.get("state");
-    let assigned: Option<Uuid> = vm_row.get("assigned_user_id");
-    tok_ok
-        && vm_state == "running"
-        && check_vm_connect_access(&refreshed, assigned).is_ok()
+    check.await.is_ok()
 }
 
 async fn open_desktop_session_record(
@@ -2397,10 +2458,19 @@ async fn handle_boat_socket(
     identity: VerifiedBoatIdentity,
     socket: WebSocket,
 ) {
-    let (session_id, mut from_clients_rx, mut shutdown_rx) = state
-        .registry
-        .register_vm(identity.tenant_id, identity.vm_id)
-        .await;
+    let session = state.registry.vm_session(identity.tenant_id, identity.vm_id).await;
+    let (session_id, mut from_clients_rx, mut shutdown_rx) = {
+        let mut owner = session.lock().await;
+        // Complete the previous tunnel's metering transition before exposing
+        // its successor. The retiring socket may still be draining frames.
+        if owner.is_some() {
+            handle_workspace_tunnel_disconnect(&state, identity.tenant_id, identity.vm_id).await;
+        }
+        let registered = state.registry.register_vm(identity.tenant_id, identity.vm_id).await;
+        state.readiness_gate.on_connect(identity.tenant_id, identity.vm_id, &identity.serial_hex);
+        *owner = Some((registered.0, identity.serial_hex.clone()));
+        registered
+    };
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let secs_left = (identity.not_after - OffsetDateTime::now_utc())
@@ -2443,9 +2513,7 @@ async fn handle_boat_socket(
                             break;
                         }
                         if let Ok(ch) = RelayFrame::validate_bin_header(&bytes) {
-                            if matches!(ch, RelayChannel::HealthPing) {
-                                state.registry.touch_heartbeat(identity.tenant_id, identity.vm_id).await;
-                            } else if should_touch_vm_activity(ch)
+                            if should_touch_vm_activity(ch)
                                 && last_activity_touch.is_none_or(|t| t.elapsed() >= ACTIVITY_TOUCH_THROTTLE)
                             {
                                 last_activity_touch = Some(Instant::now());
@@ -2454,13 +2522,13 @@ async fn handle_boat_socket(
                             if matches!(ch, RelayChannel::HubClient) {
                                 // The control plane's own client (phones), never the desktop session.
                                 if let Ok(frame) = RelayFrame::decode_bin(&bytes) {
-                                    state.registry.hub_client_from_vm(identity.tenant_id, identity.vm_id, &frame.payload).await;
+                                    state.registry.hub_client_from_vm(identity.tenant_id, identity.vm_id, session_id, &frame.payload).await;
                                 }
                                 continue;
                             }
                             let _ = state
                                 .registry
-                                .forward_from_vm(identity.tenant_id, identity.vm_id, TunnelPacket::Bin(bytes.to_vec()))
+                                .forward_from_vm(identity.tenant_id, identity.vm_id, session_id, TunnelPacket::Bin(bytes.to_vec()))
                                 .await;
                         }
                     }
@@ -2472,21 +2540,19 @@ async fn handle_boat_socket(
                             break;
                         }
                         if let Ok(frame) = RelayFrame::decode_json(&txt) {
-                            if matches!(frame.channel, RelayChannel::HealthPing) {
-                                state.registry.touch_heartbeat(identity.tenant_id, identity.vm_id).await;
-                            } else if should_touch_vm_activity(frame.channel)
+                            if should_touch_vm_activity(frame.channel)
                                 && last_activity_touch.is_none_or(|t| t.elapsed() >= ACTIVITY_TOUCH_THROTTLE)
                             {
                                 last_activity_touch = Some(Instant::now());
                                 touch_vm_activity(&state.ctx, identity.tenant_id, identity.vm_id).await;
                             }
                             if matches!(frame.channel, RelayChannel::HubClient) {
-                                state.registry.hub_client_from_vm(identity.tenant_id, identity.vm_id, &frame.payload).await;
+                                state.registry.hub_client_from_vm(identity.tenant_id, identity.vm_id, session_id, &frame.payload).await;
                                 continue;
                             }
                             let _ = state
                                 .registry
-                                .forward_from_vm(identity.tenant_id, identity.vm_id, TunnelPacket::Json(frame))
+                                .forward_from_vm(identity.tenant_id, identity.vm_id, session_id, TunnelPacket::Json(frame))
                                 .await;
                         }
                     }
@@ -2525,12 +2591,34 @@ async fn handle_boat_socket(
         }
     }
 
+    let mut owner = session.lock().await;
+    if owner.as_ref().map(|(id, _)| *id) != Some(session_id) {
+        return;
+    }
+    *owner = None;
     state
         .registry
         .unregister_vm(identity.tenant_id, identity.vm_id, session_id)
         .await;
 
     handle_workspace_tunnel_disconnect(&state, identity.tenant_id, identity.vm_id).await;
+}
+
+// Bind both HTTP operations to the live WebSocket and its certificate.
+// Keep the per-VM guard through the DB writes and the gate transition.
+async fn readiness_session(
+    state: &RelayState,
+    identity: &VerifiedBoatIdentity,
+) -> Result<tokio::sync::OwnedMutexGuard<Option<(Uuid, String)>>> {
+    let session = state.registry.vm_session(identity.tenant_id, identity.vm_id).await;
+    let owner = session.lock_owned().await;
+    if owner.as_ref().map(|(_, serial)| serial) != Some(&identity.serial_hex)
+        || !state.registry.is_connected(identity.tenant_id, identity.vm_id).await
+        || !boat_cert_and_vm_still_valid(state, identity).await
+    {
+        return Err(Error::Forbidden);
+    }
+    Ok(owner)
 }
 
 /// Mint a server-issued readiness `attempt_nonce` over authenticated mTLS.
@@ -2540,11 +2628,16 @@ async fn workspace_readiness_attempt(
     State(state): State<RelayState>,
     Extension(identity): Extension<VerifiedBoatIdentity>,
 ) -> Result<Json<serde_json::Value>> {
+    let _session = readiness_session(&state, &identity).await?;
+    if state.readiness_gate.snapshot(identity.tenant_id, identity.vm_id).billing_active {
+        return Err(Error::conflict("workspace is already ready"));
+    }
     let (generation, expected_manifest_rev): (i64, i64) = {
         let mut tx = state.ctx.db.tenant_tx(identity.tenant_id).await?;
         let row = sqlx::query(
             "SELECT workspace_generation, s3_manifest_rev \
-             FROM boat_vms WHERE tenant_id = $1 AND id = $2",
+             FROM boat_vms WHERE tenant_id = $1 AND id = $2 \
+               AND vm_tier = 'cloud_workspace' AND kind <> 'desktop'",
         )
         .bind(identity.tenant_id.0)
         .bind(identity.vm_id)
@@ -2558,6 +2651,14 @@ async fn workspace_readiness_attempt(
         )
     };
 
+    let restore_url = if expected_manifest_rev > 0 {
+        crate::ec2_provisioner::workspace_snapshot_url(
+            identity.tenant_id, identity.vm_id, expected_manifest_rev,
+            crate::ec2_provisioner::S3SyncMethod::GetObject,
+        ).await?
+    } else {
+        None
+    };
     let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(state.ctx.db.clone());
     let attempt = ledger
         .mint_attempt_nonce(
@@ -2577,6 +2678,7 @@ async fn workspace_readiness_attempt(
     );
     Ok(Json(serde_json::json!({
         "attemptNonce": attempt.attempt_nonce,
+        "restoreUrl": restore_url,
         "generation": attempt.generation,
         "expectedManifestRev": attempt.expected_manifest_rev,
     })))
@@ -2598,13 +2700,21 @@ struct GuestReadinessReceiptReq {
 async fn workspace_readiness_receipt(
     State(state): State<RelayState>,
     Extension(identity): Extension<VerifiedBoatIdentity>,
-    conn_nonce: Option<Extension<crate::mtls_server::ConnectionAttemptNonce>>,
     Json(req): Json<GuestReadinessReceiptReq>,
 ) -> Result<Json<serde_json::Value>> {
-    let effective_nonce = match conn_nonce {
-        Some(Extension(c)) if c.attempt_nonce == req.attempt_nonce => c.attempt_nonce,
-        _ => req.attempt_nonce,
+    let _session = readiness_session(&state, &identity).await?;
+    let receipt = crate::mtls_server::ReadinessReceiptSubmission {
+        tenant_id: identity.tenant_id,
+        vm_id: identity.vm_id,
+        generation: req.generation,
+        attempt_nonce: req.attempt_nonce,
+        hydrated_manifest_rev: req.hydrated_manifest_rev,
+        tool_name: req.tool_name.clone(),
+        tool_ready_ok: req.tool_ready_ok,
+        cert_serial: identity.serial_hex.clone(),
     };
+    state.readiness_gate.validate_receipt(&receipt)
+        .map_err(|reason| Error::conflict(format!("readiness receipt rejected: {reason}")))?;
 
     // 1. Require an active credit reservation for (tenant_id, vm_id, generation)
     //    before accepting a receipt or opening any paid interval.
@@ -2641,7 +2751,7 @@ async fn workspace_readiness_receipt(
             tenant_id: identity.tenant_id,
             vm_id: identity.vm_id,
             generation: req.generation,
-            attempt_nonce: effective_nonce,
+            attempt_nonce: req.attempt_nonce,
             expected_manifest_rev: req.hydrated_manifest_rev,
             tool_name: req.tool_name.clone(),
             tool_ready_ok: req.tool_ready_ok,
@@ -2661,20 +2771,31 @@ async fn workspace_readiness_receipt(
         )
         .await?;
 
+    // Only a verified receipt ends the free outage. An authenticated
+    // connection alone may still be restoring the workspace.
+    let mut tx = state.ctx.db.tenant_tx(identity.tenant_id).await?;
+    sqlx::query(
+        "UPDATE workspace_meter_intervals SET wall_ended_at = now(), \
+         wall_duration_sec = GREATEST(0, EXTRACT(EPOCH FROM (now() - wall_started_at))::bigint) \
+         WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 \
+           AND kind = 'outage' AND wall_ended_at IS NULL",
+    )
+    .bind(identity.tenant_id.0)
+    .bind(identity.vm_id)
+    .bind(req.generation)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
     // 3. Commit to the in-memory ReadinessGate only after Postgres succeeded.
     let gate_snap = state
         .readiness_gate
-        .accept_receipt(&crate::mtls_server::ReadinessReceiptSubmission {
-            tenant_id: identity.tenant_id,
-            vm_id: identity.vm_id,
-            generation: req.generation,
-            attempt_nonce: effective_nonce,
-            hydrated_manifest_rev: req.hydrated_manifest_rev,
-            tool_name: req.tool_name,
-            tool_ready_ok: req.tool_ready_ok,
-            cert_serial: identity.serial_hex,
-        })
+        .accept_receipt(&receipt)
         .map_err(|reason| Error::conflict(format!("readiness receipt rejected: {reason}")))?;
+
+    if let Some((_, mux)) = state.registry.hub_client(identity.tenant_id, identity.vm_id).await {
+        mux.mark_ready(req.generation);
+    }
 
     Ok(Json(serde_json::json!({
         "accepted": true,
@@ -2698,46 +2819,74 @@ async fn handle_workspace_tunnel_disconnect(
         return;
     };
     let ledger = crate::credit_ledger::WorkspaceCreditLedger::new(state.ctx.db.clone());
-    let _ = ledger
-        .invalidate_attempt_nonces(tenant_id, vm_id, generation)
-        .await;
+    if let Err(error) = ledger.invalidate_attempt_nonces(tenant_id, vm_id, generation).await {
+        tracing::error!(%tenant_id, %vm_id, %error, "failed to invalidate workspace attempts");
+    }
 
-    let open_paid: Option<(Uuid, Option<Uuid>)> = match state.ctx.db.tenant_tx(tenant_id).await {
-        Ok(mut tx) => {
-            // A normal Cloud Hub has no credit ledger. Do not create one
-            // merely because its tunnel closed on stop or a network change.
-            if matches!(is_credit_metered(&mut tx, tenant_id, vm_id).await, Ok(false)) {
-                return;
-            }
-            let row = sqlx::query(
-                "SELECT transition_id, sponsor_user_id FROM workspace_meter_intervals \
-                 WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 \
-                   AND kind = 'paid' AND cursor_end_sec IS NULL",
+    // The schema forbids empty paid ranges. A reconnect before the next
+    // metering tick must neither invent a billable second nor leave an open
+    // range that overlaps the next receipt. Keep its transition as free time.
+    let result: Result<Option<Uuid>> = async {
+        let mut tx = state.ctx.db.tenant_tx(tenant_id).await?;
+        let row = sqlx::query(
+            "SELECT transition_id, sponsor_user_id, cursor_start_sec FROM workspace_meter_intervals \
+             WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 \
+               AND kind = 'paid' AND cursor_end_sec IS NULL FOR UPDATE",
+        )
+        .bind(tenant_id.0)
+        .bind(vm_id)
+        .bind(generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            // Unmetered hubs must stay eligible for the idle reaper, which
+            // excludes any VM with a workspace meter history.
+            let sponsor = sqlx::query_scalar(
+                "SELECT sponsor_user_id FROM workspace_generation_reservations \
+                 WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 AND status = 'active' \
+                   AND NOT EXISTS (SELECT 1 FROM workspace_meter_intervals \
+                     WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 \
+                       AND kind = 'outage' AND wall_ended_at IS NULL)",
             )
             .bind(tenant_id.0)
             .bind(vm_id)
             .bind(generation)
             .fetch_optional(&mut *tx)
-            .await
-            .ok()
-            .flatten();
-            let _ = tx.commit().await;
-            row.map(|r| (r.get("transition_id"), r.get("sponsor_user_id")))
+            .await?;
+            tx.commit().await?;
+            return Ok(sponsor);
+        };
+        let tid: Uuid = row.get("transition_id");
+        if row.get::<i64, _>("cursor_start_sec") == cursor_sec {
+            sqlx::query(
+                "UPDATE workspace_meter_intervals SET kind = 'outage', rate_microcredits_per_sec = 0, \
+                 cursor_start_sec = NULL, wall_ended_at = now(), wall_duration_sec = 0 \
+                 WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 AND transition_id = $4",
+            )
+            .bind(tenant_id.0)
+            .bind(vm_id)
+            .bind(generation)
+            .bind(tid)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        } else {
+            tx.commit().await?;
+            ledger.close_paid_interval(tenant_id, vm_id, generation, tid, cursor_sec).await?;
         }
-        Err(_) => None,
-    };
-
-    let sponsor_user_id = if let Some((tid, suid)) = open_paid {
-        let _ = ledger
-            .close_paid_interval(tenant_id, vm_id, generation, tid, cursor_sec.max(1))
-            .await;
-        suid
-    } else {
-        None
+        Ok(row.get("sponsor_user_id"))
+    }.await;
+    let sponsor_user_id = match result {
+        Ok(Some(sponsor)) => Some(sponsor),
+        Ok(None) => return,
+        Err(error) => {
+            tracing::error!(%tenant_id, %vm_id, %error, "failed to close workspace meter on disconnect");
+            return;
+        }
     };
 
     let now = OffsetDateTime::now_utc();
-    let _ = ledger
+    if let Err(error) = ledger
         .record_free_interval(
             tenant_id,
             vm_id,
@@ -2748,7 +2897,10 @@ async fn handle_workspace_tunnel_disconnect(
             now,
             None,
         )
-        .await;
+        .await
+    {
+        tracing::error!(%tenant_id, %vm_id, %error, "failed to record workspace outage");
+    }
 }
 
 #[cfg(test)]
@@ -2770,6 +2922,49 @@ mod tests {
             effective_capabilities: None,
             token_id: Uuid::new_v4(),
         }
+    }
+
+    #[tokio::test]
+    async fn live_session_rechecks_policy_seat_scope_and_tenant() {
+        let Some(db) = bp_ent_core::testkit::TestDb::new([crate::migrator()]).await else { return };
+        let tenant = db.tenant("live-access").await;
+        let owner = db.user(tenant, Role::OrgAdmin).await;
+        let token = db.token(&owner, AuthKind::UserToken).await;
+        let state = RelayState::with_ca(db.app_ctx(), Arc::new(BoatCa::generate_ephemeral("test").unwrap()));
+        // Retain the original handshake principal across every policy change.
+        let principal = bp_ent_core::auth::verify_token(&state.ctx.db, &token).await.unwrap();
+        let vm = Uuid::new_v4();
+        sqlx::query("INSERT INTO boat_vms (id, tenant_id, name, state, assigned_user_id)
+                     VALUES ($1, $2, 'live', 'running', $3)")
+            .bind(vm).bind(tenant.0).bind(owner.user_id.0).execute(db.admin_pool()).await.unwrap();
+        let valid = || desktop_session_still_valid(&state, &principal, vm);
+        assert!(valid().await);
+        sqlx::query("INSERT INTO user_permission_overrides (tenant_id, user_id, overrides) VALUES ($1, $2, $3)")
+            .bind(tenant.0).bind(owner.user_id.0)
+            .bind(serde_json::json!({"capabilities":{"compute.vm.use":"deny"}}))
+            .execute(db.admin_pool()).await.unwrap();
+        assert!(!valid().await, "new deny must override the cached grant");
+        sqlx::query("DELETE FROM user_permission_overrides WHERE user_id = $1")
+            .bind(owner.user_id.0).execute(db.admin_pool()).await.unwrap();
+        assert!(valid().await);
+        sqlx::query("UPDATE auth_tokens SET scopes = '{parts:read}' WHERE id = $1")
+            .bind(principal.token_id).execute(db.admin_pool()).await.unwrap();
+        assert!(!valid().await, "narrowed token");
+        sqlx::query("UPDATE auth_tokens SET scopes = '{*}' WHERE id = $1")
+            .bind(principal.token_id).execute(db.admin_pool()).await.unwrap();
+        sqlx::query("UPDATE boat_vms SET assigned_user_id = NULL WHERE id = $1")
+            .bind(vm).execute(db.admin_pool()).await.unwrap();
+        assert!(valid().await);
+        sqlx::query("UPDATE users SET seat_tier = 'bot_only' WHERE id = $1")
+            .bind(owner.user_id.0).execute(db.admin_pool()).await.unwrap();
+        assert!(!valid().await, "an unassigned VM requires VmManage");
+        sqlx::query("UPDATE users SET seat_tier = 'enterprise_full' WHERE id = $1")
+            .bind(owner.user_id.0).execute(db.admin_pool()).await.unwrap();
+        assert!(valid().await);
+        sqlx::query("UPDATE tenants SET status = 'suspended' WHERE id = $1")
+            .bind(tenant.0).execute(db.admin_pool()).await.unwrap();
+        assert!(!valid().await, "suspended tenant");
+        db.cleanup().await;
     }
 
     #[test]

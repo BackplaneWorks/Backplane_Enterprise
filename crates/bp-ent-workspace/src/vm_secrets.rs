@@ -188,20 +188,63 @@ struct SyncPush {
 /// A grant row joined with its secret, its granter and its remote hub.
 const GRANT_COLS: &str = "g.secret_id, g.granted_by, g.created_at AS granted_at, g.synced_version, g.synced_at, \
     v.scope, v.owner_user_id, v.name, v.allowed_roles, v.version, v.value_enc, \
-    u.status AS granter_status, u.role AS granter_role, u.email AS granter_email, b.assigned_user_id, \
+    u.status AS granter_status, u.role AS granter_role, u.seat_tier AS granter_seat_tier, u.email AS granter_email, \
+    o.status AS tenant_status, b.assigned_user_id, \
     g.assignment_gen, b.assignment_gen AS vm_assignment_gen";
 
 const GRANT_FROM: &str = "FROM vm_secret_grants g \
     JOIN vault_secrets v ON v.tenant_id = g.tenant_id AND v.id = g.secret_id \
     JOIN users u ON u.tenant_id = g.tenant_id AND u.id = g.granted_by \
+    JOIN tenants o ON o.id = g.tenant_id \
     JOIN boat_vms b ON b.tenant_id = g.tenant_id AND b.id = g.vm_id";
 
-/// Does this grant still deliver? The granter must be active, still be the
-/// Boat's person (or, for an unassigned remote hub, still manage remote hubs), and still
-/// be able to reveal the secret.
-fn grant_live(row: &sqlx::postgres::PgRow) -> bool {
+/// Resolve effective permissions (org hard-denies + seat tier + per-user
+/// overrides + role defaults) for each distinct active granter in `rows`.
+async fn resolve_granter_perms(
+    tx: &mut Tx,
+    tenant: bp_ent_core::TenantId,
+    rows: &[sqlx::postgres::PgRow],
+) -> Result<HashMap<Uuid, Vec<Permission>>> {
+    let mut out = HashMap::new();
+    for row in rows {
+        let granter: Uuid = row.get("granted_by");
+        if out.contains_key(&granter) {
+            continue;
+        }
+        if row.get::<String, _>("granter_status") != "active"
+            || row.get::<String, _>("tenant_status") != "active"
+        {
+            continue;
+        }
+        let Ok(role) = Role::parse(&row.get::<String, _>("granter_role")) else {
+            continue;
+        };
+        let Ok(seat_tier) = bp_ent_core::SeatTier::parse(&row.get::<String, _>("granter_seat_tier")) else {
+            continue;
+        };
+        let (perms, _) = bp_ent_core::user_policy::resolve_principal_policy(
+            tx,
+            tenant,
+            bp_ent_core::UserId(granter),
+            role,
+            seat_tier,
+        )
+        .await?;
+        out.insert(granter, perms);
+    }
+    Ok(out)
+}
+
+/// Does this grant still deliver? The tenant and granter must be active, the
+/// granter must still be the Boat's person (or, for an unassigned remote hub,
+/// still manage remote hubs), and the granter's effective policy (org
+/// hard-denies, seat tier, per-user overrides, role) must still allow
+/// revealing the secret and using the remote hub.
+fn grant_live(row: &sqlx::postgres::PgRow, granter_perms: &HashMap<Uuid, Vec<Permission>>) -> bool {
     let granter: Uuid = row.get("granted_by");
-    if row.get::<String, _>("granter_status") != "active" {
+    if row.get::<String, _>("tenant_status") != "active"
+        || row.get::<String, _>("granter_status") != "active"
+    {
         return false;
     }
     // Made under an earlier tenure of the VM's assignment (it was given to
@@ -210,12 +253,13 @@ fn grant_live(row: &sqlx::postgres::PgRow) -> bool {
         return false;
     }
     let Ok(role) = Role::parse(&row.get::<String, _>("granter_role")) else { return false };
-    if !role.has(Permission::SecretsRead) {
+    let Some(perms) = granter_perms.get(&granter) else { return false };
+    if !perms.contains(&Permission::SecretsRead) {
         return false;
     }
     let boat_ok = match row.get::<Option<Uuid>, _>("assigned_user_id") {
-        Some(owner) => owner == granter && role.has(Permission::VmUse),
-        None => role.has(Permission::VmManage),
+        Some(owner) => owner == granter && perms.contains(&Permission::VmUse),
+        None => perms.contains(&Permission::VmManage),
     };
     if !boat_ok {
         return false;
@@ -229,10 +273,13 @@ fn grant_live(row: &sqlx::postgres::PgRow) -> bool {
 
 /// Of the live grants, the ones a remote hub actually loads: when two share a
 /// name, the personal secret wins over the org one (as `vault/resolve`).
-fn effective(rows: &[sqlx::postgres::PgRow]) -> Vec<&sqlx::postgres::PgRow> {
-    let mut out: Vec<&sqlx::postgres::PgRow> = Vec::new();
+fn effective<'a>(
+    rows: &'a [sqlx::postgres::PgRow],
+    granter_perms: &HashMap<Uuid, Vec<Permission>>,
+) -> Vec<&'a sqlx::postgres::PgRow> {
+    let mut out: Vec<&'a sqlx::postgres::PgRow> = Vec::new();
     // rows are ordered by name, personal first
-    for r in rows.iter().filter(|r| grant_live(r)) {
+    for r in rows.iter().filter(|r| grant_live(r, granter_perms)) {
         let name: String = r.get("name");
         if !out.iter().any(|o| o.get::<String, _>("name") == name) {
             out.push(r);
@@ -276,8 +323,9 @@ async fn list_grants(State(st): State<GrantState>, p: Principal, Path(vm): Path<
     let mut tx = st.ctx.db.tenant_tx(p.tenant_id).await?;
     usable_vm(&mut tx, &p, vm).await?;
     let rows = grant_rows(&mut tx, p.tenant_id, vm, false).await?;
+    let granter_perms = resolve_granter_perms(&mut tx, p.tenant_id, &rows).await?;
     tx.commit().await?;
-    let loaded: Vec<Uuid> = effective(&rows).iter().map(|r| r.get("secret_id")).collect();
+    let loaded: Vec<Uuid> = effective(&rows, &granter_perms).iter().map(|r| r.get("secret_id")).collect();
     Ok(Json(
         rows.iter()
             .map(|r| {
@@ -410,12 +458,17 @@ async fn vm_sync(State(st): State<SyncState>, identity: Option<Extension<Verifie
         return Err(Error::TooManyRequests);
     }
     let mut tx = st.ctx.db.tenant_tx(identity.tenant_id).await?;
-    let vm_state: Option<String> = sqlx::query_scalar("SELECT state FROM boat_vms WHERE tenant_id = $1 AND id = $2")
-        .bind(identity.tenant_id.0)
-        .bind(identity.vm_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if !matches!(vm_state.as_deref(), Some("provisioning" | "running")) {
+    let vm_row: Option<(String, String)> = sqlx::query_as(
+        "SELECT b.state, o.status FROM boat_vms b JOIN tenants o ON o.id = b.tenant_id WHERE b.tenant_id = $1 AND b.id = $2",
+    )
+    .bind(identity.tenant_id.0)
+    .bind(identity.vm_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if !matches!(
+        vm_row.as_ref().map(|(s, o)| (s.as_str(), o.as_str())),
+        Some(("provisioning" | "running", "active"))
+    ) {
         return Err(Error::Forbidden);
     }
     // TLS proves the certificate was issued; this proves it was not revoked.
@@ -432,8 +485,9 @@ async fn vm_sync(State(st): State<SyncState>, identity: Option<Extension<Verifie
     }
 
     let rows = grant_rows(&mut tx, identity.tenant_id, identity.vm_id, true).await?;
+    let granter_perms = resolve_granter_perms(&mut tx, identity.tenant_id, &rows).await?;
     let mut secrets = Vec::new();
-    for row in effective(&rows) {
+    for row in effective(&rows, &granter_perms) {
         let id: Uuid = row.get("secret_id");
         let name: String = row.get("name");
         let version: i32 = row.get("version");

@@ -45,6 +45,30 @@ relay:
     clientPort: 8081
     mtlsPort: 8443
 
+# What runs cloud VMs and Bot Homes. Empty counts as unset.
+vm:
+  # `ec2`, or `manual` when people enroll their own machines. Empty: cloud VMs are refused.
+  provisioner: ""
+  # `ec2` (a dedicated machine each) or `firecracker`. Empty: Bot Homes are refused.
+  botHomeProvisioner: ""
+  # The next five are required for `ec2`.
+  awsRegion: ""
+  amiId: ""
+  subnetId: ""
+  securityGroupId: ""
+  relayMtlsUrl: ""
+  # Optional. Keep numbers in quotes.
+  relayApiUrl: ""
+  relayMtlsApiUrl: ""
+  arch: ""
+  instanceType: ""
+  instanceProfile: ""
+  volumeGb: ""
+  assignPublicIp: ""
+  kicadVersion: ""
+  workspaceS3Bucket: ""
+  workspaceS3Region: ""
+
 web:
   standalone:
     enabled: false

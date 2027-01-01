@@ -80,6 +80,8 @@ async fn me(State(st): State<ApiState>, p: Principal) -> Result<Json<MeOut>> {
         false
     } else if p.can(Permission::AdminManage) {
         true
+    } else if p.scopes != Scopes::All {
+        false
     } else {
         policy::ApprovalGates::GATES
             .iter()

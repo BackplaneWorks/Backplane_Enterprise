@@ -1061,3 +1061,317 @@ async fn pg_credit_ledger_overlap_nonce_handoff_save_drain_and_outbox() {
     assert_eq!(snap.free_save_drain_sec, 45);
     assert!(!snap.billing_active);
 }
+
+// ============================================================================
+// Settlement debit, grants and period rollover (migration 0210)
+// ============================================================================
+
+async fn seed_metered_vm(tdb: &TestDb, tenant: TenantId, owner: Uuid) -> Uuid {
+    let vm_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, vm_tier, arch)
+         VALUES ($1, $2, 'ws', $3, 'cloud_workspace', 'x86_64')",
+    )
+    .bind(vm_id)
+    .bind(tenant.0)
+    .bind(owner)
+    .execute(tdb.admin_pool())
+    .await
+    .unwrap();
+    vm_id
+}
+
+/// Mint + accept a readiness receipt and open the paid interval at `cursor`.
+async fn become_ready(
+    ledger: &WorkspaceCreditLedger,
+    tenant: TenantId,
+    vm_id: Uuid,
+    generation: i64,
+    sponsor: Uuid,
+    cursor: i64,
+) -> Uuid {
+    let attempt = ledger.mint_attempt_nonce(tenant, vm_id, generation, 0).await.unwrap();
+    ledger
+        .accept_readiness_receipt(&ReadinessReceiptSubmission {
+            tenant_id: tenant,
+            vm_id,
+            generation,
+            attempt_nonce: attempt.attempt_nonce,
+            expected_manifest_rev: 0,
+            tool_name: "kicad".into(),
+            tool_ready_ok: true,
+            cert_serial: "0123456789abcdef".into(),
+        })
+        .await
+        .unwrap();
+    ledger
+        .open_paid_interval(
+            tenant,
+            vm_id,
+            generation,
+            tenant,
+            Some(sponsor),
+            cursor,
+            STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC,
+        )
+        .await
+        .unwrap()
+        .transition_id
+}
+
+#[tokio::test]
+async fn pg_closed_paid_interval_debits_sponsor_once_and_release_returns_only_the_rest() {
+    use bp_ent_core::Role;
+    use bp_ent_relay::credit_ledger::CreditGrantKind;
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+    let tenant = tdb.tenant("debit").await;
+    let owner = tdb.user(tenant, Role::Engineer).await.user_id.0;
+    let vm_id = seed_metered_vm(&tdb, tenant, owner).await;
+    let ledger = WorkspaceCreditLedger::new(tdb.app_ctx().db);
+    let cr = 1_000_000_i64;
+    let rate = STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC;
+
+    ledger
+        .grant_credits(tenant, owner, 50 * cr, CreditGrantKind::AdminGrant, None, None, "seed-owner-50")
+        .await
+        .unwrap();
+    let wake = ledger.wake_reserve_generation(tenant, vm_id, 1, owner, 20 * cr).await.unwrap();
+    assert_eq!(wake.account.available_microcredits, 30 * cr);
+
+    // 900 ready seconds, then a reconnect closes the interval.
+    let t1 = become_ready(&ledger, tenant, vm_id, wake.generation, owner, 0).await;
+    let (closed, outbox) = ledger
+        .close_paid_interval(tenant, vm_id, wake.generation, t1, 900)
+        .await
+        .unwrap();
+    let charge1 = 900 * rate;
+    assert_eq!(outbox.microcredits_charged, charge1);
+    let acct = ledger.get_credit_account(tenant, owner).await.unwrap();
+    assert_eq!(acct.balance_microcredits, 50 * cr - charge1, "spend leaves the balance");
+    assert_eq!(acct.reserved_microcredits, 20 * cr - charge1, "and leaves the reservation");
+    assert_eq!(acct.spent_this_period_microcredits, charge1);
+    assert_eq!(acct.available_microcredits, 30 * cr, "unreserved balance is untouched mid-session");
+
+    // Re-enqueueing the same interval (retry) never debits twice.
+    ledger.enqueue_settlement(&closed).await.unwrap();
+    assert_eq!(ledger.get_credit_account(tenant, owner).await.unwrap(), acct);
+    let debited: i64 = sqlx::query_scalar(
+        "SELECT microcredits_debited FROM workspace_settlement_outbox WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant.0)
+    .bind(outbox.id)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(debited, charge1);
+
+    // Second ready stretch under the same reservation, then sleep.
+    let t2 = become_ready(&ledger, tenant, vm_id, wake.generation, owner, 900).await;
+    ledger.close_paid_interval(tenant, vm_id, wake.generation, t2, 1000).await.unwrap();
+    let total = 1000 * rate;
+    ledger.release_generation_reservation(tenant, vm_id, wake.generation).await.unwrap().unwrap();
+    let asleep = ledger.get_credit_account(tenant, owner).await.unwrap();
+    assert_eq!(asleep.balance_microcredits, 50 * cr - total);
+    assert_eq!(asleep.reserved_microcredits, 0, "release returns exactly the unsettled remainder");
+    assert_eq!(asleep.available_microcredits, 50 * cr - total);
+    assert_eq!(asleep.spent_this_period_microcredits, total);
+
+    // The next wake reserves against what is actually left.
+    assert!(matches!(
+        ledger.wake_reserve_generation(tenant, vm_id, wake.generation, owner, 50 * cr).await,
+        Err(Error::Conflict(_))
+    ));
+    tdb.cleanup().await;
+}
+
+#[tokio::test]
+async fn pg_handoff_debits_outgoing_sponsor_and_delete_settles_the_open_interval() {
+    use bp_ent_core::Role;
+    use bp_ent_relay::credit_ledger::{CreditGrantKind, SponsorHandoffWithReservationRequest};
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+    let tenant = tdb.tenant("handoff-debit").await;
+    let a = tdb.user(tenant, Role::Engineer).await.user_id.0;
+    let b = tdb.user(tenant, Role::Engineer).await.user_id.0;
+    let vm_id = seed_metered_vm(&tdb, tenant, a).await;
+    let db = tdb.app_ctx().db;
+    let ledger = WorkspaceCreditLedger::new(db.clone());
+    let cr = 1_000_000_i64;
+    let rate = STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC;
+    for (user, key) in [(a, "seed-a-000"), (b, "seed-b-000")] {
+        ledger
+            .grant_credits(tenant, user, 50 * cr, CreditGrantKind::AdminGrant, None, None, key)
+            .await
+            .unwrap();
+    }
+    // A also sponsors something else: that reservation must survive untouched.
+    ledger.reserve_credits(tenant, a, 5 * cr).await.unwrap();
+
+    let wake = ledger.wake_reserve_generation(tenant, vm_id, 1, a, 20 * cr).await.unwrap();
+    become_ready(&ledger, tenant, vm_id, wake.generation, a, 0).await;
+    ledger
+        .handoff_sponsor_with_reservation(&SponsorHandoffWithReservationRequest {
+            tenant_id: tenant,
+            vm_id,
+            generation: wake.generation,
+            cursor_handoff_sec: 600,
+            new_sponsor_tenant_id: tenant,
+            new_sponsor_user_id: b,
+            reserve_microcredits: 10 * cr,
+            rate_microcredits_per_sec: rate,
+        })
+        .await
+        .unwrap();
+    let a_acct = ledger.get_credit_account(tenant, a).await.unwrap();
+    assert_eq!(a_acct.balance_microcredits, 50 * cr - 600 * rate);
+    assert_eq!(a_acct.reserved_microcredits, 5 * cr, "only this generation's reservation is released");
+    assert_eq!(a_acct.spent_this_period_microcredits, 600 * rate);
+    let b_acct = ledger.get_credit_account(tenant, b).await.unwrap();
+    assert_eq!((b_acct.balance_microcredits, b_acct.reserved_microcredits), (50 * cr, 10 * cr));
+
+    // Deleting the workspace closes B's open interval, debits it, frees the rest.
+    let mut tx = db.tenant_tx(tenant).await.unwrap();
+    WorkspaceCreditLedger::close_open_metering_for_vm_tx(&mut tx, tenant, vm_id).await.unwrap();
+    tx.commit().await.unwrap();
+    let b_acct = ledger.get_credit_account(tenant, b).await.unwrap();
+    assert_eq!(b_acct.reserved_microcredits, 0);
+    assert!(b_acct.balance_microcredits < 50 * cr && b_acct.balance_microcredits >= 40 * cr);
+    assert_eq!(b_acct.spent_this_period_microcredits, 50 * cr - b_acct.balance_microcredits);
+    let (charged, debited): (i64, i64) = sqlx::query_as(
+        "SELECT sum(microcredits_charged)::bigint, sum(microcredits_debited)::bigint
+           FROM workspace_settlement_outbox WHERE tenant_id = $1 AND vm_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm_id)
+    .fetch_one(tdb.admin_pool())
+    .await
+    .unwrap();
+    assert_eq!(charged, debited, "every charged microcredit was taken from a sponsor");
+    tdb.cleanup().await;
+}
+
+#[tokio::test]
+async fn pg_grants_are_additive_idempotent_tenant_bound_and_cannot_claw_back_reserved() {
+    use bp_ent_core::Role;
+    use bp_ent_relay::credit_ledger::CreditGrantKind::AdminGrant;
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+    let tenant = tdb.tenant("grants").await;
+    let other_tenant = tdb.tenant("grants-other").await;
+    let admin = tdb.user(tenant, Role::OrgAdmin).await.user_id.0;
+    let user = tdb.user(tenant, Role::Engineer).await.user_id.0;
+    let outsider = tdb.user(other_tenant, Role::Engineer).await.user_id.0;
+    let ledger = WorkspaceCreditLedger::new(tdb.app_ctx().db);
+    let cr = 1_000_000_i64;
+
+    let first = ledger
+        .grant_credits(tenant, user, 30 * cr, AdminGrant, Some("pilot"), Some(admin), "grant-0001")
+        .await
+        .unwrap();
+    assert!(first.applied);
+    assert_eq!(first.account.balance_microcredits, 30 * cr);
+    let replay = ledger
+        .grant_credits(tenant, user, 30 * cr, AdminGrant, Some("pilot"), Some(admin), "grant-0001")
+        .await
+        .unwrap();
+    assert!(!replay.applied);
+    assert_eq!(replay.account.balance_microcredits, 30 * cr);
+    // Same key, different grant: refused rather than silently ignored.
+    assert!(matches!(
+        ledger.grant_credits(tenant, user, 99 * cr, AdminGrant, None, Some(admin), "grant-0001").await,
+        Err(Error::Conflict(_))
+    ));
+    let second = ledger
+        .grant_credits(tenant, user, 20 * cr, AdminGrant, None, Some(admin), "grant-0002")
+        .await
+        .unwrap();
+    assert_eq!(second.account.balance_microcredits, 50 * cr, "grants add, never overwrite");
+
+    // Someone from another tenant is not a member here.
+    assert!(matches!(
+        ledger.grant_credits(tenant, outsider, cr, AdminGrant, None, Some(admin), "grant-0003").await,
+        Err(Error::NotFound)
+    ));
+    for bad in [("short", cr), ("grant-0004", 0)] {
+        assert!(matches!(
+            ledger.grant_credits(tenant, user, bad.1, AdminGrant, None, None, bad.0).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    // Clawback: allowed down to what is reserved, not below.
+    ledger.reserve_credits(tenant, user, 40 * cr).await.unwrap();
+    assert!(matches!(
+        ledger.grant_credits(tenant, user, -11 * cr, AdminGrant, None, Some(admin), "claw-0001").await,
+        Err(Error::Conflict(_))
+    ));
+    let clawed = ledger
+        .grant_credits(tenant, user, -10 * cr, AdminGrant, None, Some(admin), "claw-0002")
+        .await
+        .unwrap();
+    assert_eq!(clawed.account.balance_microcredits, 40 * cr);
+    assert_eq!(clawed.account.available_microcredits, 0);
+    // The refused clawback left no grant row behind.
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM workspace_credit_grants WHERE tenant_id = $1")
+        .bind(tenant.0)
+        .fetch_one(tdb.admin_pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 3);
+    tdb.cleanup().await;
+}
+
+#[tokio::test]
+async fn pg_monthly_cap_counts_real_spend_and_rolls_over_each_month() {
+    use bp_ent_core::Role;
+    use bp_ent_relay::credit_ledger::CreditGrantKind::AdminGrant;
+    let Some(tdb) = TestDb::new([migrator()]).await else {
+        return;
+    };
+    let tenant = tdb.tenant("cap").await;
+    let user = tdb.user(tenant, Role::Engineer).await.user_id.0;
+    let vm_id = seed_metered_vm(&tdb, tenant, user).await;
+    let db = tdb.app_ctx().db;
+    let ledger = WorkspaceCreditLedger::new(db.clone());
+    let cr = 1_000_000_i64;
+    let rate = STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC;
+    ledger.grant_credits(tenant, user, 100 * cr, AdminGrant, None, None, "seed-cap-01").await.unwrap();
+    let mut tx = db.tenant_tx(tenant).await.unwrap();
+    WorkspaceCreditLedger::set_monthly_cap_tx(&mut tx, tenant, user, Some(15 * cr)).await.unwrap();
+    tx.commit().await.unwrap();
+
+    // Spend 900 s (~10 credits) of a 12-credit session.
+    let wake = ledger.wake_reserve_generation(tenant, vm_id, 1, user, 12 * cr).await.unwrap();
+    let t = become_ready(&ledger, tenant, vm_id, wake.generation, user, 0).await;
+    ledger.close_paid_interval(tenant, vm_id, wake.generation, t, 900).await.unwrap();
+    ledger.release_generation_reservation(tenant, vm_id, wake.generation).await.unwrap();
+    let acct = ledger.get_credit_account(tenant, user).await.unwrap();
+    assert_eq!(acct.cap_remaining_microcredits, Some(15 * cr - 900 * rate));
+    // Plenty of balance, but the cap now refuses another 12-credit session.
+    assert!(matches!(
+        ledger.wake_reserve_generation(tenant, vm_id, wake.generation, user, 12 * cr).await,
+        Err(Error::Conflict(_))
+    ));
+
+    // A new calendar month: spend starts from zero, balance does not come back.
+    sqlx::query(
+        "UPDATE workspace_credit_accounts SET period_started_at = period_started_at - interval '1 month'
+          WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(user)
+    .execute(tdb.admin_pool())
+    .await
+    .unwrap();
+    let rolled = ledger.get_credit_account(tenant, user).await.unwrap();
+    assert_eq!(rolled.spent_this_period_microcredits, 0);
+    assert_eq!(rolled.balance_microcredits, 100 * cr - 900 * rate);
+    let again = ledger.wake_reserve_generation(tenant, vm_id, wake.generation, user, 12 * cr).await.unwrap();
+    assert_eq!(again.account.spent_this_period_microcredits, 0);
+    assert_eq!(again.account.cap_remaining_microcredits, Some(3 * cr));
+    tdb.cleanup().await;
+}

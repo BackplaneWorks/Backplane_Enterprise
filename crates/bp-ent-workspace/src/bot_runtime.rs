@@ -38,6 +38,7 @@ pub enum AdmissionDenialReason {
     DigestMismatch,
     OutcomeUnknownNoAutoRetry,
     InsufficientCredits,
+    AlreadyCompleted,
 }
 
 impl AdmissionDenialReason {
@@ -52,6 +53,7 @@ impl AdmissionDenialReason {
             AdmissionDenialReason::DigestMismatch => "bot.deny.digest_mismatch",
             AdmissionDenialReason::OutcomeUnknownNoAutoRetry => "bot.deny.outcome_unknown",
             AdmissionDenialReason::InsufficientCredits => "bot.deny.insufficient_credits",
+            AdmissionDenialReason::AlreadyCompleted => "bot.deny.already_completed",
         }
     }
 }
@@ -71,6 +73,10 @@ pub const ALL_DENIAL_CODES: &[&str] = &[
 /// Credit-metered Cloud Workspace wake denial codes checked when a Bot Home
 /// requests `workspace.wake`.
 pub const WORKSPACE_WAKE_DENIAL_CODES: &[&str] = &["bot.deny.insufficient_credits"];
+
+/// Denial codes for replaying an action whose outcome was already reported
+/// through `POST /v1/relay/vm/bots/act/outcome`.
+pub const ACTION_REPLAY_DENIAL_CODES: &[&str] = &["bot.deny.already_completed"];
 
 /// Credit reservation preflight checked atomically during `workspace.wake`
 /// admission before waking a Tier 2 Credit-Metered Cloud Workspace.
@@ -123,6 +129,89 @@ impl CreditBalanceLookup for FailClosedCreditLookup {
         Box<dyn std::future::Future<Output = Result<Option<SponsorCreditSnapshot>>> + Send + 'a>,
     > {
         Box::pin(async { Ok(None) })
+    }
+}
+
+/// Whole credits per `workspace_credit_accounts` microcredit column unit.
+const MICROCREDITS_PER_CREDIT: i64 = bp_ent_relay::credit_ledger::MICROCREDITS_PER_CREDIT;
+
+/// Convert an authoritative microcredit account row into the whole-credit
+/// snapshot the wake preflight compares against. Rounds against the bot:
+/// spendable amounts round down, amounts already committed round up, and
+/// active reservations count as committed spend against the monthly cap.
+pub fn sponsor_snapshot_from_microcredits(
+    balance: i64,
+    monthly_cap: Option<i64>,
+    spent_this_period: i64,
+    reserved: i64,
+) -> SponsorCreditSnapshot {
+    let committed = spent_this_period.max(0).saturating_add(reserved.max(0));
+    SponsorCreditSnapshot {
+        available_credits: balance.saturating_sub(reserved).max(0) / MICROCREDITS_PER_CREDIT,
+        spend_cap_credits: monthly_cap.map(|cap| cap.max(0) / MICROCREDITS_PER_CREDIT),
+        spent_this_period_credits: committed
+            .saturating_add(MICROCREDITS_PER_CREDIT - 1)
+            / MICROCREDITS_PER_CREDIT,
+    }
+}
+
+/// Authoritative [`CreditBalanceLookup`] over `workspace_credit_accounts`, the
+/// same rows `WorkspaceCreditLedger` reserves against when a wake is actuated.
+///
+/// Fails closed: no named sponsor yields `None`; an active sponsor with no
+/// account row has a zero balance and a zero cap; an unknown or inactive
+/// sponsor yields `None`. This is a read-only preflight: the binding
+/// reservation is still taken atomically by the ledger at wake time.
+pub struct PgCreditLookup {
+    db: bp_ent_core::Db,
+}
+
+impl PgCreditLookup {
+    pub fn new(db: bp_ent_core::Db) -> Self {
+        Self { db }
+    }
+}
+
+impl CreditBalanceLookup for PgCreditLookup {
+    fn lookup_sponsor_credits<'a>(
+        &'a self,
+        tenant_id: TenantId,
+        sponsor_user_id: Option<UserId>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<SponsorCreditSnapshot>>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let Some(sponsor) = sponsor_user_id else {
+                return Ok(None);
+            };
+            let mut tx = self.db.tenant_tx(tenant_id).await?;
+            let row = sqlx::query(
+                "SELECT a.balance_microcredits, a.monthly_cap_microcredits, \
+                        a.spent_this_period_microcredits, a.reserved_microcredits, \
+                        (a.user_id IS NOT NULL) AS has_account \
+                 FROM users u \
+                 LEFT JOIN workspace_credit_accounts a \
+                   ON a.tenant_id = u.tenant_id AND a.user_id = u.id \
+                 WHERE u.tenant_id = $1 AND u.id = $2 AND u.status = 'active'",
+            )
+            .bind(tenant_id.0)
+            .bind(sponsor.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            if !row.get::<bool, _>("has_account") {
+                return Ok(Some(sponsor_snapshot_from_microcredits(0, Some(0), 0, 0)));
+            }
+            Ok(Some(sponsor_snapshot_from_microcredits(
+                row.get("balance_microcredits"),
+                row.get("monthly_cap_microcredits"),
+                row.get("spent_this_period_microcredits"),
+                row.get("reserved_microcredits"),
+            )))
+        })
     }
 }
 
@@ -262,6 +351,20 @@ pub async fn claim_lease(
     .execute(&mut **tx)
     .await?;
 
+    // A takeover orphans whatever the previous term admitted but never reported
+    // on: the old holder may or may not have carried those actions out, so they
+    // are marked `outcome_unknown` and a replay is refused rather than re-run.
+    let orphaned = sqlx::query(
+        "UPDATE bot_action_admissions SET status = 'outcome_unknown' \
+         WHERE tenant_id = $1 AND bot_id = $2 AND term < $3 AND status IN ('reserved', 'running')",
+    )
+    .bind(tenant.0)
+    .bind(bot_id)
+    .bind(next_term)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+
     let token = bot_token::issue(tx, tenant, bot_id, machine_id, next_term, cert_serial, expires_at).await?;
     let actor = BotAuditActor {
         tenant_id: tenant,
@@ -278,7 +381,7 @@ pub async fn claim_lease(
         &actor,
         "bot.lease_claimed",
         &format!("bot:{bot_id}"),
-        serde_json::json!({ "prevTerm": cur_term, "term": next_term }),
+        serde_json::json!({ "prevTerm": cur_term, "term": next_term, "orphanedActions": orphaned }),
     )
     .await?;
 
@@ -592,7 +695,7 @@ async fn admit_action_inner(
     let mut on_behalf_of_name: Option<String> = None;
     if let Some(uid) = req.on_behalf_of {
         let urow = sqlx::query(
-            "SELECT role, status, name FROM users WHERE tenant_id = $1 AND id = $2",
+            "SELECT role, seat_tier, status, name FROM users WHERE tenant_id = $1 AND id = $2",
         )
         .bind(bot.tenant_id.0)
         .bind(uid.0)
@@ -613,7 +716,19 @@ async fn admit_action_inner(
         on_behalf_of_name = Some(urow.get("name"));
         let role = Role::parse(&urow.get::<String, _>("role"))?;
         if let Some(perm) = required_user_permission(&req.capability) {
-            if !role.has(perm) {
+            // The person's effective permissions, not their role's defaults:
+            // seat tier, per-user overrides and org hard-denies all narrow
+            // what a bot may do in their name.
+            let seat_tier = bp_ent_core::SeatTier::parse(&urow.get::<String, _>("seat_tier"))?;
+            let (perms, _) = bp_ent_core::user_policy::resolve_principal_policy(
+                tx,
+                bot.tenant_id,
+                uid,
+                role,
+                seat_tier,
+            )
+            .await?;
+            if !perms.contains(&perm) {
                 return Ok(AdmitOutcome::Denied {
                     reason: AdmissionDenialReason::HumanLacksPermission,
                     rule: format!("human.lacks.{}", perm.scope()),
@@ -813,6 +928,14 @@ async fn admit_action_inner(
                 rule: "admission.outcome_unknown".into(),
             });
         }
+        // A finished action is never handed out again: re-admitting it would
+        // invite the bot to carry out a completed side effect a second time.
+        if matches!(ex_status.as_str(), "succeeded" | "failed" | "cancelled") {
+            return Ok(AdmitOutcome::Denied {
+                reason: AdmissionDenialReason::AlreadyCompleted,
+                rule: format!("admission.{ex_status}"),
+            });
+        }
         return Ok(AdmitOutcome::Admitted {
             admission_id: ex.get("admission_id"),
             term: ex.get("term"),
@@ -917,11 +1040,11 @@ pub async fn apply_scoped_approval_grant(
     Ok(Some(grant_id))
 }
 
-/// Admin/member routes for listing and revoking per-bot capability grants
-/// (`GET /v1/bots/{id}/grants`, `DELETE /v1/bots/{id}/grants/{grant_id}`).
+/// Admin/member routes for listing, creating and revoking per-bot capability grants
+/// (`GET`/`POST /v1/bots/{id}/grants`, `DELETE /v1/bots/{id}/grants/{grant_id}`).
 pub(crate) fn router(ctx: AppCtx) -> Router {
     Router::new()
-        .route("/v1/bots/{id}/grants", get(list_bot_grants))
+        .route("/v1/bots/{id}/grants", get(list_bot_grants).post(create_bot_grant))
         .route("/v1/bots/{id}/grants/{grant_id}", delete(revoke_bot_grant))
         .with_state(ctx)
 }
@@ -977,37 +1100,205 @@ async fn list_bot_grants(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    let out = rows
-        .into_iter()
-        .map(|r| {
-            let exp: Option<OffsetDateTime> = r.get("expires_at");
-            let rev: Option<OffsetDateTime> = r.get("revoked_at");
-            let rk: String = r.get("resource_kind");
-            let res: String = r.get("resource");
-            BotGrantOut {
-                id: r.get("id"),
-                bot_id: r.get("bot_id"),
-                capability: r.get("capability"),
-                resource_ref: ResourceRefOut {
-                    kind: rk.clone(),
-                    id: res.clone(),
-                    name: res.clone(),
-                },
-                resource_kind: rk,
-                resource: res,
-                effect: r.get("effect"),
-                granted_by: GrantedByOut {
-                    id: r.get("granted_by"),
-                    name: r.get("granted_by_name"),
-                },
-                created_at: crate::common::rfc3339(r.get("created_at")),
-                until_revoked: exp.is_none(),
-                expires_at: crate::common::rfc3339_opt(exp),
-                revoked_at: crate::common::rfc3339_opt(rev),
+    Ok(Json(rows.iter().map(grant_out).collect()))
+}
+
+fn grant_out(r: &sqlx::postgres::PgRow) -> BotGrantOut {
+    let exp: Option<OffsetDateTime> = r.get("expires_at");
+    let rev: Option<OffsetDateTime> = r.get("revoked_at");
+    let rk: String = r.get("resource_kind");
+    let res: String = r.get("resource");
+    BotGrantOut {
+        id: r.get("id"),
+        bot_id: r.get("bot_id"),
+        capability: r.get("capability"),
+        resource_ref: ResourceRefOut {
+            kind: rk.clone(),
+            id: res.clone(),
+            name: res.clone(),
+        },
+        resource_kind: rk,
+        resource: res,
+        effect: r.get("effect"),
+        granted_by: GrantedByOut {
+            id: r.get("granted_by"),
+            name: r.get("granted_by_name"),
+        },
+        created_at: crate::common::rfc3339(r.get("created_at")),
+        until_revoked: exp.is_none(),
+        expires_at: crate::common::rfc3339_opt(exp),
+        revoked_at: crate::common::rfc3339_opt(rev),
+    }
+}
+
+/// Most standing grants one bot may hold at once (active, unexpired).
+pub const MAX_ACTIVE_GRANTS_PER_BOT: i64 = 200;
+/// Longest a time-boxed grant may run, matching scoped approval grants.
+pub const MAX_GRANT_DAYS: i64 = 90;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateGrantReq {
+    capability: String,
+    resource_kind: String,
+    resource: String,
+    effect: String,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+fn grant_token_ok(s: &str, max: usize, extra: &[char]) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || extra.contains(&c))
+}
+
+/// Validate the shape of a standing grant. `*` is a whole-field wildcard for
+/// capability and resource kind; a resource may end in one `*` (prefix match).
+/// A wildcard capability can only narrow a bot (`deny`): widening it would
+/// hand out capabilities whose human permission nobody checked.
+pub fn validate_grant_shape(
+    capability: &str,
+    resource_kind: &str,
+    resource: &str,
+    effect: &str,
+) -> Result<()> {
+    if !matches!(effect, "allow" | "deny" | "approve") {
+        return Err(Error::invalid("effect must be allow, deny or approve"));
+    }
+    if capability != "*" && !grant_token_ok(capability, 80, &['.', '_', '-']) {
+        return Err(Error::invalid("capability must be a dotted lowercase name or *"));
+    }
+    if capability == "*" && effect != "deny" {
+        return Err(Error::invalid("a wildcard capability may only be denied"));
+    }
+    if resource_kind != "*" && !grant_token_ok(resource_kind, 40, &['_', '-']) {
+        return Err(Error::invalid("resourceKind must be a lowercase name or *"));
+    }
+    let body = resource.strip_suffix('*').unwrap_or(resource);
+    if resource.is_empty()
+        || resource.len() > 240
+        || body.contains('*')
+        || resource.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(Error::invalid(
+            "resource must be 1-240 visible characters with at most one trailing *",
+        ));
+    }
+    Ok(())
+}
+
+/// Give a bot a standing capability grant (`allow`, `approve` = ask a person
+/// each time, or `deny`). The granter needs `bots:grant` and, to widen the bot
+/// (`allow`/`approve`), must hold the human permission behind the capability
+/// themself: nobody hands a bot authority they do not have.
+async fn create_bot_grant(
+    State(ctx): State<AppCtx>,
+    p: Principal,
+    Path(bot_id): Path<Uuid>,
+    Json(req): Json<CreateGrantReq>,
+) -> Result<(StatusCode, Json<BotGrantOut>)> {
+    p.require(Permission::BotsGrant)?;
+    p.require_interactive()?;
+    validate_grant_shape(&req.capability, &req.resource_kind, &req.resource, &req.effect)?;
+    if req.effect != "deny" {
+        if let Some(perm) = required_user_permission(&req.capability) {
+            p.require(perm)?;
+        }
+    }
+    let now = OffsetDateTime::now_utc();
+    let expires_at = match req.expires_at.as_deref() {
+        None => None,
+        Some(raw) => {
+            let ts = OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| Error::invalid("expiresAt must be an RFC 3339 timestamp"))?;
+            if ts <= now {
+                return Err(Error::invalid("expiresAt must be in the future"));
             }
-        })
-        .collect();
-    Ok(Json(out))
+            if ts > now + Duration::days(MAX_GRANT_DAYS) {
+                return Err(Error::invalid("expiresAt cannot be more than 90 days away"));
+            }
+            Some(ts)
+        }
+    };
+
+    let mut tx = ctx.db.tenant_tx(p.tenant_id).await?;
+    // Lock the bot row: serializes concurrent grants so the cap below holds.
+    sqlx::query("SELECT id FROM org_bots WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+        .bind(p.tenant_id.0)
+        .bind(bot_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM bot_grants WHERE tenant_id = $1 AND bot_id = $2 \
+           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
+    )
+    .bind(p.tenant_id.0)
+    .bind(bot_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active >= MAX_ACTIVE_GRANTS_PER_BOT {
+        return Err(Error::conflict("this bot already has the maximum number of active grants"));
+    }
+    let duplicate: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM bot_grants WHERE tenant_id = $1 AND bot_id = $2 \
+           AND capability = $3 AND resource_kind = $4 AND resource = $5 AND effect = $6 \
+           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()))",
+    )
+    .bind(p.tenant_id.0)
+    .bind(bot_id)
+    .bind(&req.capability)
+    .bind(&req.resource_kind)
+    .bind(&req.resource)
+    .bind(&req.effect)
+    .fetch_one(&mut *tx)
+    .await?;
+    if duplicate {
+        return Err(Error::conflict("an identical active grant already exists"));
+    }
+
+    let grant_id = Uuid::new_v4();
+    let row = sqlx::query(
+        "WITH g AS (INSERT INTO bot_grants \
+           (id, tenant_id, bot_id, capability, resource_kind, resource, effect, granted_by, expires_at) \
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+           RETURNING id, tenant_id, bot_id, capability, resource_kind, resource, effect, \
+                     granted_by, created_at, expires_at, revoked_at) \
+         SELECT g.id, g.bot_id, g.capability, g.resource_kind, g.resource, g.effect, \
+                g.granted_by, u.name AS granted_by_name, g.created_at, g.expires_at, g.revoked_at \
+         FROM g LEFT JOIN users u ON u.tenant_id = g.tenant_id AND u.id = g.granted_by",
+    )
+    .bind(grant_id)
+    .bind(p.tenant_id.0)
+    .bind(bot_id)
+    .bind(&req.capability)
+    .bind(&req.resource_kind)
+    .bind(&req.resource)
+    .bind(&req.effect)
+    .bind(p.user_id.0)
+    .bind(expires_at)
+    .fetch_one(&mut *tx)
+    .await?;
+    audit::append(
+        &mut tx,
+        &p,
+        "bot.grant_created",
+        &format!("bot:{bot_id}:grant:{grant_id}"),
+        serde_json::json!({
+            "botId": bot_id,
+            "grantId": grant_id,
+            "cap": req.capability,
+            "resourceKind": req.resource_kind,
+            "resource": req.resource,
+            "effect": req.effect,
+            "expiresAt": crate::common::rfc3339_opt(expires_at),
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(grant_out(&row))))
 }
 
 async fn revoke_bot_grant(
@@ -1050,10 +1341,11 @@ struct VmMtlsState {
 
 /// Mount the remote-hub mTLS bot runtime routes (`POST /v1/relay/vm/bots/lease`,
 /// `POST /v1/relay/vm/bots/act`). Mount ONLY on the mTLS listener that injects
-/// `VerifiedBoatIdentity`. Uses [`FailClosedCreditLookup`] by default so
-/// `workspace.wake` fails closed unless wired via [`vm_mtls_router_with_credits`].
+/// `VerifiedBoatIdentity`. `workspace.wake` is checked against the sponsor's
+/// authoritative `workspace_credit_accounts` row via [`PgCreditLookup`].
 pub fn vm_mtls_router(ctx: AppCtx) -> Router {
-    vm_mtls_router_with_credits(ctx, std::sync::Arc::new(FailClosedCreditLookup))
+    let credits = std::sync::Arc::new(PgCreditLookup::new(ctx.db.clone()));
+    vm_mtls_router_with_credits(ctx, credits)
 }
 
 /// Mount the remote-hub mTLS bot runtime routes with an authoritative
@@ -1066,6 +1358,7 @@ pub fn vm_mtls_router_with_credits(
     Router::new()
         .route("/v1/relay/vm/bots/lease", post(handle_vm_lease))
         .route("/v1/relay/vm/bots/act", post(handle_vm_act))
+        .route("/v1/relay/vm/bots/act/outcome", post(handle_vm_act_outcome))
         .with_state(state)
 }
 
@@ -1082,13 +1375,14 @@ struct VmLeaseReq {
 }
 
 /// What the mTLS caller may still do. TLS proves the certificate was issued;
-/// this proves it was not revoked or outlived, and that its VM still exists in
-/// `provisioning`/`running` (the same rule as `vm_sync`, `vm_pairing` and
+/// this proves it was not revoked or outlived, that its organization is active,
+/// and that its VM still exists in `provisioning`/`running` (the same rule as `vm_sync`, `vm_pairing` and
 /// `hub_sync`). Returns the VM's assigned user, the only human this VM may
 /// act for.
 async fn live_vm_binding(tx: &mut Tx, id: &VerifiedBoatIdentity) -> Result<Option<Uuid>> {
     let row = sqlx::query(
         "SELECT b.state, b.assigned_user_id, \
+                (SELECT o.status = 'active' FROM tenants o WHERE o.id = b.tenant_id) AS org_ok, \
                 (SELECT c.revoked_at IS NULL AND c.expires_at > now() FROM boat_device_certs c \
                   WHERE c.tenant_id = b.tenant_id AND c.vm_id = b.id AND c.serial_hex = $3) AS cert_ok \
          FROM boat_vms b WHERE b.tenant_id = $1 AND b.id = $2",
@@ -1104,7 +1398,7 @@ async fn live_vm_binding(tx: &mut Tx, id: &VerifiedBoatIdentity) -> Result<Optio
     if !matches!(row.get::<String, _>("state").as_str(), "provisioning" | "running") {
         return Err(Error::Forbidden);
     }
-    if row.get::<Option<bool>, _>("cert_ok") != Some(true) {
+    if row.get::<Option<bool>, _>("cert_ok") != Some(true) || row.get::<Option<bool>, _>("org_ok") != Some(true) {
         return Err(Error::Unauthorized);
     }
     Ok(row.get("assigned_user_id"))
@@ -1221,6 +1515,29 @@ struct VmActReq {
     workspace_wake: Option<VmWorkspaceWakeReq>,
 }
 
+/// A bot may only spend the credits of the person it is acting for right now.
+/// The sponsor named on the wire must therefore be the `onBehalfOf` human,
+/// whose standing and `bots:operate` permission admission then verifies; a
+/// bot acting on its own, or naming anyone else, has no credits to commit.
+pub fn check_wake_sponsor(
+    wake_req: Option<&VmWorkspaceWakeReq>,
+    on_behalf_of: Option<Uuid>,
+) -> std::result::Result<(), (AdmissionDenialReason, String)> {
+    let Some(wake) = wake_req else {
+        return Err((
+            AdmissionDenialReason::InsufficientCredits,
+            "credits.reservation_required".into(),
+        ));
+    };
+    match (wake.sponsor_user_id, on_behalf_of) {
+        (Some(sponsor), Some(human)) if sponsor == human => Ok(()),
+        _ => Err((
+            AdmissionDenialReason::InsufficientCredits,
+            "credits.sponsor_must_be_acting_human".into(),
+        )),
+    }
+}
+
 /// Resolve an untrusted wire `VmWorkspaceWakeReq` into an authoritative
 /// [`WorkspaceWakeReservation`] using the authenticated `bot_tenant_id` and
 /// server-side [`CreditBalanceLookup`]. Fails closed if the request is missing
@@ -1292,13 +1609,18 @@ async fn handle_vm_act(
     // For `workspace.wake`, resolve authoritative credit balance server-side
     // BEFORE entering the serial DB transaction (fail-closed if missing/unavailable).
     let resolved_wake = if req.capability == "workspace.wake" {
-        match resolve_workspace_wake_reservation(
-            state.credits.as_ref(),
-            id.tenant_id,
-            req.workspace_wake.as_ref(),
-        )
-        .await?
-        {
+        let resolved = match check_wake_sponsor(req.workspace_wake.as_ref(), req.on_behalf_of) {
+            Err(denied) => Err(denied),
+            Ok(()) => {
+                resolve_workspace_wake_reservation(
+                    state.credits.as_ref(),
+                    id.tenant_id,
+                    req.workspace_wake.as_ref(),
+                )
+                .await?
+            }
+        };
+        match resolved {
             Ok(res) => Some(res),
             Err((reason, rule)) => {
                 return Ok((
@@ -1373,6 +1695,168 @@ async fn handle_vm_act(
             })),
         ),
     })
+}
+
+/// What a bot may report about an admitted action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionOutcome {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl ActionOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActionOutcome::Running => "running",
+            ActionOutcome::Succeeded => "succeeded",
+            ActionOutcome::Failed => "failed",
+            ActionOutcome::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Record what became of an admitted action, inside the transaction that
+/// verified the bot's live lease credential.
+///
+/// Only the lease term that was admitted may report on it; anything admitted
+/// under an earlier term was already marked `outcome_unknown` at takeover.
+/// `reserved -> running -> succeeded | failed | cancelled` (a terminal outcome
+/// may skip `running`). Repeating the recorded status is a no-op; any other
+/// change to a finished action is a conflict. `running` must arrive before
+/// the admission expires; a terminal outcome is accepted whenever it is true.
+/// Returns the recorded status.
+pub async fn report_action_outcome(
+    tx: &mut Tx,
+    bot: &BotPrincipal,
+    action_id: &str,
+    admission_id: Uuid,
+    outcome: ActionOutcome,
+    machine_name: &str,
+) -> Result<&'static str> {
+    let row = sqlx::query(
+        "SELECT admission_id, machine_id, term, status, capability, resource_kind, resource, \
+                on_behalf_of, (expires_at > now()) AS fresh \
+         FROM bot_action_admissions \
+         WHERE tenant_id = $1 AND bot_id = $2 AND action_id = $3 FOR UPDATE",
+    )
+    .bind(bot.tenant_id.0)
+    .bind(bot.bot_id)
+    .bind(action_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::NotFound)?;
+    if row.get::<Uuid, _>("admission_id") != admission_id {
+        return Err(Error::NotFound);
+    }
+    if row.get::<Uuid, _>("machine_id") != bot.machine_id || row.get::<i64, _>("term") != bot.term {
+        return Err(Error::conflict("action was admitted under another lease term"));
+    }
+    let current: String = row.get("status");
+    let next = outcome.as_str();
+    if current == next {
+        return Ok(next);
+    }
+    let allowed = match current.as_str() {
+        "reserved" => outcome != ActionOutcome::Running || row.get::<bool, _>("fresh"),
+        "running" => outcome != ActionOutcome::Running,
+        _ => false,
+    };
+    if !allowed {
+        return Err(Error::conflict(format!(
+            "action is {current} and cannot become {next}"
+        )));
+    }
+    sqlx::query(
+        "UPDATE bot_action_admissions SET status = $4 \
+         WHERE tenant_id = $1 AND bot_id = $2 AND action_id = $3",
+    )
+    .bind(bot.tenant_id.0)
+    .bind(bot.bot_id)
+    .bind(action_id)
+    .bind(next)
+    .execute(&mut **tx)
+    .await?;
+    if outcome != ActionOutcome::Running {
+        let on_behalf_of: Option<Uuid> = row.get("on_behalf_of");
+        let actor = BotAuditActor {
+            tenant_id: bot.tenant_id,
+            bot_id: bot.bot_id,
+            bot_name: bot.bot_name.clone(),
+            machine_id: bot.machine_id,
+            machine_name: machine_name.to_string(),
+            term: bot.term,
+            on_behalf_of: on_behalf_of.map(UserId),
+            on_behalf_of_name: None,
+        };
+        audit::append_bot(
+            tx,
+            &actor,
+            &format!("bot.act_{next}"),
+            &format!(
+                "{}:{}",
+                row.get::<String, _>("resource_kind"),
+                row.get::<String, _>("resource")
+            ),
+            serde_json::json!({
+                "admissionId": admission_id,
+                "actionId": action_id,
+                "cap": row.get::<String, _>("capability"),
+            }),
+        )
+        .await?;
+    }
+    Ok(next)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VmActOutcomeReq {
+    action_id: String,
+    admission_id: Uuid,
+    status: ActionOutcome,
+    #[serde(default)]
+    machine_name: Option<String>,
+}
+
+async fn handle_vm_act_outcome(
+    State(state): State<VmMtlsState>,
+    ident: Option<Extension<VerifiedBoatIdentity>>,
+    headers: HeaderMap,
+    Json(req): Json<VmActOutcomeReq>,
+) -> Result<Json<serde_json::Value>> {
+    let Extension(id) = ident.ok_or(Error::Unauthorized)?;
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or(Error::Unauthorized)?;
+    if !bot_token::looks_like(bearer) {
+        return Err(Error::Unauthorized);
+    }
+    let mut tx = state.ctx.db.tenant_tx(id.tenant_id).await?;
+    live_vm_binding(&mut tx, &id).await?;
+    let bot = bot_token::verify_in_tx(&mut tx, id.tenant_id, bearer).await?;
+    if bot.tenant_id != id.tenant_id || bot.machine_id != id.vm_id || bot.cert_serial != id.serial_hex {
+        return Err(Error::Unauthorized);
+    }
+    let status = report_action_outcome(
+        &mut tx,
+        &bot,
+        &req.action_id,
+        req.admission_id,
+        req.status,
+        req.machine_name.as_deref().unwrap_or("remote-hub"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(serde_json::json!({
+        "actionId": req.action_id,
+        "admissionId": req.admission_id,
+        "status": status,
+    })))
 }
 
 #[cfg(test)]
