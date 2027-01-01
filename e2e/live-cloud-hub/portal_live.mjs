@@ -6,7 +6,7 @@
  * requests via browser context routing (the token is never written to the page, URL, or logs).
  *
  * Usage:
- *   NODE_PATH=/home/h/Documents/Backplane/backplane-enterprise/e2e/node_modules \
+ *   NODE_PATH=$PWD/e2e/node_modules \
  *   node e2e/live-cloud-hub/portal_live.mjs https://enterprise.backplaneworks.com ~/.backplane-enterprise-prod/user.token
  */
 import { chromium } from '@playwright/test';

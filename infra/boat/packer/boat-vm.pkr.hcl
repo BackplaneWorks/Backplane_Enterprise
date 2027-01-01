@@ -10,17 +10,18 @@ packer {
 
 variable "aws_region" {
   type    = string
-  default = "us-east-1"
+  default = "us-east-2"
 }
 
+# Cloud Hubs run on x86_64 (t3.large), and the Backplane KiCad runtime is published for linux-x86_64 only.
 variable "instance_type" {
   type    = string
-  default = "c7g.xlarge"
+  default = "c7i.large"
 }
 
 variable "architecture" {
   type    = string
-  default = "arm64"
+  default = "amd64"
 }
 
 variable "backplane_hub_version" {
@@ -70,22 +71,47 @@ variable "backplane_cli_sha256_aarch64" {
 
 variable "backplane_kicad_version" {
   type    = string
-  default = "10.99.0-bp.13.5"
+  default = "10.99.0-bp.17.4"
+}
+
+# SHA-256 of the KiCad runtime archive actually used (fail closed when empty). It is taken from
+# local_artifact_dir/backplane-kicad/<v>/backplane-kicad-linux-<arch>-<v>.tar.zst when that file exists, else
+# downloaded from the GitHub release backplane-kicad-v<v> (.tar.gz). Installed by scripts/install-kicad.sh.
+variable "backplane_kicad_sha256_x86_64" {
+  type    = string
+  default = ""
+}
+
+# Provenance written to the image manifest (free text, e.g. "local runtime build from source aa7c2c72"). No secrets.
+variable "backplane_kicad_source" {
+  type    = string
+  default = ""
+}
+
+# Commits the hub/CLI (Backplane) and relay (Enterprise) binaries were built from: manifest and AMI tags.
+variable "backplane_source_commit" {
+  type    = string
+  default = ""
+}
+
+variable "enterprise_source_commit" {
+  type    = string
+  default = ""
 }
 
 variable "solidcraft_version" {
   type    = string
-  default = "0.50.0"
+  default = "0.67.0"
 }
 
 variable "solidcraft_sha256_x86_64" {
   type    = string
-  default = "b0c63f45fe58ab13c40145132b21fdc309f45e294301f1ba525050aa99575920"
+  default = "2ba532dc2e8a245bf36a0045bb0cc8d110143066a9a89509fdda2c2f0b7f1230"
 }
 
 variable "solidcraft_sha256_aarch64" {
   type    = string
-  default = "5a5c6e87533f70de2ad0fcc23c7b36f45144ccf9ded77ff0099cbbea39b4c337"
+  default = "3784a1ad8fdfd9e0641e7b06826ec3f25cd497b8891d2c33b7371651e69b6620"
 }
 
 variable "backplane_release_base_url" {
@@ -186,6 +212,8 @@ source "amazon-ebs" "boat_vm" {
     BackplaneRelayVersion  = var.bp_ent_relay_version
     BackplaneKiCadVersion  = var.backplane_kicad_version
     SolidCraftVersion      = var.solidcraft_version
+    BackplaneSourceCommit  = var.backplane_source_commit
+    EnterpriseSourceCommit = var.enterprise_source_commit
     ZeroTailscaleMtlsRelay = "true"
   }
 }
@@ -253,6 +281,36 @@ build {
     destination = "/tmp/bp-vm-cert-ensure.service"
   }
 
+  provisioner "file" {
+    source      = "${path.root}/../systemd/bp-vm-imds-guard.service"
+    destination = "/tmp/bp-vm-imds-guard.service"
+  }
+
+  provisioner "file" {
+    source      = "${path.root}/../imds-guard.nft"
+    destination = "/tmp/imds-guard.nft"
+  }
+
+  provisioner "file" {
+    source      = "${path.root}/scripts/install-kicad.sh"
+    destination = "/tmp/install-kicad.sh"
+  }
+
+  provisioner "file" {
+    source      = "${path.root}/../agent/hub-update.py"
+    destination = "/tmp/hub-update.py"
+  }
+
+  provisioner "file" {
+    source      = "${path.root}/../systemd/bp-hub-update.service"
+    destination = "/tmp/bp-hub-update.service"
+  }
+
+  provisioner "file" {
+    source      = "${path.root}/../systemd/bp-hub-update.timer"
+    destination = "/tmp/bp-hub-update.timer"
+  }
+
   provisioner "shell" {
     inline_shebang = "/bin/bash -e"
     environment_vars = [
@@ -263,6 +321,10 @@ build {
       "BP_ENT_RELAY_VERSION=${var.bp_ent_relay_version}",
       "BP_ENT_RELAY_SHA256=${var.architecture == "arm64" ? var.bp_ent_relay_sha256_aarch64 : var.bp_ent_relay_sha256_x86_64}",
       "BACKPLANE_KICAD_VERSION=${var.backplane_kicad_version}",
+      "BACKPLANE_KICAD_SHA256=${var.architecture == "arm64" ? "" : var.backplane_kicad_sha256_x86_64}",
+      "BACKPLANE_KICAD_SOURCE=${var.backplane_kicad_source}",
+      "BACKPLANE_SOURCE_COMMIT=${var.backplane_source_commit}",
+      "ENTERPRISE_SOURCE_COMMIT=${var.enterprise_source_commit}",
       "BACKPLANE_RELEASE_BASE_URL=${local.release_base_url}",
       "CLAUDE_CODE_VERSION=${var.claude_code_version}",
       "INSTALL_ANTIGRAVITY_CLI=${var.install_antigravity_cli}",
@@ -276,7 +338,7 @@ build {
     inline = [
       "set -euo pipefail",
       "sudo apt-get update",
-      "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl jq openssl git xvfb socat ufw unattended-upgrades",
+      "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl jq openssl git xvfb socat ufw unattended-upgrades zstd python3-cbor2",
       # Install SHA-256 verified backplane-hub binary (fail closed if pin is missing or mismatched).
       "test -n \"$${BACKPLANE_HUB_SHA256}\" || { echo 'backplane_hub_sha256_<arch> must be pinned' >&2; exit 1; }",
       "HUB_BIN=\"backplane-hub-$${BACKPLANE_HUB_VERSION}-linux-$${TARGET_ARCH}\"",
@@ -320,7 +382,13 @@ build {
       "sudo install -o root -g root -m 0644 /tmp/bp-vm-secrets-sync.service /etc/systemd/system/bp-vm-secrets-sync.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-vm-pairing.service /etc/systemd/system/bp-vm-pairing.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-vm-cert-ensure.service /etc/systemd/system/bp-vm-cert-ensure.service",
-      "sudo rm -rf /tmp/boat-relay-agent.sh /tmp/ensure-uberbot.py /tmp/bp-vm-uberbot.service /tmp/bp-boat-*.service /tmp/bp-boat-*.timer /tmp/bp-vm-secrets-sync.service /tmp/bp-vm-pairing.service /tmp/bp-vm-cert-ensure.service /tmp/bp-local-artifacts",
+      # Idle-only hub updater (root timer): installs only an operator-pinned, SHA-256-checked build fetched over the VM's own mTLS tunnel; no inbound port.
+      "sudo install -o root -g root -m 0755 /tmp/hub-update.py /usr/local/bin/bp-hub-update",
+      "sudo install -o root -g root -m 0644 /tmp/bp-hub-update.service /etc/systemd/system/bp-hub-update.service",
+      "sudo install -o root -g root -m 0644 /tmp/bp-hub-update.timer /etc/systemd/system/bp-hub-update.timer",
+      # Backplane KiCad runtime, SHA-256 pinned (fail closed), root-owned and read-only to the VM user, in <BOAT_HOME>/kicad/<version>.
+      "sudo env BACKPLANE_KICAD_VERSION=\"$${BACKPLANE_KICAD_VERSION}\" BACKPLANE_KICAD_SHA256=\"$${BACKPLANE_KICAD_SHA256}\" TARGET_ARCH=\"$${TARGET_ARCH}\" bash /tmp/install-kicad.sh",
+      "sudo rm -rf /tmp/boat-relay-agent.sh /tmp/ensure-uberbot.py /tmp/bp-vm-uberbot.service /tmp/bp-boat-*.service /tmp/bp-boat-*.timer /tmp/bp-vm-secrets-sync.service /tmp/bp-vm-pairing.service /tmp/bp-vm-cert-ensure.service /tmp/hub-update.py /tmp/bp-hub-update.service /tmp/bp-hub-update.timer /tmp/install-kicad.sh /tmp/bp-local-artifacts",
       # Claude Code for the hub's bots: its own installer (it checks the download against its release manifest), into a root-owned folder the VM user can run but not change.
       "[ -z \"$${CLAUDE_CODE_VERSION}\" ] || sudo install -d -m 0755 /opt/claude-code",
       "[ -z \"$${CLAUDE_CODE_VERSION}\" ] || curl --fail --silent --show-error --location https://claude.ai/install.sh -o /tmp/claude-install.sh",
@@ -342,14 +410,43 @@ build {
       "test -x /usr/local/bin/backplane-hub && test -x /usr/local/bin/backplane && test -x /usr/local/bin/bp-ent-relay && test -x /usr/local/bin/solidcraft-cli && test -x /usr/local/bin/boat-relay-agent",
       "for b in /usr/local/bin/backplane-hub /usr/local/bin/backplane /usr/local/bin/bp-ent-relay; do ldd_out=\"$(ldd \"$${b}\" 2>&1)\" || { echo \"ldd failed for $${b}: $${ldd_out}\" >&2; exit 1; }; if printf '%s\\n' \"$${ldd_out}\" | grep -Eq 'not found|GLIBC_2\\.(4[0-9]|[5-9][0-9])'; then echo \"incompatible shared library or glibc > 2.39 requirement in $${b}\" >&2; exit 1; fi; done",
       "pair_rc=0; pair_help=\"$(/usr/local/bin/backplane pair --help 2>&1)\" || pair_rc=$?; if [ \"$${pair_rc}\" -ne 0 ] && [ \"$${pair_rc}\" -ne 2 ]; then echo \"backplane pair --help failed (rc=$${pair_rc})\" >&2; exit 1; fi; printf '%s\\n' \"$${pair_help}\" | grep -q -- --over-link || { echo 'backplane CLI lacks --over-link support (need Backplane >= 8e2fc1226d)' >&2; exit 1; }",
-      "printf '{\"backplane_hub\":\"%s\",\"backplane_cli\":\"%s\",\"bp_ent_relay\":\"%s\",\"backplane_kicad\":\"%s\",\"solidcraft\":\"%s\",\"release_base\":\"%s\"}\\n' \"$BACKPLANE_HUB_VERSION\" \"$BACKPLANE_CLI_VERSION\" \"$BP_ENT_RELAY_VERSION\" \"$BACKPLANE_KICAD_VERSION\" \"$SOLIDCRAFT_VERSION\" \"$BACKPLANE_RELEASE_BASE_URL\" | sudo tee /etc/backplane-boat/manifest.json >/dev/null",
+      # Provenance: versions, SHA-256 pins and source commits of everything baked in (no secrets).
+      "AGY_V=\"$(sudo -u boat env HOME=/var/lib/backplane AGY_CLI_DISABLE_AUTO_UPDATE=1 /usr/local/bin/agy --version 2>/dev/null | head -n 1 || true)\"; CLAUDE_V=\"$(sudo -u boat env HOME=/var/lib/backplane DISABLE_AUTOUPDATER=1 /usr/local/bin/claude --version 2>/dev/null | head -n 1 || true)\"; CODEX_V=\"$(/usr/local/bin/codex --version 2>/dev/null | head -n 1 || true)\"",
+      "jq -n --arg hub \"$BACKPLANE_HUB_VERSION\" --arg hub_sha \"$BACKPLANE_HUB_SHA256\" --arg cli \"$BACKPLANE_CLI_VERSION\" --arg cli_sha \"$BACKPLANE_CLI_SHA256\" --arg relay \"$BP_ENT_RELAY_VERSION\" --arg relay_sha \"$BP_ENT_RELAY_SHA256\" --arg kicad \"$BACKPLANE_KICAD_VERSION\" --arg kicad_sha \"$BACKPLANE_KICAD_SHA256\" --arg kicad_src \"$BACKPLANE_KICAD_SOURCE\" --arg sc \"$SOLIDCRAFT_VERSION\" --arg sc_sha \"$SOLIDCRAFT_SHA256\" --arg bp \"$BACKPLANE_SOURCE_COMMIT\" --arg ent \"$ENTERPRISE_SOURCE_COMMIT\" --arg claude \"$CLAUDE_V\" --arg codex \"$CODEX_V\" --arg agy \"$AGY_V\" --arg base \"$BACKPLANE_RELEASE_BASE_URL\" '{backplane_hub:$hub,backplane_hub_sha256:$hub_sha,backplane_cli:$cli,backplane_cli_sha256:$cli_sha,bp_ent_relay:$relay,bp_ent_relay_sha256:$relay_sha,backplane_kicad:$kicad,backplane_kicad_sha256:$kicad_sha,backplane_kicad_source:$kicad_src,solidcraft:$sc,solidcraft_sha256:$sc_sha,backplane_source_commit:$bp,enterprise_source_commit:$ent,claude:$claude,codex:$codex,agy:$agy,release_base:$base}' | sudo tee /etc/backplane-boat/manifest.json",
       "sudo ufw --force reset",
       "sudo ufw default deny incoming",
       "sudo ufw default allow outgoing",
       "sudo ufw --force enable",
+      # Instance metadata for root only (infra/boat/imds-guard.nft -> /etc/bp-imds-guard.nft), loaded at every boot
+      # before the network; the hub and the Uberbot require it. The self-test fails the bake if root cannot reach
+      # IMDS, if boat (the hub and its agents) or nobody can, or if the refusal is not the guard rule's (counter).
+      # It runs after ufw is up and before ssh goes, then unloads the rule.
+      "test -x /usr/sbin/nft || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nftables",
+      "sudo install -o root -g root -m 0644 /tmp/imds-guard.nft /etc/bp-imds-guard.nft",
+      "sudo install -o root -g root -m 0644 /tmp/bp-vm-imds-guard.service /etc/systemd/system/bp-vm-imds-guard.service",
+      "sudo rm -f /tmp/imds-guard.nft /tmp/bp-vm-imds-guard.service",
+      "for u in bp-boat-hub bp-vm-uberbot; do sudo install -d -m 0755 /etc/systemd/system/$${u}.service.d; printf '[Unit]\\nRequires=bp-vm-imds-guard.service\\nAfter=bp-vm-imds-guard.service\\n' | sudo tee /etc/systemd/system/$${u}.service.d/imds-guard.conf >/dev/null; done",
+      "sudo systemctl daemon-reload",
+      "sudo systemctl enable bp-vm-imds-guard.service",
+      "for u in bp-boat-hub bp-vm-uberbot; do systemctl show -p Requires --value $${u}.service | grep -qw bp-vm-imds-guard.service || { echo \"$${u} does not require the IMDS guard\" >&2; exit 1; }; done",
+      "sudo systemctl start bp-vm-imds-guard.service",
+      "TOK_HDR='X-aws-ec2-metadata-token-ttl-seconds: 10'",
+      "pkts() { sudo nft list chain inet bp_imds_guard output | grep \"comment \\\"$1\\\"\" | sed 's/.*counter packets \\([0-9]*\\) .*/\\1/'; }",
+      "sudo curl --noproxy '*' --fail --silent --max-time 5 -X PUT -H \"$${TOK_HDR}\" http://169.254.169.254/latest/api/token -o /dev/null || { echo 'root cannot reach IMDS with the guard loaded' >&2; exit 1; }",
+      "v4_before=\"$(pkts imds-v4)\"",
+      "for u in boat nobody; do if sudo -u $${u} curl --noproxy '*' --fail --silent --max-time 5 -X PUT -H \"$${TOK_HDR}\" http://169.254.169.254/latest/api/token -o /dev/null; then echo \"$${u} reached IMDS with the guard loaded\" >&2; exit 1; fi; done",
+      "v4_after=\"$(pkts imds-v4)\"",
+      "[ -n \"$${v4_after}\" ] && [ \"$${v4_after}\" -gt \"$${v4_before:-0}\" ] || { echo \"IPv4 IMDS refusal not proven by the guard rule (counter $${v4_before} -> $${v4_after})\" >&2; exit 1; }",
+      "v6_before=\"$(pkts imds-v6)\"",
+      "if sudo -u boat curl --noproxy '*' --fail --silent --max-time 5 -g -X PUT -H \"$${TOK_HDR}\" 'http://[fd00:ec2::254]/latest/api/token' -o /dev/null; then echo 'boat reached IPv6 IMDS' >&2; exit 1; fi",
+      "v6_after=\"$(pkts imds-v6)\"",
+      "if [ \"$${v6_after:-0}\" -gt \"$${v6_before:-0}\" ]; then echo 'IMDS guard: IPv6 refused by the rule'; else echo 'IMDS guard: IPv6 IMDS not reachable from this build instance (hubs launch with it disabled); rule present, refusal not exercised'; fi",
+      "echo \"IMDS guard: root allowed; boat and nobody refused by the rule on IPv4 ($${v4_before} -> $${v4_after} packets)\"",
+      "sudo systemctl stop bp-vm-imds-guard.service",
+      "sudo nft delete table inet bp_imds_guard",
       "sudo systemctl disable --now ssh.service ssh.socket || true",
       "sudo systemctl daemon-reload",
-      "sudo systemctl enable bp-boat-hub.service bp-boat-relay-agent.service bp-boat-cert-renew.timer bp-vm-secrets-sync.service bp-vm-pairing.service bp-vm-cert-ensure.service bp-vm-uberbot.service",
+      "sudo systemctl enable bp-boat-hub.service bp-boat-relay-agent.service bp-boat-cert-renew.timer bp-vm-secrets-sync.service bp-vm-pairing.service bp-vm-cert-ensure.service bp-vm-uberbot.service bp-hub-update.timer",
       "sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*"
     ]
   }

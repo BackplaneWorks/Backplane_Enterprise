@@ -1,0 +1,20 @@
+[Unit]
+Description=Install a pinned Cloud Hub build when idle
+After=network-online.target bp-boat-hub.service
+ConditionPathExists=/etc/backplane-boat/config.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/bin/bp-hub-update
+StateDirectory=bp-hub-update
+StateDirectoryMode=0700
+UMask=0077
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+NoNewPrivileges=true
+TimeoutStartSec=150

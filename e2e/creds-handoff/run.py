@@ -385,7 +385,7 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     stub_agent.wait(timeout=10)
 
     # ------------------------- pairing with a headless VM: two real hubs, nobody at the VM
-    hub_bin = os.environ.get("BP_HUB_BIN") or next((c for c in ("/home/h/.backplane-gpui-dev/builds/20261130-150842-8c170f684d/backplane-hub",) if os.access(c, os.X_OK)), "")
+    hub_bin = os.environ.get("BP_HUB_BIN") or ""
     cli_bin = os.environ.get("BP_BACKPLANE_BIN") or (os.path.join(os.path.dirname(hub_bin), "backplane") if hub_bin else "")
     if hub_bin and os.access(cli_bin, os.X_OK):
         vm_hub_home = os.path.join(TMP, "vm-a", "hubhome")
@@ -579,7 +579,7 @@ SELECT gen_random_uuid(), id, e, e, 'engineer', 'active' FROM tenants, (VALUES (
     st, r = api("POST", "/v1/push/send", vm_tok, {"pushType": "alert", "priority": 10, "collapseId": "k1", "payload": {"aps": {"badge": 1}}, "through": False})
     check(st == 200, "the hub's own request shape is accepted")
     # A real backplane-hub started on what the sync wrote takes it as its push gateway.
-    hub_bin = os.environ.get("BP_HUB_BIN") or next((c for c in ("/home/h/.backplane-gpui-dev/builds/20261130-150842-8c170f684d/backplane-hub",) if os.access(c, os.X_OK)), "")
+    hub_bin = os.environ.get("BP_HUB_BIN") or ""
     if hub_bin:
         hub_root = os.path.join(TMP, "real-hub")
         shutil.copytree(os.path.join(home, "secrets"), os.path.join(hub_root, "home", "secrets"))

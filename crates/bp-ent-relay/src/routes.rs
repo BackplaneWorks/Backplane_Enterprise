@@ -534,7 +534,7 @@ async fn create_vm(
         .provisioner
         .region()
         .or(req.region)
-        .unwrap_or_else(|| "us-east-1".into());
+        .unwrap_or_else(|| "us-east-2".into());
     // Likewise its KiCad is the image's. For a machine someone brings, it is what they say it carries.
     let kicad_version = match state.provisioner.kicad_version() {
         Some(of_image) => of_image,
@@ -669,6 +669,31 @@ async fn update_vm(
     Ok(Json(dto))
 }
 
+/// Every hub used to record an unsponsored free outage on disconnect. That
+/// alone does not enroll a hub in credit billing. Keep both reaper queries in
+/// lifecycle.rs in sync, including released reservations and paid history.
+async fn is_credit_metered(
+    tx: &mut bp_ent_core::Tx,
+    tenant_id: TenantId,
+    vm_id: Uuid,
+) -> Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM workspace_generation_reservations \
+            WHERE tenant_id = $1 AND vm_id = $2 \
+         ) OR EXISTS ( \
+           SELECT 1 FROM workspace_meter_intervals \
+            WHERE tenant_id = $1 AND vm_id = $2 \
+              AND (kind <> 'outage' OR sponsor_user_id IS NOT NULL) \
+         )",
+    )
+    .bind(tenant_id.0)
+    .bind(vm_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(Into::into)
+}
+
 /// Prevent legacy `/v1/vms/{id}/wake|stop` endpoints from bypassing ready-second
 /// metering or spend-cap preflight on any Cloud Workspace enrolled in credit
 /// metering (including while asleep after a prior reservation was released).
@@ -677,20 +702,7 @@ async fn refuse_if_credit_metered(
     tenant_id: TenantId,
     vm_id: Uuid,
 ) -> Result<()> {
-    let credit_metered: bool = sqlx::query_scalar(
-        "SELECT EXISTS ( \
-           SELECT 1 FROM workspace_generation_reservations \
-            WHERE tenant_id = $1 AND vm_id = $2 \
-         ) OR EXISTS ( \
-           SELECT 1 FROM workspace_meter_intervals \
-            WHERE tenant_id = $1 AND vm_id = $2 \
-         )",
-    )
-    .bind(tenant_id.0)
-    .bind(vm_id)
-    .fetch_one(&mut **tx)
-    .await?;
-    if credit_metered {
+    if is_credit_metered(tx, tenant_id, vm_id).await? {
         return Err(Error::conflict(
             "credit-metered Cloud Workspaces must be managed through Cloud Compute wake and sleep controls",
         ));
@@ -973,6 +985,9 @@ async fn issue_vm_cert(
         return refusal;
     }
 
+    // Only this legacy BYO path returns a private key. Preserve the ownership
+    // checks above and require a CSRF-checked session even for the owner.
+    principal.require_interactive()?;
     let issued = state
         .ca
         .issue_device_cert(principal.tenant_id, vm_id, Duration::from_secs(ttl_secs))?;
@@ -1001,14 +1016,14 @@ async fn issue_vm_cert(
 
     tx.commit().await?;
 
-    Ok(Json(IssueCertResponse {
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(IssueCertResponse {
         serial_hex: issued.serial_hex,
         spiffe_uri: issued.spiffe_uri,
         cert_pem: issued.cert_pem,
         key_pem: issued.key_pem.expose().clone(),
         ca_cert_pem: issued.ca_cert_pem,
         expires_at: fmt_rfc3339(issued.expires_at),
-    })
+    }))
     .into_response())
 }
 
@@ -1112,10 +1127,10 @@ async fn mint_enrollment_token(
     .await?;
     tx.commit().await?;
 
-    Ok(Json(EnrollmentTokenResponse {
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(EnrollmentTokenResponse {
         enrollment_token: token,
         expires_at: fmt_rfc3339(expires_at),
-    })
+    }))
     .into_response())
 }
 
@@ -1901,6 +1916,7 @@ async fn desktop_ws_connect(
         if !query.allow_wake() {
             return Err(Error::conflict("this VM is stopped; wake it to reconnect"));
         }
+        refuse_if_credit_metered(&mut tx, principal.tenant_id, vm_id).await?;
         ensure_may_start(&mut tx, state.gate.as_ref(), &state.guard, principal.tenant_id).await?;
         state.provisioner.start_vm(principal.tenant_id, vm_id).await?;
         sqlx::query(
@@ -2688,6 +2704,11 @@ async fn handle_workspace_tunnel_disconnect(
 
     let open_paid: Option<(Uuid, Option<Uuid>)> = match state.ctx.db.tenant_tx(tenant_id).await {
         Ok(mut tx) => {
+            // A normal Cloud Hub has no credit ledger. Do not create one
+            // merely because its tunnel closed on stop or a network change.
+            if matches!(is_credit_metered(&mut tx, tenant_id, vm_id).await, Ok(false)) {
+                return;
+            }
             let row = sqlx::query(
                 "SELECT transition_id, sponsor_user_id FROM workspace_meter_intervals \
                  WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 \

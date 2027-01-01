@@ -1081,6 +1081,48 @@ struct VmLeaseReq {
     machine_name: Option<String>,
 }
 
+/// What the mTLS caller may still do. TLS proves the certificate was issued;
+/// this proves it was not revoked or outlived, and that its VM still exists in
+/// `provisioning`/`running` (the same rule as `vm_sync`, `vm_pairing` and
+/// `hub_sync`). Returns the VM's assigned user, the only human this VM may
+/// act for.
+async fn live_vm_binding(tx: &mut Tx, id: &VerifiedBoatIdentity) -> Result<Option<Uuid>> {
+    let row = sqlx::query(
+        "SELECT b.state, b.assigned_user_id, \
+                (SELECT c.revoked_at IS NULL AND c.expires_at > now() FROM boat_device_certs c \
+                  WHERE c.tenant_id = b.tenant_id AND c.vm_id = b.id AND c.serial_hex = $3) AS cert_ok \
+         FROM boat_vms b WHERE b.tenant_id = $1 AND b.id = $2",
+    )
+    .bind(id.tenant_id.0)
+    .bind(id.vm_id)
+    .bind(&id.serial_hex)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Err(Error::Forbidden);
+    };
+    if !matches!(row.get::<String, _>("state").as_str(), "provisioning" | "running") {
+        return Err(Error::Forbidden);
+    }
+    if row.get::<Option<bool>, _>("cert_ok") != Some(true) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(row.get("assigned_user_id"))
+}
+
+/// The human a VM-side bot call acts for (or spends credits of). Never what the
+/// VM says alone: a VM assigned to a person acts only for that person (an absent
+/// value means them, so the `human ∩ bot` leg always applies); an unassigned,
+/// org-managed VM acts for no one but the bot's own grants.
+pub fn bind_vm_human(assigned: Option<Uuid>, asserted: Option<Uuid>) -> Result<Option<Uuid>> {
+    match (assigned, asserted) {
+        (Some(owner), None) => Ok(Some(owner)),
+        (Some(owner), Some(u)) if u == owner => Ok(Some(owner)),
+        (None, None) => Ok(None),
+        _ => Err(Error::Forbidden),
+    }
+}
+
 async fn handle_vm_lease(
     State(state): State<VmMtlsState>,
     ident: Option<Extension<VerifiedBoatIdentity>>,
@@ -1089,6 +1131,7 @@ async fn handle_vm_lease(
     let Extension(id) = ident.ok_or(Error::Unauthorized)?;
     let machine_name = req.machine_name.as_deref().unwrap_or("remote-hub");
     let mut tx = state.ctx.db.tenant_tx(id.tenant_id).await?;
+    live_vm_binding(&mut tx, &id).await?;
     let resp = match req.op.as_str() {
         "claim" => {
             let (out, tok) = claim_lease(
@@ -1229,6 +1272,18 @@ async fn handle_vm_act(
     if !bot_token::looks_like(bearer) {
         return Err(Error::Unauthorized);
     }
+    let mut req = req;
+    // Bind the human (and any credit sponsor) to this VM's assigned user
+    // before anything is resolved on their behalf.
+    {
+        let mut tx = state.ctx.db.tenant_tx(id.tenant_id).await?;
+        let assigned = live_vm_binding(&mut tx, &id).await?;
+        tx.commit().await?;
+        req.on_behalf_of = bind_vm_human(assigned, req.on_behalf_of)?;
+        if let Some(wake) = req.workspace_wake.as_mut() {
+            wake.sponsor_user_id = bind_vm_human(assigned, wake.sponsor_user_id)?;
+        }
+    }
     let raw_dig = hex::decode(&req.input_digest_hex).map_err(|_| Error::invalid("invalid inputDigestHex"))?;
     let input_digest: [u8; 32] = raw_dig
         .try_into()
@@ -1263,6 +1318,11 @@ async fn handle_vm_act(
     // Single serial transaction: verify `bpe_b_...` credential AND lock `bot_leases ... FOR UPDATE`
     // AND evaluate `human ∩ bot` / `bot_grants` / `bot_action_admissions` atomically!
     let mut tx = state.ctx.db.tenant_tx(id.tenant_id).await?;
+    // Re-checked in the serial transaction: a revoke or reassignment since the
+    // binding above wins.
+    if bind_vm_human(live_vm_binding(&mut tx, &id).await?, req.on_behalf_of).is_err() {
+        return Err(Error::Forbidden);
+    }
     let bot = bot_token::verify_in_tx(&mut tx, id.tenant_id, bearer).await?;
     if bot.tenant_id != id.tenant_id || bot.machine_id != id.vm_id || bot.cert_serial != id.serial_hex {
         return Err(Error::Unauthorized);
@@ -1318,6 +1378,19 @@ async fn handle_vm_act(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vm_human_is_bound_to_the_assigned_user() {
+        let owner = Uuid::new_v4();
+        let admin = Uuid::new_v4();
+        // Assigned VM: absent means the owner; the owner is accepted; anyone else is refused.
+        assert_eq!(bind_vm_human(Some(owner), None).unwrap(), Some(owner));
+        assert_eq!(bind_vm_human(Some(owner), Some(owner)).unwrap(), Some(owner));
+        assert_eq!(bind_vm_human(Some(owner), Some(admin)).unwrap_err().status(), StatusCode::FORBIDDEN);
+        // Unassigned (org-managed) VM: acts for no human, and may not name one.
+        assert_eq!(bind_vm_human(None, None).unwrap(), None);
+        assert_eq!(bind_vm_human(None, Some(admin)).unwrap_err().status(), StatusCode::FORBIDDEN);
+    }
 
     #[test]
     fn workspace_wake_reservation_enforces_balance_and_spend_cap() {

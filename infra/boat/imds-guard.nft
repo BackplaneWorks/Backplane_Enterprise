@@ -1,0 +1,24 @@
+#!/usr/sbin/nft -f
+# Instance metadata (IMDS) for root only, on a Cloud Hub VM.
+#
+# Root alone needs it: cloud-init at first boot, and bp-vm-cert-ensure.service
+# (boat-relay-agent ensure-cert), which reads this start's single-use
+# enrollment token from user data on a wake from stopped. The hub and every
+# agent it runs (claude, codex, agy, KiCad, SolidCraft) are the boat user, so
+# boat, like every other non-root user, gets a refusal: no user data, and no
+# instance-identity credentials. Containers are already cut off by the
+# launch's hop limit of 1. 169.254.169.253 (the VPC DNS resolver) is untouched.
+#
+# Installed root-owned as /etc/bp-imds-guard.nft (not under /etc/backplane-boat,
+# which boat owns). Loaded by bp-vm-imds-guard.service before the network; the hub
+# and the Uberbot require that unit, so they do not start without the rule.
+table inet bp_imds_guard
+delete table inet bp_imds_guard
+
+table inet bp_imds_guard {
+  chain output {
+    type filter hook output priority filter; policy accept;
+    ip daddr 169.254.169.254 meta skuid != 0 counter reject comment "imds-v4"
+    ip6 daddr fd00:ec2::254 meta skuid != 0 counter reject comment "imds-v6"
+  }
+}

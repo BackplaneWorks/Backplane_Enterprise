@@ -11,9 +11,9 @@ Usage:
     --api https://enterprise.backplaneworks.com \\
     --mtls https://enterprise.backplaneworks.com:8443 \\
     --token-file ~/.backplane-enterprise-prod/user.token \\
-    --backplane-repo /home/h/Documents/Backplane/Backplane \\
-    --hub-bin /home/h/.backplane-gpui-dev/builds/20261202-014041-3ffac6d288/backplane-hub \\
-    --backplane-bin /home/h/.local/bin/backplane \\
+    --backplane-repo ~/src/Backplane \\
+    --hub-bin .../backplane-hub \\
+    --backplane-bin .../backplane \\
     --relay-bin target/debug/bp-ent-relay
 """
 import argparse
