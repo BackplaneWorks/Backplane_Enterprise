@@ -50,7 +50,7 @@ case "$action" in
    exit 0
    ;;
  test)
-   git archive --format=tar.gz "$sha" Cargo.toml Cargo.lock crates infra/boat/cloud-init |
+   git archive --format=tar.gz "$sha" Cargo.toml Cargo.lock crates infra |
    builder "bash --norc -euo pipefail -c '$(cat <<'TEST'
 umask 077
 d=$(mktemp -d)
@@ -72,7 +72,7 @@ TEST
    exit 0
    ;;
  build|deploy)
-   git archive --format=tar.gz "$sha" Cargo.toml Cargo.lock crates infra/boat/cloud-init infra/docker/Dockerfile.backend web |
+   git archive --format=tar.gz "$sha" Cargo.toml Cargo.lock crates infra web |
    builder "SHA=$sha bash --norc -euo pipefail -c '$(cat <<'BUILD'
 umask 077
 d=$(mktemp -d)
@@ -100,7 +100,7 @@ if [[ $action != rollback ]]; then
   digest=${5:?verified backup digest}
   ami=${6:-keep}
   [[ $prev =~ ^[a-f0-9]{8,40}$ && $backup =~ ^bp-backup-[a-zA-Z0-9.-]+\.tar\.(enc|age)$ && $digest =~ ^[a-f0-9]{64}$ ]]
-  git diff --quiet "$prev" "$sha" -- ':(glob)**/migrations/**' || { echo 'Schema changes require manual migration review'; exit 1; }
+  git diff --quiet "$prev" "$sha" -- ':(top,glob)**/migrations/**' || { echo 'Schema changes require manual migration review'; exit 1; }
   if [[ $ami != keep ]]; then
     [[ $ami =~ ^ami-[0-9a-f]{17}$ ]]
     [[ $(cloud ec2 describe-images --owners self --image-ids "$ami" --query 'Images[0].[State,Public,Architecture,BlockDeviceMappings[0].Ebs.Encrypted]') == $'available\tFalse\tx86_64\tTrue' ]]
@@ -124,7 +124,19 @@ if [[ $action != rollback ]]; then
 else
   prev=unused backup=unused digest=unused ami=keep image_id=unused
 fi
-live "sudo bash -seu -o pipefail -- $action $sha $prev $ami $image_id $BPE_PROD_HOST $BPE_AWS_REGION" <<'SWITCH'
+# For a manual rollback the target is the saved image, not the running one.
+target=$sha
+if [[ $action == rollback ]]; then
+  target=$(live "sudo sed -n 's/^    image: backplane-enterprise-app:\([a-f0-9]*\)$/\1/p' /opt/backplane-enterprise/fast-releases/$sha.before" | sort -u) || target=
+fi
+if ! manifest=$(bash infra/ops/release-settings.sh production "$target"); then
+  [[ $action == rollback ]] || exit 1
+  echo "WARNING: rollback settings manifest unavailable, verify BP_VM_ALWAYS_ON_RESTART" >&2
+  manifest='settings_guard() { return 0; }'
+fi
+{
+printf '%s\n' "$manifest"
+cat <<'SWITCH'
 umask 077
 cd /opt/backplane-enterprise
 exec 9>/run/lock/bp-fast-deploy
@@ -168,6 +180,8 @@ else
   fi
 fi
 dc -f "$candidate" config -q
+target=$(sed -n 's/^    image: backplane-enterprise-app:\([a-f0-9]*\)$/\1/p' "$candidate" | sort -u)
+settings_guard "$action" settings_before production "$target" "$app" "$candidate" /etc/backplane-enterprise.env
 saved=$(mktemp fast-releases/previous.XXXXXXXX)
 cp "$file" "$saved"
 if [[ $action != rollback ]]; then ln -sf "${saved##*/}" "fast-releases/$sha.before"; fi
@@ -180,8 +194,10 @@ recover() {
 trap recover EXIT HUP INT TERM
 mv "$candidate" "$file"
 apply
+settings_guard "$action" settings_after "$app"
 trap - EXIT HUP INT TERM
 echo "healthy $(running) previous=$old saved=$saved"
 SWITCH
+} | live "sudo bash -seu -o pipefail -- $action $sha $prev $ami $image_id $BPE_PROD_HOST $BPE_AWS_REGION"
 curl --fail --silent --show-error --max-time 10 "https://$BPE_PROD_HOST/readyz" -o /dev/null
 echo "public readiness passed in ${SECONDS}s"

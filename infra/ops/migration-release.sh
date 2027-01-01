@@ -100,6 +100,8 @@ recover() {
 
 main() {
     [[ $# -ge 5 ]] || { echo "usage: $0 staging|production rehearse|apply PREVIOUS_SHA NEW_SHA MIGRATION_ID..." >&2; exit 2; }
+    # Review git diff --name-status PREVIOUS NEXT -- ':(top,glob)**/migrations/**'
+    # on the build machine. The host has no checkout, so require explicit IDs.
     expect_migrations "${@:5}"
     environment=$1 action=$2 previous=$3 next=$4
     [[ $previous =~ ^[a-f0-9]{8,40}$ && $next =~ ^[a-f0-9]{8,40}$ && $next != "$previous" ]]
@@ -108,6 +110,9 @@ main() {
         production/apply) project=backplane-enterprise ;;
         *) exit 2 ;;
     esac
+    # The operator generates this fragment from the candidate commit.
+    # shellcheck disable=SC1090
+    source "$(dirname "$0")/settings-$next.sh"
     cd "/opt/$project"
     envfile="/etc/$project.env"
     exec 9>/run/lock/bp-fast-deploy
@@ -136,6 +141,7 @@ main() {
         sed "s/^    image: $old$/    image: $new/" "$compose" > "$candidate"
     fi
     tag=$next compose=$candidate
+    settings_before "$environment" "$next" "$app" "$candidate" "$envfile"
     dc config --format json | python3 -c '
 import json, sys
 from urllib.parse import urlsplit
@@ -161,6 +167,7 @@ for service, key in (("app", "DATABASE_URL"), ("migrate", "DATABASE_ADMIN_URL"))
     compose=docker-compose.yml
     if [[ $environment == staging ]]; then printf '%s\n' "$next" > release; fi
     start_app
+    settings_after "$(dc ps -q app)"
     if [[ $action == rehearse ]]; then
         recover
         return
