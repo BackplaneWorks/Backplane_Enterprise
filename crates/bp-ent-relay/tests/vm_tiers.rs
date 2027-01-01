@@ -225,20 +225,28 @@ async fn a_bot_home_without_machines_behind_it_is_refused() {
     .execute(db.admin_pool())
     .await
     .unwrap();
-    let (st, body) = call_session(&app, Method::POST, &format!("/v1/vms/{home}/wake"), &cookie, None).await;
-    assert_eq!(st, StatusCode::CONFLICT, "{body}");
-    let message = body["error"]["message"].as_str().unwrap();
-    assert!(message.contains("Bot Homes are not available on this server"), "{message}");
-    let (vm_state, audited): (String, i64) = sqlx::query_as(
-        "SELECT state, (SELECT count(*) FROM audit_log WHERE tenant_id = $2 AND action LIKE 'boat_vm.%') \
-         FROM boat_vms WHERE id = $1",
-    )
-    .bind(home)
-    .bind(tenant.0)
-    .fetch_one(db.admin_pool())
-    .await
-    .unwrap();
-    assert_eq!((vm_state.as_str(), audited), ("stopped", 0));
+    for recorded in ["stopped", "running"] {
+        sqlx::query("UPDATE boat_vms SET state = $2 WHERE id = $1")
+            .bind(home)
+            .bind(recorded)
+            .execute(db.admin_pool())
+            .await
+            .unwrap();
+        let (st, body) = call_session(&app, Method::POST, &format!("/v1/vms/{home}/wake"), &cookie, None).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{recorded}: {body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Bot Homes are not available on this server"), "{message}");
+        let (vm_state, audited): (String, i64) = sqlx::query_as(
+            "SELECT state, (SELECT count(*) FROM audit_log WHERE tenant_id = $2 AND action LIKE 'boat_vm.%') \
+             FROM boat_vms WHERE id = $1",
+        )
+        .bind(home)
+        .bind(tenant.0)
+        .fetch_one(db.admin_pool())
+        .await
+        .unwrap();
+        assert_eq!((vm_state.as_str(), audited), (recorded, 0));
+    }
 
     db.cleanup().await;
 }

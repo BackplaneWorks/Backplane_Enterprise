@@ -771,7 +771,7 @@ async fn wake_vm(
 ) -> Result<Json<BoatVmDto>> {
     let mut tx = state.ctx.db.tenant_tx(principal.tenant_id).await?;
     let row = sqlx::query(
-        "SELECT assigned_user_id, state, kind FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+        "SELECT assigned_user_id, state, kind, vm_tier FROM boat_vms WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
     )
     .bind(principal.tenant_id.0)
     .bind(vm_id)
@@ -786,6 +786,11 @@ async fn wake_vm(
     let cur = VmState::parse(&row.get::<String, _>("state"))?;
     if cur == VmState::Terminated {
         return Err(Error::conflict("this VM has been terminated"));
+    }
+    // Also for a row that says `running`: with nothing behind it, "awake" would be untrue.
+    let tier = crate::lifecycle::VmTier::parse(&row.get::<String, _>("vm_tier"))?;
+    if let Some(why) = state.provisioner.refusal(tier) {
+        return Err(Error::conflict(why));
     }
 
     let now = OffsetDateTime::now_utc();
