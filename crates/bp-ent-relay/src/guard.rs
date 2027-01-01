@@ -79,6 +79,9 @@ pub struct GuardConfig {
     /// A row stuck in `provisioning` / `stopping` longer than this is healed
     /// by the reconciler.
     pub stuck_after: Duration,
+    /// Start an always-on VM again when its machine is found not running
+    /// although nobody stopped it. Off by default.
+    pub always_on_restart: bool,
 }
 
 impl Default for GuardConfig {
@@ -86,13 +89,22 @@ impl Default for GuardConfig {
         Self {
             monthly_minutes_per_seat: Some(6_000),
             stuck_after: Duration::from_secs(600),
+            always_on_restart: false,
         }
     }
 }
 
+/// How many times in [`ALWAYS_ON_RESTART_WINDOW`] the reconciler starts one
+/// always-on VM again by itself. When exhausted, recovery waits until an
+/// attempt falls outside the window.
+/// Counted from the audit log, so a restart of this server does not reset it.
+pub const ALWAYS_ON_RESTARTS_PER_WINDOW: i64 = 3;
+pub const ALWAYS_ON_RESTART_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
 impl GuardConfig {
     /// `BP_VM_MONTHLY_MINUTES_PER_SEAT` (default 6000 = 100 h; `off` for no
-    /// default cap) and `BP_VM_STUCK_AFTER_SECS` (default 600, min 60).
+    /// default cap), `BP_VM_STUCK_AFTER_SECS` (default 600, min 60) and
+    /// `BP_VM_ALWAYS_ON_RESTART` (`1` or `true` to turn it on; off otherwise).
     pub fn from_env() -> anyhow::Result<Self> {
         let d = Self::default();
         let per_seat = match std::env::var("BP_VM_MONTHLY_MINUTES_PER_SEAT")
@@ -117,6 +129,10 @@ impl GuardConfig {
             stuck_after: Duration::from_secs(
                 bp_ent_core::config::env_parse("BP_VM_STUCK_AFTER_SECS", d.stuck_after.as_secs())?
                     .max(60),
+            ),
+            always_on_restart: matches!(
+                std::env::var("BP_VM_ALWAYS_ON_RESTART").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+                Some("1" | "true")
             ),
         })
     }
@@ -336,6 +352,166 @@ pub struct ReconcileReport {
     /// VMs the provider runs although no row says they should (stopped,
     /// terminated or unknown): stopped at the provider.
     pub orphans_stopped: u64,
+    /// Always-on VMs whose machine had gone and that were started again.
+    pub always_on_restarted: u64,
+}
+
+/// Recover only a reconciler stop. A refused or interrupted attempt can retry
+/// after 15 minutes, subject to the rolling limit. Never create a blank disk.
+async fn restart_always_on(job: &GuardJob, tenant: TenantId, vm: Uuid) -> Result<bool> {
+    // Only lifecycle decisions supersede recovery. Session disconnects, token
+    // issuance and orphan cleanup after an interrupted attempt do not.
+    const LAST: &str = "SELECT seq, action, at_us, actor, details FROM audit_log
+        WHERE tenant_id = $1 AND target = $2 AND action IN (
+            'boat_vm.created', 'boat_vm.started', 'boat_vm.stopped', 'boat_vm.deleted',
+            'boat_vm.always_on_changed', 'boat_vm.idle_stopped', 'boat_vm.stopped_billing',
+            'boat_vm.stopped_minute_cap', 'boat_vm.reconciled_stuck', 'boat_vm.reconciled_vanished',
+            'boat_vm.always_on_restart_attempted', 'boat_vm.always_on_restart_failed',
+            'boat_vm.always_on_restart_skipped', 'boat_vm.always_on_restarted')
+        ORDER BY seq DESC LIMIT 1";
+    let target = format!("vm:{vm}");
+    let still_stopped_and_always_on = |row: Option<sqlx::postgres::PgRow>| {
+        row.map(|r| (r.get::<String, _>("state"), r.get::<bool, _>("always_on"))) == Some(("stopped".to_string(), true))
+    };
+    // (NO KEY UPDATE, as Wake takes: the provisioner writes rows that reference this one)
+    const LOCK_ROW: &str =
+        "SELECT state, always_on FROM boat_vms WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' FOR NO KEY UPDATE";
+
+    // 1. Decide, and put the attempt on record BEFORE anything is started. The
+    //    bound counts attempts, not outcomes: if this server dies, or the
+    //    database fails, after the provider has started the machine and before
+    //    the outcome is written, the try is still counted. Otherwise a start
+    //    that keeps succeeding at the provider and failing here could repeat
+    //    without limit.
+    let (tried, attempt, seen) = {
+        let mut tx = job.db.tenant_tx(tenant).await?;
+        let row = sqlx::query(LOCK_ROW).bind(tenant.0).bind(vm).fetch_optional(&mut *tx).await?;
+        if !still_stopped_and_always_on(row) {
+            // Deleted, woken by its person, or no longer always-on since the settle.
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let Some(last) = sqlx::query(LAST).bind(tenant.0).bind(&target).fetch_optional(&mut *tx).await? else {
+            return Ok(false);
+        };
+        if last.get::<&str, _>("actor") != "relay-reconciler" {
+            return Ok(false);
+        }
+        let retry_at = last.get::<i64, _>("at_us").saturating_add(900_000_000);
+        match last.get::<&str, _>("action") {
+            "boat_vm.reconciled_vanished" | "boat_vm.always_on_restart_skipped" => {}
+            "boat_vm.always_on_restart_failed" | "boat_vm.always_on_restart_attempted"
+                if OffsetDateTime::now_utc().unix_timestamp_nanos() / 1000 >= i128::from(retry_at) => {}
+            _ => return Ok(false),
+        }
+        let Some(seen) = job.provisioner.describe_vm(tenant, vm).await? else {
+            tracing::warn!(%tenant, vm_id = %vm, "no unique machine to resume");
+            return Ok(false);
+        };
+        if seen.state != "stopped" {
+            return Ok(false);
+        }
+        let since_us = (OffsetDateTime::now_utc() - time::Duration::seconds(ALWAYS_ON_RESTART_WINDOW.as_secs() as i64)).unix_timestamp_nanos() / 1_000;
+        let tried: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE tenant_id = $1 AND target = $2 AND at_us > $3 \
+             AND action = 'boat_vm.always_on_restart_attempted'",
+        )
+        .bind(tenant.0)
+        .bind(&target)
+        .bind(since_us as i64)
+        .fetch_one(&mut *tx)
+        .await?;
+        let skip = if tried >= ALWAYS_ON_RESTARTS_PER_WINDOW {
+            Some("restarted too often")
+        } else {
+            match ensure_may_start(&mut tx, job.gate.as_ref(), &job.cfg, tenant).await {
+                Ok(()) => None,
+                Err(Error::Conflict(_)) => Some("the workspace may not start machines now"),
+                Err(e) => return Err(e),
+            }
+        };
+        if let Some(reason) = skip {
+            if last.get::<&str, _>("action") == "boat_vm.always_on_restart_skipped"
+                && serde_json::from_str::<serde_json::Value>(last.get("details"))
+                    .is_ok_and(|details| details["reason"] == reason)
+            {
+                return Ok(false);
+            }
+            tracing::warn!(%tenant, vm_id = %vm, reason, tried, "always-on vm left stopped");
+            audit::append_system(
+                &mut tx,
+                tenant,
+                "relay-reconciler",
+                "boat_vm.always_on_restart_skipped",
+                &target,
+                serde_json::json!({ "reason": reason, "tried_in_window": tried, "seen": seen }),
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let attempt = audit::append_system(
+            &mut tx,
+            tenant,
+            "relay-reconciler",
+            "boat_vm.always_on_restart_attempted",
+            &target,
+            serde_json::json!({ "attempt_in_window": tried + 1, "seen": seen }),
+        )
+        .await?;
+        tx.commit().await?;
+        (tried, attempt, seen)
+    };
+
+    // 2. Start it, and write what came of it. The row is read again: the lock
+    //    was let go to commit the attempt.
+    let mut tx = job.db.tenant_tx(tenant).await?;
+    let row = sqlx::query(LOCK_ROW).bind(tenant.0).bind(vm).fetch_optional(&mut *tx).await?;
+    if !still_stopped_and_always_on(row) {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let latest = sqlx::query_scalar::<_, i64>(LAST).bind(tenant.0).bind(&target).fetch_optional(&mut *tx).await?;
+    if latest != Some(attempt) {
+        return Ok(false);
+    }
+    ensure_may_start(&mut tx, job.gate.as_ref(), &job.cfg, tenant).await?;
+    if let Err(e) = job.provisioner.resume_vm(tenant, vm, &seen.instance_id).await {
+        tracing::warn!(%tenant, vm_id = %vm, error = %e, "always-on vm could not be started again; left stopped");
+        audit::append_system(
+            &mut tx,
+            tenant,
+            "relay-reconciler",
+            "boat_vm.always_on_restart_failed",
+            &target,
+            serde_json::json!({ "error": e.code(), "message": e.to_string(), "seen": seen }),
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let now = OffsetDateTime::now_utc();
+    sqlx::query(
+        "UPDATE boat_vms SET state = 'running', started_at = $3, stopped_at = NULL, last_active_at = $3 \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant.0)
+    .bind(vm)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    audit::append_system(
+        &mut tx,
+        tenant,
+        "relay-reconciler",
+        "boat_vm.always_on_restarted",
+        &target,
+        serde_json::json!({ "seen": seen, "attempt_in_window": tried + 1 }),
+    )
+    .await?;
+    tx.commit().await?;
+    tracing::warn!(%tenant, vm_id = %vm, ?seen, "always-on vm was not running; started it again");
+    Ok(true)
 }
 
 async fn settle_row(
@@ -343,16 +519,18 @@ async fn settle_row(
     tenant: TenantId,
     vm_id: Uuid,
     sink: &dyn UsageMeterSink,
-    end_at_last_activity: bool,
+    vanished_before: Option<OffsetDateTime>,
     action: &str,
 ) -> Result<bool> {
     let mut tx = db.tenant_tx(tenant).await?;
     let row = sqlx::query(
         "SELECT started_at, last_active_at FROM boat_vms WHERE tenant_id = $1 AND id = $2 AND kind = 'cloud' \
-         AND state IN ('provisioning', 'running', 'stopping') FOR UPDATE SKIP LOCKED",
+         AND state IN ('provisioning', 'running', 'stopping') AND ($3::timestamptz IS NULL OR
+             (state = 'running' AND greatest(started_at, last_active_at) < $3)) FOR UPDATE SKIP LOCKED",
     )
     .bind(tenant.0)
     .bind(vm_id)
+    .bind(vanished_before)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {
@@ -364,7 +542,7 @@ async fn settle_row(
     let now = OffsetDateTime::now_utc();
     // A VM that vanished at the provider is billed up to its last sign of
     // life, never up to "now": the customer is not charged for our crash.
-    let end = match (end_at_last_activity, started_at) {
+    let end = match (vanished_before.is_some(), started_at) {
         (true, Some(s)) => last.max(s).min(now),
         _ => now,
     };
@@ -447,7 +625,7 @@ async fn reconcile_tenant(
             tenant,
             vm,
             job.sink.as_ref(),
-            false,
+            None,
             "boat_vm.reconciled_stuck",
         )
         .await?
@@ -469,7 +647,7 @@ async fn reconcile_tenant(
             tenant,
             *vm,
             job.sink.as_ref(),
-            true,
+            Some(stuck_cutoff),
             "boat_vm.reconciled_vanished",
         )
         .await?
@@ -478,6 +656,24 @@ async fn reconcile_tenant(
                 reg.force_disconnect_vm(tenant, *vm).await;
             }
             report.vanished_settled += 1;
+        }
+    }
+    // Include rows settled by an earlier process, even before the flag was enabled.
+    if job.cfg.always_on_restart {
+        let mut tx = job.db.tenant_tx(tenant).await?;
+        let stopped: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM boat_vms WHERE tenant_id = $1 AND kind = 'cloud' AND always_on AND state = 'stopped'",
+        )
+        .bind(tenant.0)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        for vm in stopped.into_iter().filter(|v| !live.contains(v)) {
+            match restart_always_on(job, tenant, vm).await {
+                Ok(true) => report.always_on_restarted += 1,
+                Ok(false) => {}
+                Err(e) => tracing::warn!(%tenant, vm_id = %vm, error = %e, "could not restart always-on VM"),
+            }
         }
     }
     for vm in live.iter().filter(|v| !known.contains(v)) {
