@@ -95,8 +95,8 @@ impl Default for GuardConfig {
 }
 
 /// How many times in [`ALWAYS_ON_RESTART_WINDOW`] the reconciler starts one
-/// always-on VM again by itself. A machine that keeps dying is then left
-/// stopped for a person to look at, not relaunched every sweep for ever.
+/// always-on VM again by itself. When exhausted, recovery waits until an
+/// attempt falls outside the window.
 /// Counted from the audit log, so a restart of this server does not reset it.
 pub const ALWAYS_ON_RESTARTS_PER_WINDOW: i64 = 3;
 pub const ALWAYS_ON_RESTART_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
@@ -359,10 +359,15 @@ pub struct ReconcileReport {
 /// Recover only a reconciler stop. A refused or interrupted attempt can retry
 /// after 15 minutes, subject to the rolling limit. Never create a blank disk.
 async fn restart_always_on(job: &GuardJob, tenant: TenantId, vm: Uuid) -> Result<bool> {
-    // The provisioner mints a token in its own transaction during a resume.
-    // Ignore that event, but fail closed on any other intervening VM action.
-    const LAST: &str = "SELECT seq, action, at_us, actor FROM audit_log
-        WHERE tenant_id = $1 AND target = $2 AND action <> 'boat_vm.enrollment_token_minted'
+    // Only lifecycle decisions supersede recovery. Session disconnects, token
+    // issuance and orphan cleanup after an interrupted attempt do not.
+    const LAST: &str = "SELECT seq, action, at_us, actor, details FROM audit_log
+        WHERE tenant_id = $1 AND target = $2 AND action IN (
+            'boat_vm.created', 'boat_vm.started', 'boat_vm.stopped', 'boat_vm.deleted',
+            'boat_vm.always_on_changed', 'boat_vm.idle_stopped', 'boat_vm.stopped_billing',
+            'boat_vm.stopped_minute_cap', 'boat_vm.reconciled_stuck', 'boat_vm.reconciled_vanished',
+            'boat_vm.always_on_restart_attempted', 'boat_vm.always_on_restart_failed',
+            'boat_vm.always_on_restart_skipped', 'boat_vm.always_on_restarted')
         ORDER BY seq DESC LIMIT 1";
     let target = format!("vm:{vm}");
     let still_stopped_and_always_on = |row: Option<sqlx::postgres::PgRow>| {
@@ -394,7 +399,7 @@ async fn restart_always_on(job: &GuardJob, tenant: TenantId, vm: Uuid) -> Result
         }
         let retry_at = last.get::<i64, _>("at_us").saturating_add(900_000_000);
         match last.get::<&str, _>("action") {
-            "boat_vm.reconciled_vanished" => {}
+            "boat_vm.reconciled_vanished" | "boat_vm.always_on_restart_skipped" => {}
             "boat_vm.always_on_restart_failed" | "boat_vm.always_on_restart_attempted"
                 if OffsetDateTime::now_utc().unix_timestamp_nanos() / 1000 >= i128::from(retry_at) => {}
             _ => return Ok(false),
@@ -418,12 +423,20 @@ async fn restart_always_on(job: &GuardJob, tenant: TenantId, vm: Uuid) -> Result
         .await?;
         let skip = if tried >= ALWAYS_ON_RESTARTS_PER_WINDOW {
             Some("restarted too often")
-        } else if ensure_may_start(&mut tx, job.gate.as_ref(), &job.cfg, tenant).await.is_err() {
-            Some("the workspace may not start machines now")
         } else {
-            None
+            match ensure_may_start(&mut tx, job.gate.as_ref(), &job.cfg, tenant).await {
+                Ok(()) => None,
+                Err(Error::Conflict(_)) => Some("the workspace may not start machines now"),
+                Err(e) => return Err(e),
+            }
         };
         if let Some(reason) = skip {
+            if last.get::<&str, _>("action") == "boat_vm.always_on_restart_skipped"
+                && serde_json::from_str::<serde_json::Value>(last.get("details"))
+                    .is_ok_and(|details| details["reason"] == reason)
+            {
+                return Ok(false);
+            }
             tracing::warn!(%tenant, vm_id = %vm, reason, tried, "always-on vm left stopped");
             audit::append_system(
                 &mut tx,

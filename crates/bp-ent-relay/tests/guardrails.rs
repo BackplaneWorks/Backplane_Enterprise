@@ -448,11 +448,20 @@ async fn an_always_on_vm_whose_machine_vanished_is_started_again_only_when_asked
     // even if the row was already stopped when the person clicked it.
     let manual = add("running", true).await;
     assert_eq!(reconcile_once(&job_with(false)).await.unwrap().vanished_settled, 1);
+    let admin = tdb.user(co, Role::OrgAdmin).await;
     let mut tx = job.db.tenant_tx(co).await.unwrap();
-    bp_ent_core::audit::append_system(
+    bp_ent_core::audit::append(
         &mut tx,
-        co,
-        "test",
+        &admin,
+        "boat_vm.relay_disconnected",
+        &format!("vm:{quiet}"),
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    bp_ent_core::audit::append(
+        &mut tx,
+        &admin,
         "boat_vm.stopped",
         &format!("vm:{manual}"),
         serde_json::json!({}),
@@ -531,22 +540,20 @@ async fn an_always_on_vm_whose_machine_vanished_is_started_again_only_when_asked
     let skipped = audits(uber, "boat_vm.always_on_restart_skipped").await;
     assert_eq!(skipped.len(), 1);
     assert!(skipped[0].contains("may not start machines"), "{}", skipped[0]);
+    assert_eq!(reconcile_once(&job).await.unwrap(), Default::default());
+    assert_eq!(audits(uber, "boat_vm.always_on_restart_skipped").await.len(), 1);
     sqlx::query("DELETE FROM boat_vm_quotas WHERE tenant_id = $1")
         .bind(co.0)
         .execute(tdb.admin_pool())
         .await
         .unwrap();
-    // Left stopped, it is not looked at again: only a person's Wake brings it back.
-    assert_eq!(reconcile_once(&job).await.unwrap(), Default::default());
-    sqlx::query("UPDATE boat_vms SET state = 'running' WHERE id = $1")
-        .bind(uber)
-        .execute(tdb.admin_pool())
-        .await
-        .unwrap();
+    // Recovery resumes when the cap allows it, without a manual Wake.
+    assert_eq!(reconcile_once(&job).await.unwrap().always_on_restarted, 1);
+    assert_eq!(starts(uber).await, 2);
 
-    // 4. At most three automatic restarts in 24 hours, counted from the audit log: a fresh
-    //    job (a restarted server remembers nothing) still knows. The fourth is left stopped.
-    for n in 2..=3 {
+    // A fresh job still knows how many attempts the last process made.
+    {
+        let n = 3;
         vanish(uber).await;
         let r = reconcile_once(&job_with(true)).await.unwrap();
         assert_eq!(r.always_on_restarted, 1, "restart {n}: {r:?}");
@@ -559,7 +566,7 @@ async fn an_always_on_vm_whose_machine_vanished_is_started_again_only_when_asked
     assert_eq!(
         vm_state(&tdb, uber).await,
         "stopped",
-        "a machine that keeps dying is left for a person"
+        "recovery waits for the rolling limit"
     );
     assert_eq!(starts(uber).await, 3);
     let skipped = audits(uber, "boat_vm.always_on_restart_skipped").await;
