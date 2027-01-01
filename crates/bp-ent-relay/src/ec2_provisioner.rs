@@ -1323,6 +1323,31 @@ impl Ec2VmProvisioner {
 
 #[async_trait]
 impl VmProvisioner for Ec2VmProvisioner {
+    async fn describe_vm(&self, tenant: TenantId, vm: Uuid) -> Result<Option<crate::lifecycle::VmSeen>> {
+        let machines = self.describe_vm_instances(tenant, vm).await?;
+        let [machine] = machines.as_slice() else {
+            return Ok(None);
+        };
+        if machine.tenant_id != Some(tenant) || machine.vm_id != Some(vm) {
+            return Ok(None);
+        }
+        Ok(Some(crate::lifecycle::VmSeen {
+            instance_id: machine.instance_id.clone(),
+            state: machine.state.clone(),
+        }))
+    }
+
+    async fn resume_vm(&self, tenant: TenantId, vm: Uuid, instance: &str) -> Result<()> {
+        // The reservation committed between observations. Never replace a lost
+        // disk or resume another instance if the provider inventory changed.
+        match self.describe_vm(tenant, vm).await? {
+            Some(m) if m.state == "stopped" && m.instance_id == instance => {
+                self.resume_stopped_instance(tenant, vm, instance).await
+            }
+            _ => Err(Error::conflict("expected one matching stopped cloud VM")),
+        }
+    }
+
     async fn start_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
         let existing = self.describe_vm_instances(tenant_id, vm_id).await?;
         if !existing.is_empty() {
