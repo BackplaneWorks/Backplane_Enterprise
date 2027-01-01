@@ -31,3 +31,18 @@ use_node() {
   set +eu; . "$NVM_DIR/nvm.sh"; nvm install 22 >/dev/null && nvm use 22 >/dev/null; local rc=$?; set -eu
   [ $rc -eq 0 ] && node --version | grep '^v22\.'
 }
+
+# PostgreSQL 16 for the tests, and the settings that point them at it.
+use_postgres() {
+  docker run -d --name ci-postgres -p 127.0.0.1:5432:5432 \
+    -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=bp_sectest \
+    public.ecr.aws/docker/library/postgres:16 >/dev/null
+  for _ in $(seq 60); do
+    docker exec ci-postgres pg_isready -h 127.0.0.1 -U postgres -d bp_sectest && break
+    sleep 1
+  done
+  docker exec ci-postgres pg_isready -h 127.0.0.1 -U postgres -d bp_sectest
+  # Superuser URL: the tests create their own NOBYPASSRLS app role from it.
+  export BP_TEST_ADMIN_DATABASE_URL=postgres://postgres:postgres@localhost:5432/bp_sectest
+  export BP_TEST_REQUIRE_DB=1 # a missing database fails the job instead of skipping
+}
