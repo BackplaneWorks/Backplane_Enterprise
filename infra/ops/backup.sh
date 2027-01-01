@@ -124,7 +124,16 @@ if [[ "$BACKUP_OBJECTS" == "1" ]]; then
   OBJ_VOL="$(volume_of minio_data)"
   if [[ -n "$OBJ_VOL" ]]; then
     log "archiving object store ($OBJ_VOL)"
-    docker run --rm --network none -v "$OBJ_VOL:/src:ro" alpine:3.21 tar -C /src -cf - . >"$WORK/objects.tar"
+    # The store keeps serving meanwhile, and tar fails when a file vanishes under
+    # it. MinIO's scratch folder is the usual cause and is not needed for a
+    # restore; for the rest, try again rather than lose the database backup too.
+    for try in 1 2 3 4 5; do
+      docker run --rm --network none -v "$OBJ_VOL:/src:ro" alpine:3.21 \
+        tar -C /src --exclude ./.minio.sys/tmp -cf - . >"$WORK/objects.tar" && break
+      ((try < 5)) || die "could not read the whole object store"
+      log "could not read the whole object store (files may have changed meanwhile); trying again"
+      sleep 2
+    done
   else
     log "WARNING: no minio_data volume found; object store not in this backup"
   fi

@@ -78,8 +78,10 @@ Resources:
           - Effect: Allow
             Action: s3:PutObject
             Resource: !Sub '${Backups.Arn}/db/*'
-  # Carries only the alarm's name and state. CloudWatch cannot publish to a topic
-  # encrypted with the AWS managed key, so that would silence the alarm.
+  # Carries operational metadata only (alarm name and ARN, account, threshold,
+  # times, state), never backup contents: keep private values out of names and
+  # descriptions. CloudWatch cannot publish to a topic encrypted with the AWS
+  # managed key, so that would silence the alarm.
   # trivy:ignore:AWS-0095
   Alerts:
     Type: AWS::SNS::Topic
