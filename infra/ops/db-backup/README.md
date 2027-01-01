@@ -44,6 +44,17 @@ loginctl enable-linger               # run while nobody is logged in
 
 Copies are kept 35 days, and the newest 20 always (`KEEP_DAYS`, `KEEP_MIN`).
 
+## Object store
+
+`s3.yaml` is the lasting off-server copy (not yet tried in an account). It makes
+a bucket the server's role may write to but not read, list or delete from; each
+archive is locked for 35 days and then expires; an e-mail goes out when nothing
+has arrived for 13 hours. An administrator creates the stack with
+`CAPABILITY_IAM`, confirms the e-mail subscription, installs AWS CLI v2 on the
+server and sets `BACKUP_S3_URI` from the stack's output. Before relying on it,
+check from the server that an upload works and that reading, listing and deleting
+are refused, and restore one archive fetched by the administrator.
+
 ## Keys
 
 Keep a second copy of the age private key in a password manager: without it no

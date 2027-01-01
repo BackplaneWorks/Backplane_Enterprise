@@ -123,7 +123,7 @@ class Pull(Base):
 
 
 class Escrow(Base):
-    KEK = "k1:" + "QUJD" * 11
+    KEK = "k1:" + "QUJD" * 10 + "QUI="
 
     def setUp(self):
         super().setUp()
@@ -177,12 +177,35 @@ class Escrow(Base):
         code, text = self.terminal(["check", self.out, self.meta], "correct horse")
         self.assertEqual((1, "no match"), (code, text.strip().splitlines()[-1]))
 
-    def test_missing_key_saves_nothing(self):
-        self.settings.write_text("OTHER=x\n")
-        code, text = self.terminal(["save", self.remote, self.out, self.settings])
-        self.assertEqual(1, code)
-        self.assertIn("no BP_KEK", text)
-        self.assertEqual([], list(self.dir.glob("kek.age*")))
+    def test_anything_but_one_valid_key_saves_nothing(self):
+        for why, text in {"missing": "OTHER=x\n", "empty": "BP_KEK=\n", "malformed": "BP_KEK=k1:short\n",
+                          "duplicate": f"BP_KEK={self.KEK}\nBP_KEK={self.KEK}\n", "no file": None}.items():
+            with self.subTest(why):
+                self.settings.unlink(missing_ok=True)
+                if text is not None:
+                    self.settings.write_text(text)
+                code, shown = self.save()
+                self.assertEqual(1, code, shown)
+                self.assertNotIn(self.KEK, shown)
+                self.assertEqual([], list(self.dir.glob("kek.age*")) + list(self.dir.glob(".kek*")))
+
+    def test_never_replaces_a_file(self):
+        self.out.write_text("mine")
+        self.assertEqual(1, self.save()[0])
+        self.assertEqual("mine", self.out.read_text())
+        # One that appears while the key is being read.
+        self.out.unlink()
+        script(self.remote, f'echo mine >{self.out}; bash -c "$1"\n')
+        self.assertEqual(1, self.save()[0])
+        self.assertEqual("mine\n", self.out.read_text())
+        self.assertEqual([], list(self.dir.glob(".kek*")))
+
+    def test_an_escrowed_empty_value_never_matches(self):
+        empty = hashlib.sha256(b"").hexdigest()[:16]
+        self.meta.write_text(json.dumps({"env": {"BP_KEK": "sha256:" + empty}}))
+        script(self.bin / "age", "exit 0\n")  # opens, but holds nothing
+        code, text = self.terminal(["check", self.out, self.meta])
+        self.assertEqual((1, "no match"), (code, text.strip().splitlines()[-1]))
 
 
 if __name__ == "__main__":

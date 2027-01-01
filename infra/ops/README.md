@@ -10,7 +10,7 @@ unencrypted backup.
 |---|---|
 | `backup.sh` | `pg_dump` + VM CA + MinIO objects + environment metadata → one encrypted archive → S3 / B2 |
 | `restore-verify.sh` | Fetches an archive, decrypts it, checks every file, restores the database into a throwaway Postgres with no network, checks the schema (migrations, forced RLS, row counts) and the VM CA |
-| `db-backup/` | The schedule: a 6-hourly backup timer, a second machine that copies and restores every archive and alerts, and the `BP_KEK` escrow commands ([README](db-backup/README.md)) |
+| `db-backup/` | The schedule: a 6-hourly backup timer, a second machine that copies the newest archive, restores it and alerts, and the `BP_KEK` escrow commands ([README](db-backup/README.md)) |
 | `watchdog.sh` | `/readyz`, disk and inode use, unhealthy containers, backup freshness → syslog + webhook |
 
 ## One-time setup

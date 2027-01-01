@@ -17,27 +17,36 @@ usage() { sed -n '5,6s/^# *//p' "$0" >&2; exit 2; }
 die() { echo "escrow-kek: ERROR: $*" >&2; exit 1; }
 command -v age >/dev/null || die "age is not installed"
 
+# <id>:<base64 of 32 bytes>, exactly one of them.
+KEK_RE='[A-Za-z0-9_-]+:[A-Za-z0-9+/]{43}='
+
 save() {
-  local remote="$1" out="$2" env_file="${3:-/etc/backplane-enterprise.env}" read_kek length
+  local remote="$1" out="$2" env_file="${3:-/etc/backplane-enterprise.env}" read_kek
   [[ "$env_file" =~ ^[A-Za-z0-9/._-]+$ ]] || die "unexpected settings path"
-  [[ ! -e "$out" && ! -e "$out.partial" ]] || die "$out or $out.partial exists; choose another name"
-  read_kek="sudo sed -n 's/^BP_KEK=//p' $env_file | tr -d '\\n'"
-  length="$("$remote" "$read_kek | wc -c" </dev/null)" || die "could not reach the server"
-  [[ "$length" =~ ^[0-9]+$ ]] && ((length >= 32)) || die "the server has no BP_KEK in $env_file"
-  PARTIAL="$out.partial"
+  [[ ! -e "$out" && ! -L "$out" ]] || die "$out exists; choose another name"
+  # One read on the server, checked there: nothing is sent unless it is one valid key.
+  read_kek="v=\$(sudo sed -n 's/^BP_KEK=//p' $env_file) || exit 1
+    [ \"\$(printf '%s\\n' \"\$v\" | wc -l)\" -eq 1 ] || exit 1
+    printf '%s\\n' \"\$v\" | grep -Eqx '$KEK_RE' || exit 1
+    printf '%s' \"\$v\""
+  PARTIAL="$(mktemp "$(dirname -- "$out")/.kek-escrow.XXXXXX")" || die "cannot write beside $out"
   trap 'rm -f -- "${PARTIAL:?}"' EXIT
   echo "Type a passphrase of six or more random words. Nobody can recover it for you." >&2
-  "$remote" "$read_kek" </dev/null | age --encrypt --passphrase -o "$PARTIAL" || die "nothing was saved"
-  mv -- "$PARTIAL" "$out"
+  # pipefail: a failed read fails this line even though age encrypted nothing.
+  "$remote" "$read_kek" </dev/null | age --encrypt --passphrase >"$PARTIAL" ||
+    die "nothing was saved: the key could not be read, or the passphrases differ"
+  # A hard link never replaces a file that appeared in the meantime.
+  ln -T -- "$PARTIAL" "$out" || die "$out exists; nothing was replaced"
   echo "saved $out"
   echo "Now prove it opens with the check command. Keep the file and its passphrase in two different places, neither of them the server."
 }
 
 check() {
-  local file="$1" meta="$2" want got
+  local file="$1" meta="$2" want key
   want="$(jq -er '.env.BP_KEK | ltrimstr("sha256:")' "$meta" 2>/dev/null)" || die "no BP_KEK fingerprint in $meta"
   [[ "$want" =~ ^[0-9a-f]{16}$ ]] || die "no BP_KEK fingerprint in $meta"
-  if got="$(age --decrypt "$file" | sha256sum | cut -c1-16)" && [[ "$got" == "$want" ]]; then
+  if key="$(age --decrypt "$file")" && [[ "$key" =~ ^$KEK_RE$ ]] &&
+    [[ "$(printf '%s' "$key" | sha256sum | cut -c1-16)" == "$want" ]]; then
     echo "match"
   else
     echo "no match"

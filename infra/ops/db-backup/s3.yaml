@@ -1,0 +1,129 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Write-only database backup bucket with retention and a late-backup alarm
+Parameters:
+  ServerRoleName:
+    Type: String
+    Description: Existing IAM role of the server. It gains PutObject on this bucket only.
+  AlertEmail:
+    Type: String
+    NoEcho: true
+    AllowedPattern: '[^@\s]+@[^@\s]+'
+  KeepDays:
+    Type: Number
+    Default: 35
+    MinValue: 7
+    Description: Archives cannot be deleted for this long, then expire.
+Resources:
+  Backups:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      ObjectLockEnabled: true
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention: {Mode: GOVERNANCE, Days: !Ref KeepDays}
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire
+            Status: Enabled
+            ExpirationInDays: !Ref KeepDays
+            NoncurrentVersionExpiration: {NoncurrentDays: 1}
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+      NotificationConfiguration:
+        EventBridgeConfiguration: {EventBridgeEnabled: true}
+  BackupsPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Backups
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt Backups.Arn, !Sub '${Backups.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+          # Holds even if the server's role is ever given wider S3 rights.
+          - Sid: ServerMayOnlyWrite
+            Effect: Deny
+            Principal: {AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ServerRoleName}'}
+            NotAction: s3:PutObject
+            Resource: [!GetAtt Backups.Arn, !Sub '${Backups.Arn}/*']
+  ServerWrite:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref ServerRoleName
+      PolicyName: backplane-db-backup-write
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub '${Backups.Arn}/db/*'
+  Alerts:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - {Protocol: email, Endpoint: !Ref AlertEmail}
+  Received:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/events/${AWS::StackName}-received'
+      RetentionInDays: 90
+  ReceivedPolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-received'
+      PolicyDocument: !Sub >-
+        {"Version":"2012-10-17","Statement":[{"Effect":"Allow",
+        "Principal":{"Service":["events.amazonaws.com","delivery.logs.amazonaws.com"]},
+        "Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":"${Received.Arn}"}]}
+  Arrived:
+    Type: AWS::Events::Rule
+    DependsOn: ReceivedPolicy
+    Properties:
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [Object Created]
+        detail:
+          bucket: {name: [!Ref Backups]}
+          object: {key: [{suffix: .tar.age}]}
+      Targets:
+        - Id: log
+          Arn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${Received}'
+  Late:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: No database backup has arrived for 13 hours (two missed backups)
+      Namespace: AWS/Events
+      MetricName: TriggeredRules
+      Dimensions:
+        - {Name: RuleName, Value: !Ref Arrived}
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 13
+      DatapointsToAlarm: 13
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref Alerts]
+      OKActions: [!Ref Alerts]
+Outputs:
+  BackupS3Uri:
+    Description: BACKUP_S3_URI for backup.env
+    Value: !Sub 's3://${Backups}/db'

@@ -175,8 +175,8 @@ if [[ -s "$X/db.dump" ]]; then
   # Dumps carry grants but not roles: a restore onto a server without
   # bp_scheduler loses them, and the scheduler cannot place machines.
   if [[ "$(psql_r -c "SELECT to_regclass('public.microvm_hosts') IS NOT NULL")" == t ]]; then
-    grants="$(psql_r -c "SELECT bool_and(has_table_privilege('bp_scheduler', 'public.microvm_hosts', p)) AND NOT bool_or(has_table_privilege('bp_app', 'public.microvm_hosts', p)) FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) p" 2>/dev/null || echo '')"
-    [[ "$grants" == t ]] && ok "scheduler grants restored, none for the app role" || bad "scheduler grants on microvm_hosts are wrong"
+    grants="$(psql_r -c "SELECT has_schema_privilege('bp_scheduler', 'public', 'USAGE') AND NOT has_schema_privilege('bp_scheduler', 'public', 'CREATE') AND bool_and(has_table_privilege('bp_scheduler', 'public.microvm_hosts', p)) AND NOT bool_or(has_table_privilege('bp_app', 'public.microvm_hosts', p)) FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) p" 2>/dev/null || echo '')"
+    [[ "$grants" == t ]] && ok "scheduler grants restored, none for the app role" || bad "scheduler grants are wrong"
   fi
   # Superuser reads past RLS: counts across all tenants.
   for t in tenants users audit_log; do
