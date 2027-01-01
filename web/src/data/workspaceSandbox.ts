@@ -755,6 +755,7 @@ export const sandboxWorkspaceApi: WorkspaceApi = {
   deleteBot: async (id) => {
     find(state.bots, id);
     state.bots = state.bots.filter((b) => b.id !== id);
+    botGrants.delete(id);
   },
   activateBot: async (id) => {
     const bot = find(state.bots, id);
@@ -775,7 +776,7 @@ export const sandboxWorkspaceApi: WorkspaceApi = {
     find(state.bots, botId);
     const grants = botGrants.get(botId) ?? [];
     const grant = grants.find((g) => g.id === grantId);
-    if (!grant) throw new ApiError(404, 'not_found', 'not found');
+    if (!grant || grant.revokedAt) throw new ApiError(404, 'not_found', 'not found');
     grant.revokedAt = now();
   },
 

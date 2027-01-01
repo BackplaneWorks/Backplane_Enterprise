@@ -1,6 +1,15 @@
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import { test, expect } from '@playwright/test';
 import { apiFetch, BASE_URL, isSandboxMode } from '../lib/api-client.mjs';
+
+// Keep one-time login callbacks out of Playwright artifacts.
+test.use({ trace: 'off', screenshot: 'off' });
 
 function makePkce() {
   const verifier = crypto.randomBytes(32).toString('base64url');
@@ -346,6 +355,67 @@ test.describe('Desktop OAuth PKCE, Audit Pagination, Approval Scoping & Settings
       expect(replayAfterReactivate.status).toBe(401);
     } finally {
       await apiFetch(`/v1/admin/users/${userId}`, { sessionCookie: adminSession, method: 'DELETE' });
+    }
+  });
+});
+
+test.describe('Native Enterprise CLI', () => {
+  const relay = process.env.BP_RELAY_BIN;
+  test.skip(!relay || isSandboxMode() || process.env.BP_LOCAL_OIDC !== '1',
+    'Requires the local OIDC runner and a built bp-ent-relay');
+
+  test('browser login discovers an assigned hub, observes deletion and signs out', async ({ page }) => {
+    expect(new URL(BASE_URL).hostname).toBe('127.0.0.1');
+    const sessionCookie = process.env.BP_SESSION_COOKIE;
+    expect(Boolean(sessionCookie)).toBe(true);
+    const home = await mkdtemp(path.join(tmpdir(), 'relay-cli-'));
+    const options = { env: { HOME: home, BACKPLANE_HOME: home, PATH: process.env.PATH }, timeout: 30000 };
+    const run = async (command) => (await promisify(execFile)(relay, [command], options)).stdout;
+    let login;
+    let vmId;
+    try {
+      expect(await run('status')).toContain('Not signed in');
+      login = spawn(relay, ['login', '--url', BASE_URL, '--org', 'acme', '--no-browser'], options);
+      let prompt = '';
+      login.stderr.setEncoding('utf8').on('data', chunk => { prompt += chunk; });
+      const closed = once(login, 'close');
+      const link = () => prompt.split('\n').slice(0, -1).map(s => s.trim()).find(s => s.startsWith(`${BASE_URL}/v1/auth/oauth/start?`));
+      await expect.poll(() => Boolean(link()), { message: 'CLI should print the org sign-in URL' }).toBe(true);
+      await page.goto(link());
+      await page.locator('a.persona[data-email="eng@acme.test"]').click();
+      await expect(page.getByRole('heading', { name: "You're signed in" })).toBeVisible();
+      expect((await closed)[0]).toBe(0);
+      const file = await stat(path.join(home, 'secrets', 'enterprise.json'));
+      expect(file.mode & 0o777).toBe(0o600);
+
+      const engineer = await apiFetch('/v1/me', { token: process.env.BP_ENGINEER_TOKEN });
+      expect(engineer.status).toBe(200);
+      expect(engineer.json.userId).toBeTruthy();
+      const name = `cli-${crypto.randomUUID()}`;
+      const created = await apiFetch('/v1/vms', {
+        method: 'POST', sessionCookie, body: { name, assignedUserId: engineer.json.userId },
+      });
+      expect(created.status).toBe(200);
+      vmId = created.json.id;
+      expect(vmId).toBeTruthy();
+      const pairing = await apiFetch(`/v1/vms/${vmId}/pairing`, {
+        method: 'POST', token: process.env.BP_ENGINEER_TOKEN,
+      });
+      expect(pairing.status, 'Pairing requires a running hub').toBe(409);
+      const status = await run('status');
+      expect(status).toContain('eng@acme.test');
+      expect(status).toContain(`Remote hub ${name}: stopped`);
+      const removed = await apiFetch(`/v1/vms/${vmId}`, { method: 'DELETE', sessionCookie });
+      expect(removed.status).toBe(200);
+      expect(removed.json).toMatchObject({ deleted: true, id: vmId });
+      vmId = undefined;
+      expect(await run('status')).not.toContain(name);
+      expect(await run('logout')).toContain('revoked and forgotten');
+      expect(await run('status')).toContain('Not signed in');
+    } finally {
+      if (login?.exitCode === null) login.kill();
+      await rm(home, { recursive: true, force: true });
+      if (vmId) await apiFetch(`/v1/vms/${vmId}`, { method: 'DELETE', sessionCookie });
     }
   });
 });

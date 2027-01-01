@@ -342,3 +342,84 @@ describe('credentials on a Cloud Hub', () => {
     expect(screen.getByText('pat-hub')).toBeInTheDocument();
   });
 });
+
+describe('hub status and admin unlink follow the server', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    window.history.replaceState(null, '', '/');
+  });
+
+  const ok = (body: unknown) => ({ ok: true, status: 200, statusText: 'OK', json: async () => body });
+  const admin = { ...me, role: 'org_admin', permissions: ['parts_read', 'boards_read', 'vm_use', 'vm_manage', 'admin_manage'] };
+
+  /** A live server whose hub list is whatever `vms()` says at the time of asking. */
+  function live(vms: () => unknown[], onWrite: (method: string, path: string, body: unknown) => unknown) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input).split('?')[0];
+        const method = init?.method ?? 'GET';
+        if (method !== 'GET') return ok(onWrite(method, path, init?.body ? JSON.parse(String(init.body)) : undefined));
+        if (path === '/v1/me') return ok(admin);
+        if (path === '/v1/vms') return ok(vms());
+        if (path === '/v1/push/status') return ok({ configured: false, mode: 'off' });
+        if (path.endsWith('/secrets') || path === '/v1/push/devices') return ok([]);
+        return { ok: false, status: 404, statusText: 'Not Found', json: async () => ({}) };
+      }),
+    );
+  }
+
+  it('moves a woken Cloud Hub from waking to connected without a reload', async () => {
+    let state = { tunnelState: 'stopped', state: 'stopped' };
+    live(
+      () => [{ ...vm, ...state }],
+      (_method, path) => {
+        expect(path).toBe(`/v1/vms/${VM}/wake`);
+        const waking = { ...vm, tunnelState: 'waking', state: 'running' };
+        // The hub's tunnel dials in a moment after the wake is answered.
+        state = { tunnelState: 'connected_mtls', state: 'running' };
+        return waking;
+      },
+    );
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    const hub = await screen.findByRole('listitem', { name: 'pat-hub' });
+    fireEvent.click(within(hub).getByRole('button', { name: 'Wake' }));
+    await waitFor(() => expect(within(hub).getByText('waking')).toBeInTheDocument());
+    await waitFor(() => expect(within(hub).getByText('connected')).toBeInTheDocument(), { timeout: 6_000 });
+    expect(within(hub).getByRole('button', { name: 'Stop' })).toBeInTheDocument();
+  }, 10_000);
+
+  it('lets an admin undo unlinking someone else’s desktop hub', async () => {
+    const sam = '22222222-0000-4000-8000-000000000002';
+    const desk = { ...vm, kind: 'desktop', name: 'sam-desk', assignedUserId: sam, assignedUserEmail: 'sam@aeroworks.example' };
+    const other = { ...desk, id: '7f000000-0000-4000-8000-0000000000bb', name: 'sam-laptop' };
+    const writes: { path: string; body: unknown }[] = [];
+    let listed: unknown[] = [desk, other];
+    live(
+      () => listed,
+      (_method, path, body) => {
+        writes.push({ path, body });
+        if (path.endsWith('/unlink')) listed = [];
+        return path.endsWith('/allow') ? { allowed: true, userId: sam } : { unlinked: true, id: VM };
+      },
+    );
+    window.history.replaceState(null, '', '/#/workspace/machines');
+    render(<App />);
+    await screen.findByText('sam-desk');
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink sam-desk' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink desktop hub' }));
+    // The server retires all of that person's desktop hubs, so both rows go.
+    await waitFor(() => expect(screen.queryByText('sam-desk')).not.toBeInTheDocument());
+    expect(screen.queryByText('sam-laptop')).not.toBeInTheDocument();
+    expect(screen.getByText(/cannot link a desktop hub until you allow it again/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Allow again' }));
+    await waitFor(() =>
+      expect(writes).toEqual([
+        { path: `/v1/machines/desktop/${VM}/unlink`, body: undefined },
+        { path: '/v1/machines/desktop/allow', body: { userId: sam } },
+      ]),
+    );
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Allow again' })).not.toBeInTheDocument());
+  });
+});

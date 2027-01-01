@@ -261,4 +261,78 @@ describe('workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Done' }));
     expect(screen.queryByText('bpe_once_abc')).not.toBeInTheDocument();
   });
+
+  it('hides the Cloud Hubs stat on Overview when the user lacks VM permissions', async () => {
+    const purchasing = ['parts_read', 'boards_read', 'boards_comment', 'orders_read', 'orders_write', 'secrets_read'];
+    serve({ ...base, role: 'purchasing', permissions: purchasing }, { '/v1/boards': [], '/v1/parts': [], '/v1/orders': [] });
+    window.history.replaceState(null, '', '/#/overview');
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'AeroWorks Avionics' })).toBeInTheDocument());
+    expect(screen.queryByText('Cloud Hubs')).not.toBeInTheDocument();
+  });
+
+  it('distinguishes Cloud Hubs from Desktop Hubs on Overview stats and setup checklist', async () => {
+    const desktopOnly = [
+      {
+        id: 'vm-desk-1',
+        name: 'workstation-1',
+        assignedUserEmail: 'pat@aeroworks.example',
+        region: 'local',
+        kicadVersion: '10.0.1',
+        tunnelState: 'connected_mtls',
+        kind: 'desktop',
+        certExpiresAt: '2027-01-01T00:00:00Z',
+        idleMinutes: 0,
+        meteredHoursMonth: 0,
+      },
+    ];
+    serve(
+      { ...base, role: 'org_admin', permissions: ADMIN },
+      {
+        '/v1/boards': [],
+        '/v1/parts': [],
+        '/v1/orders': [],
+        '/v1/vms': desktopOnly,
+        '/v1/admin/idps': [],
+        '/v1/mail/connectors': [],
+        '/v1/bridges': [],
+        '/v1/admin/audit': [],
+      },
+    );
+    window.history.replaceState(null, '', '/#/overview');
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'AeroWorks Avionics' })).toBeInTheDocument());
+    expect(screen.getByText('1 / 1 desktop online')).toBeInTheDocument();
+    // A linked desktop hub should not mark "Start a Cloud Hub" as completed.
+    expect(screen.getByText('Start a Cloud Hub')).toBeInTheDocument();
+  });
+
+  it('preserves workspace sub-section from plain path (/workspace/bots) and loads llmPolicy for non-admin bot managers', async () => {
+    const botManagerPerms = [...ENGINEER, 'bots_manage'];
+    serve(
+      { ...base, role: 'engineer', permissions: botManagerPerms },
+      {
+        '/v1/bots': [],
+        '/v1/policy': {
+          llmPolicy: {
+            providers: [{ provider: 'google', models: ['gemini-2.5-pro'], zdr: true }],
+            zdrRequired: true,
+            allowExternalMcp: false,
+            monthlyBudgetCents: null,
+          },
+          approvalGates: [],
+          mcpSkillPolicy: null,
+        },
+      },
+    );
+    window.history.replaceState(null, '', '/workspace/bots');
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Shared bots', selected: true })).toBeInTheDocument());
+    expect(window.location.hash).toBe('#/workspace/bots');
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Publish bot' }))[0]);
+    const providerSelect = screen.getByLabelText(/Provider/) as HTMLSelectElement;
+    // Allowed provider from /v1/policy ('google') is sorted first and has no "(not in LLM policy)" suffix.
+    expect(providerSelect.options[0].value).toBe('google');
+    expect(providerSelect.options[0].textContent).toBe('Google');
+  });
 });

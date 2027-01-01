@@ -47,14 +47,17 @@ export const OverviewView: React.FC = () => {
   const seesParts = canAccessTab(principal, 'librarian');
   const seesOrders = canAccessTab(principal, 'purchasing');
   const seesAudit = hasPermission(principal, 'AuditRead');
-  const seesHubs = canAccessTab(principal, 'workspace');
+  const seesHubs = hasPermission(principal, 'VmUse') || hasPermission(principal, 'VmManage');
 
   const released = parts.filter((p) => p.lifecycle === 'Released').length;
   const inReview = parts.filter((p) => p.lifecycle === 'In Review');
   const openOrders = orders.filter((o) => o.state !== 'delivered' && o.state !== 'cancelled');
   const awaitingPo = orders.filter((o) => o.state === 'pending_approval');
   const pending = pendingApprovals.filter((a) => a.status === 'pending');
-  const vmsUp = boatVms.filter((vm) => vm.tunnelState === 'connected_mtls').length;
+  const cloudHubs = boatVms.filter((vm) => vm.kind !== 'desktop');
+  const desktopHubs = boatVms.filter((vm) => vm.kind === 'desktop');
+  const cloudHubsUp = cloudHubs.filter((vm) => vm.tunnelState === 'connected_mtls').length;
+  const desktopHubsUp = desktopHubs.filter((vm) => vm.tunnelState === 'connected_mtls').length;
   const openComments = boards.reduce(
     (acc, b) => acc + b.comments.filter((c) => !c.resolved).length,
     0,
@@ -127,7 +130,7 @@ export const OverviewView: React.FC = () => {
         },
         {
           key: 'vm',
-          done: boatVms.length > 0,
+          done: cloudHubs.length > 0,
           label: 'Start a Cloud Hub',
           detail: 'A managed machine that keeps working when desktops are off',
           tab: 'workspace',
@@ -193,11 +196,17 @@ export const OverviewView: React.FC = () => {
             label="Cloud Hubs"
             value={
               <>
-                {vmsUp}
-                <small> / {boatVms.length} online</small>
+                {cloudHubsUp}
+                <small> / {cloudHubs.length} online</small>
               </>
             }
-            sub={boatVms.length === 0 ? 'none yet' : undefined}
+            sub={
+              desktopHubs.length > 0
+                ? `${desktopHubsUp} / ${desktopHubs.length} desktop online`
+                : cloudHubs.length === 0
+                  ? 'none yet'
+                  : undefined
+            }
             onClick={() => navigate('workspace')}
           />
         )}

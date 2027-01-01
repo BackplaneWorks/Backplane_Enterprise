@@ -84,3 +84,50 @@ it('shows the free idle window using the server deadline', async () => {
     time.mockRestore();
   }
 });
+
+describe('Cloud compute against a live server', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('goes away, and stops asking, when the person may not use cloud compute', async () => {
+    const { ApiError } = await import('../api/client');
+    const status = vi.spyOn(cloudComputeApi, 'status').mockRejectedValue(new ApiError(403, 'forbidden', 'Forbidden'));
+    const { container } = render(<CloudCompute sandbox={false} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(container).toBeEmptyDOMElement();
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+    expect(status).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers a sponsor whose balance the server does not disclose without showing NaN', async () => {
+    const base = sandboxCompute();
+    vi.spyOn(cloudComputeApi, 'status').mockResolvedValue({
+      ...base,
+      workspace: {
+        ...base.workspace!, phase: 'ready', billing: 'charging', canWake: false, canSleep: true, canHandoff: true,
+        currentSponsor: { id: 'lab', name: 'Lab' },
+        eligibleSponsors: [{ id: 'me', name: 'You', balanceCredits: 450 }, { id: 'other', name: 'Sam' }],
+      },
+    });
+    render(<CloudCompute sandbox={false} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByRole('button', { name: 'Change sponsor' }));
+    expect(screen.getByText('450 credits available')).toBeVisible();
+    expect(document.body.textContent).not.toMatch(/NaN/);
+  });
+
+  it('says what to do when the server refuses a wake', async () => {
+    const { ApiError } = await import('../api/client');
+    vi.spyOn(cloudComputeApi, 'status').mockResolvedValue(sandboxCompute());
+    vi.spyOn(cloudComputeApi, 'act').mockRejectedValue(new ApiError(403, 'forbidden', 'Forbidden'));
+    render(<CloudCompute sandbox={false} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByRole('button', { name: 'Wake workspace' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm wake' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByRole('alert')).toHaveTextContent(/billing is active/);
+  });
+});

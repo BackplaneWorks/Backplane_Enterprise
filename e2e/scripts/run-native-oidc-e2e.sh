@@ -38,6 +38,18 @@ PSQL_BIN="$(find_psql)" || {
 }
 
 BP_API_BIN="${BP_API_BIN:-${TARGET_DIR}/debug/bp-ent-api}"
+# API-only builds can omit the relay. An explicit CLI path must work.
+if [[ -n "${BP_RELAY_BIN:-}" && ! -x "$BP_RELAY_BIN" ]]; then
+  echo "error: BP_RELAY_BIN is not executable: $BP_RELAY_BIN" >&2
+  exit 1
+fi
+BP_RELAY_BIN="${BP_RELAY_BIN:-${TARGET_DIR}/debug/bp-ent-relay}"
+if [[ -x "$BP_RELAY_BIN" ]]; then
+  BP_RELAY_BIN="$(realpath "$BP_RELAY_BIN")"
+  export BP_RELAY_BIN
+else
+  unset BP_RELAY_BIN
+fi
 WEB_DIST_DIR="${BP_WEB_DIR:-${ROOT_DIR}/web/dist}"
 OIDC_SCRIPT="${ROOT_DIR}/infra/docker/local/local_oidc.py"
 CUSTOM_CHROME_PATH="${CHROME_PATH:-}"
@@ -517,6 +529,7 @@ chmod 0600 "${TMP_DIR}/admin.session"
 SESSION_TOK="$(<"${TMP_DIR}/admin.session")"
 
 PW_ALLOW=(
+  BP_RELAY_BIN
   PATH HOME TMPDIR XDG_CONFIG_HOME XDG_CACHE_HOME DISPLAY
   BP_BASE_URL BP_LOCAL_OIDC BP_IGNORE_HTTPS_ERRORS NODE_EXTRA_CA_CERTS
   BP_SESSION_COOKIE BP_SESSION_CACHE_FILE
@@ -546,6 +559,7 @@ case "${PW_MODE}" in
     PW_ARGS=(
       tests/browser-e2e.spec.mjs
       tests/browser-rbac-matrix.spec.mjs
+      tests/browser-remote.spec.mjs
       tests/browser-workflows.spec.mjs
       tests/browser-workspace.spec.mjs
       tests/api-functional.spec.mjs
@@ -561,7 +575,7 @@ case "${PW_MODE}" in
     PW_ARGS=("$@")
     ;;
   *)
-    PW_ARGS=(tests/browser-e2e.spec.mjs tests/browser-rbac-matrix.spec.mjs tests/browser-workflows.spec.mjs)
+    PW_ARGS=(tests/browser-e2e.spec.mjs tests/browser-rbac-matrix.spec.mjs tests/browser-remote.spec.mjs tests/browser-workflows.spec.mjs)
     ;;
 esac
 
