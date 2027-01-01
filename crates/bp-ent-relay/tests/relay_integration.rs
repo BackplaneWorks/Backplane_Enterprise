@@ -2219,24 +2219,28 @@ async fn readiness_follows_the_vm_tunnel_across_separate_http_connections() {
     use tokio::net::{TcpListener, TcpStream};
 
     let Some(db) = TestDb::new([migrator()]).await else { return };
+    assert!(std::env::var_os("BP_STAGING_ORIGIN").is_none());
     let tenant = db.tenant("tunnel-readiness").await;
     let sponsor = db.user(tenant, Role::Engineer).await;
     let vm = Uuid::new_v4();
     let (state, _, ca) = test_state(&db);
     let cert = ca.issue_device_cert(tenant, vm, Duration::from_secs(3600)).unwrap();
     sqlx::query("INSERT INTO boat_vms (id,tenant_id,name,state,vm_tier,s3_manifest_rev)
-                 VALUES ($1,$2,'bench','running','cloud_workspace',41)")
+                 VALUES ($1,$2,'bench','stopped','cloud_workspace',41)")
         .bind(vm).bind(tenant.0).execute(db.admin_pool()).await.unwrap();
     sqlx::query("INSERT INTO boat_device_certs (tenant_id,vm_id,serial_hex,spiffe_uri,expires_at)
                  VALUES ($1,$2,$3,$4,$5)")
         .bind(tenant.0).bind(vm).bind(&cert.serial_hex).bind(&cert.spiffe_uri)
         .bind(cert.expires_at).execute(db.admin_pool()).await.unwrap();
     let ledger = bp_ent_relay::WorkspaceCreditLedger::new(state.ctx.db.clone());
-    ledger.upsert_credit_account(tenant, sponsor.user_id.0, 2_000_000, None, 0).await.unwrap();
+    use bp_ent_relay::credit_ledger::CreditGrantKind::AdminGrant;
+    use bp_ent_relay::lifecycle::{WorkspaceLifecycleController, WorkspaceMeterRuntime};
+    ledger.grant_credits(tenant, sponsor.user_id.0, 2_000_000, AdminGrant, None, None, "grant-tunnel").await.unwrap();
     let wake = ledger.wake_reserve_generation(tenant, vm, 1, sponsor.user_id.0, 1_000_000).await.unwrap();
-
     let gate = state.readiness_gate.clone();
-    gate.begin_generation(tenant, vm, wake.generation, wake.s3_manifest_rev);
+    let controller = WorkspaceLifecycleController::new(state.provisioner.clone(), gate.clone());
+    let meter = WorkspaceMeterRuntime::new(state.ctx.db.clone(), gate.clone(), Arc::new(controller));
+    meter.start_reserved_generation(tenant, vm, wake.generation, wake.s3_manifest_rev).await.unwrap();
     let server = MtlsRelayServer::with_readiness_gate(
         &ca, &["localhost"], mtls_router_with_state(state.clone()), gate.clone(),
     ).unwrap();
@@ -2328,6 +2332,25 @@ async fn readiness_follows_the_vm_tunnel_across_separate_http_connections() {
         "SELECT count(*) FROM workspace_settlement_outbox WHERE vm_id=$1",
     ).bind(vm).fetch_one(db.admin_pool()).await.unwrap();
     assert_eq!(settlements, 2);
+    let sleep = meter.sleep_or_retry_drain(
+        tenant, vm, wake.generation, Some(wake.reservation.id), Some(sponsor.user_id.0),
+    ).await.unwrap();
+    assert!(sleep.stopped);
+    let stopped: bool = sqlx::query_scalar(
+        "SELECT state='stopped' AND started_at IS NULL AND stopped_at IS NOT NULL
+           FROM boat_vms WHERE id=$1",
+    ).bind(vm).fetch_one(db.admin_pool()).await.unwrap();
+    assert!(stopped);
+    let account = ledger.get_credit_account(tenant, sponsor.user_id.0).await.unwrap();
+    assert_eq!(account.reserved_microcredits, 0);
+    assert_eq!(account.balance_microcredits, 2_000_000 - 7 * bp_ent_relay::STANDARD_WORKSPACE_RATE_MICROCREDITS_PER_SEC);
+    let minutes: i64 = sqlx::query_scalar("SELECT count(*) FROM boat_vm_usage_records WHERE vm_id=$1")
+        .bind(vm).fetch_one(db.admin_pool()).await.unwrap();
+    assert_eq!(minutes, 0);
+    let next = ledger.wake_reserve_generation(tenant, vm, wake.generation, sponsor.user_id.0, 1_000_000).await.unwrap();
+    meter.start_reserved_generation(tenant, vm, next.generation, next.s3_manifest_rev).await.unwrap();
+    let mut restarted = connect().await;
+    restarted.close(None).await.unwrap();
     task.abort();
     db.cleanup().await;
 }

@@ -9,7 +9,7 @@
 //! - First boot receives only a single-use short-lived enrollment token
 //!   (`bpe_enroll_...`) in cloud-init; the ECDSA P-256 device keypair is
 //!   generated locally inside the VM and never crosses the control plane.
-//! - Instances are tagged with `backplane:managed=true`,
+//! - Production uses `backplane:managed=true`, staging uses its own tag key,
 //!   `backplane:tenant_id=<uuid>`, and `backplane:vm_id=<uuid>`, and all stop /
 //!   terminate / describe lookups filter strictly on those tags.
 //! - Never runs customer workloads on the control-plane host kernel.
@@ -240,6 +240,56 @@ impl Ec2Config {
         }
         Ok(())
     }
+}
+
+const STAGING_TAG: &str = "backplane:staging-managed";
+
+pub(crate) fn staging_origin() -> Option<String> {
+    env_any(&["BP_STAGING_ORIGIN"])
+}
+
+fn fleet_tag(cfg: &Ec2Config, staging: Option<&str>, public: Option<&str>) -> anyhow::Result<&'static str> {
+    let Some(origin) = staging else {
+        anyhow::ensure!(
+            !cfg.relay_api_url.starts_with("https://staging.") && !public.is_some_and(|url| url.starts_with("https://staging.")),
+            "staging EC2 requires BP_STAGING_ORIGIN"
+        );
+        return Ok(TAG_MANAGED);
+    };
+    let url = url::Url::parse(origin)?;
+    let host = url.host_str().unwrap_or_default();
+    anyhow::ensure!(
+        host.starts_with("staging.") && origin == format!("https://{host}")
+            && public == Some(origin) && cfg.relay_api_url == origin
+            && cfg.relay_mtls_api_url == format!("{origin}:8443")
+            && cfg.relay_mtls_url == format!("wss://{host}:8443/v1/relay/boat/connect"),
+        "all staging guest endpoints must use BP_STAGING_ORIGIN"
+    );
+    Ok(STAGING_TAG)
+}
+
+fn staging_tags(params: &mut Vec<(String, String)>) {
+    for (index, resource) in [(1, "instance"), (2, "volume"), (3, "network-interface")] {
+        let prefix = format!("TagSpecification.{index}");
+        if index != 1 {
+            params.push((format!("{prefix}.ResourceType"), resource.into()));
+        }
+        let first = if index == 1 { 5 } else { 1 };
+        for (number, key) in [(first, "Env"), (first + 1, "env")] {
+            params.push((format!("{prefix}.Tag.{number}.Key"), key.into()));
+            params.push((format!("{prefix}.Tag.{number}.Value"), "staging".into()));
+        }
+    }
+}
+
+fn staging_bootstrap(template: &str, digest: &str) -> String {
+    let script = B64.encode(include_bytes!("../../../infra/boat/cloud-init/staging-relay.sh"));
+    let unit = B64.encode(include_bytes!("../../../infra/boat/systemd/bp-vm-config-sync.service"));
+    template.replace("write_files:", &format!(
+        "write_files:\n  - path: /usr/local/sbin/staging-relay\n    permissions: '0700'\n    encoding: b64\n    content: {script}\n  - path: /etc/systemd/system/bp-vm-config-sync.service\n    permissions: '0644'\n    encoding: b64\n    content: {unit}"
+    )).replace("  - [systemctl, daemon-reload]", &format!(
+        "  - /usr/local/sbin/staging-relay {digest} || exit 1\n  - [systemctl, daemon-reload]"
+    ))
 }
 
 fn env_any(keys: &[&str]) -> Option<String> {
@@ -819,6 +869,7 @@ pub struct Ec2VmProvisioner {
     cipher: EnvelopeCipher,
     cfg: Ec2Config,
     transport: Arc<dyn Ec2Transport>,
+    fleet_tag: &'static str,
     enforce_zero_iam: bool,
     disk_backups: bool,
 }
@@ -831,6 +882,7 @@ impl Ec2VmProvisioner {
         Ok(Self {
             db,
             cipher,
+            fleet_tag: fleet_tag(&cfg, staging_origin().as_deref(), env_any(&["BP_PUBLIC_ORIGIN"]).as_deref())?,
             cfg,
             transport,
             enforce_zero_iam: true,
@@ -850,6 +902,7 @@ impl Ec2VmProvisioner {
             cipher,
             cfg,
             transport,
+            fleet_tag: TAG_MANAGED,
             enforce_zero_iam: false,
             disk_backups: crate::hub_snapshots::enabled_from_env(),
         })
@@ -878,6 +931,7 @@ impl Ec2VmProvisioner {
             cipher,
             cfg,
             transport,
+            fleet_tag: TAG_MANAGED,
             enforce_zero_iam: true,
             disk_backups: crate::hub_snapshots::enabled_from_env(),
         })
@@ -889,7 +943,7 @@ impl Ec2VmProvisioner {
         loop {
             let mut params = vec![
                 ("Action".into(), "DescribeInstances".into()),
-                ("Filter.1.Name".into(), format!("tag:{TAG_MANAGED}")),
+                ("Filter.1.Name".into(), format!("tag:{}", self.fleet_tag)),
                 ("Filter.1.Value.1".into(), "true".into()),
                 ("Filter.2.Name".into(), format!("tag:{TAG_TENANT}")),
                 ("Filter.2.Value.1".into(), tenant_id.to_string()),
@@ -924,6 +978,8 @@ impl Ec2VmProvisioner {
         let params = vec![
             ("Action".into(), "DescribeInstances".into()),
             ("InstanceId.1".into(), instance_id.to_string()),
+            ("Filter.1.Name".into(), format!("tag:{}", self.fleet_tag)),
+            ("Filter.1.Value.1".into(), "true".into()),
         ];
         let xml = match self.transport.call(params).await {
             Ok(xml) => xml,
@@ -1376,12 +1432,18 @@ impl Ec2VmProvisioner {
         Ok(())
     }
 
-    async fn launch_instance(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
+    async fn launch_instance(&self, tenant_id: TenantId, vm_id: Uuid, relay_binary: &str) -> Result<()> {
         let image = self.launch_image(tenant_id, vm_id).await?;
         let (client_token, token) = self.get_or_prepare_launch(tenant_id, vm_id).await?;
         let name = self.vm_name(tenant_id, vm_id).await?;
         let user_data = render_cloud_init(&self.cfg, tenant_id, vm_id, token.expose(), &name, image.restored)?;
         drop(token);
+        let user_data = if self.fleet_tag == STAGING_TAG {
+            let relay = tokio::fs::read(relay_binary).await.map_err(Error::internal)?;
+            staging_bootstrap(&user_data, &hex::encode(Sha256::digest(relay)))
+        } else {
+            user_data
+        };
         let user_data_b64 = B64.encode(user_data.as_bytes());
         drop(user_data);
 
@@ -1413,7 +1475,7 @@ impl Ec2VmProvisioner {
             ("TagSpecification.1.ResourceType".into(), "instance".into()),
             ("TagSpecification.1.Tag.1.Key".into(), "Name".into()),
             ("TagSpecification.1.Tag.1.Value".into(), format!("backplane-vm-{vm_id}")),
-            ("TagSpecification.1.Tag.2.Key".into(), TAG_MANAGED.into()),
+            ("TagSpecification.1.Tag.2.Key".into(), self.fleet_tag.into()),
             ("TagSpecification.1.Tag.2.Value".into(), "true".into()),
             ("TagSpecification.1.Tag.3.Key".into(), TAG_TENANT.into()),
             ("TagSpecification.1.Tag.3.Value".into(), tenant_id.to_string()),
@@ -1421,7 +1483,9 @@ impl Ec2VmProvisioner {
             ("TagSpecification.1.Tag.4.Value".into(), vm_id.to_string()),
         ];
 
-        if self.disk_backups {
+        if self.fleet_tag == STAGING_TAG {
+            staging_tags(&mut params);
+        } else if self.disk_backups {
             // Copied by the schedule onto each snapshot: whose home it is.
             params.push(("TagSpecification.2.ResourceType".into(), "volume".into()));
             let tags = [
@@ -1543,7 +1607,7 @@ impl VmProvisioner for Ec2VmProvisioner {
             }
         }
 
-        self.launch_instance(tenant_id, vm_id).await
+        self.launch_instance(tenant_id, vm_id, "/usr/local/bin/bp-ent-relay").await
     }
 
     async fn stop_vm(&self, tenant_id: TenantId, vm_id: Uuid) -> Result<()> {
@@ -1615,7 +1679,7 @@ impl VmProvisioner for Ec2VmProvisioner {
         loop {
             let mut params = vec![
                 ("Action".into(), "DescribeInstances".into()),
-                ("Filter.1.Name".into(), format!("tag:{TAG_MANAGED}")),
+                ("Filter.1.Name".into(), format!("tag:{}", self.fleet_tag)),
                 ("Filter.1.Value.1".into(), "true".into()),
                 ("Filter.2.Name".into(), "instance-state-name".into()),
                 ("Filter.2.Value.1".into(), "pending".into()),
@@ -1714,6 +1778,13 @@ fn cloud_backend_from_env() -> anyhow::Result<CloudVmBackend> {
 /// `manual` (people enroll their own machines) or, in local development only,
 /// `mock`. Unset outside local development, cloud VMs are refused.
 pub fn provisioner_from_env(db: Db, cipher: EnvelopeCipher) -> anyhow::Result<Arc<dyn VmProvisioner>> {
+    // The snapshot scheduler and retirement sweep operate on the production fleet.
+    if staging_origin().is_some() {
+        anyhow::ensure!(
+            !crate::hub_snapshots::enabled_from_env(),
+            "staging does not support BP_VM_DISK_BACKUPS"
+        );
+    }
     Ok(match cloud_backend_from_env()? {
         CloudVmBackend::Ec2 => Arc::new(Ec2VmProvisioner::new(db, cipher, Ec2Config::from_env()?)?),
         CloudVmBackend::Manual => Arc::new(ManualProvisioner),
@@ -1948,6 +2019,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn staging_guest_bootstrap_and_tags() {
+        let init = staging_bootstrap(CLOUD_INIT_TMPL, &"a".repeat(64));
+        assert!(init.len() < 15000);
+        let install = init.find("  - /usr/local/sbin/staging-relay ").unwrap();
+        assert!(init.find("boat-relay-agent, enroll").unwrap() < install);
+        assert!(install < init.find("systemctl, enable").unwrap());
+        assert_ne!(STAGING_TAG, TAG_MANAGED);
+        let mut tags = Vec::new();
+        staging_tags(&mut tags);
+        for (index, number) in [(1, 5), (2, 1), (3, 1)] {
+            let prefix = format!("TagSpecification.{index}.Tag.{number}");
+            assert!(tags.contains(&(format!("{prefix}.Key"), "Env".into())));
+            assert!(tags.contains(&(format!("{prefix}.Value"), "staging".into())));
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_launch_tags_one_volume_and_no_production_resources() {
+        struct CheckLaunch;
+        #[async_trait]
+        impl Ec2Transport for CheckLaunch {
+            async fn call(&self, params: Vec<(String, String)>) -> Result<String> {
+                assert!(params.iter().any(|(k, v)| k == "Action" && v == "RunInstances"));
+                assert!(params.iter().any(|(_, v)| v == STAGING_TAG));
+                assert!(!params.iter().any(|(_, v)| v == TAG_MANAGED || v == "backplane:backup"));
+                let volumes: Vec<_> = params.iter()
+                    .filter(|(k, v)| k.ends_with(".ResourceType") && v == "volume")
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                assert_eq!(volumes, ["TagSpecification.2.ResourceType"]);
+                let keys: HashSet<_> = params.iter().map(|(k, _)| k).collect();
+                assert_eq!(keys.len(), params.len(), "duplicate EC2 query key");
+                Ok("<RunInstancesResponse><instancesSet><item><instanceId>i-0abc123</instanceId></item></instancesSet></RunInstancesResponse>".into())
+            }
+        }
+        let Some(db) = bp_ent_core::testkit::TestDb::new([crate::migrator()]).await else {
+            return;
+        };
+        let tenant = db.tenant("staging").await;
+        let vm = Uuid::new_v4();
+        sqlx::query("INSERT INTO boat_vms (tenant_id,id,name,state) VALUES ($1,$2,'fixture','stopped')")
+            .bind(tenant.0)
+            .bind(vm)
+            .execute(db.admin_pool())
+            .await
+            .unwrap();
+        let origin = "https://staging.example.invalid";
+        let cfg = Ec2Config::cloud_workspace(
+            "us-east-2", "ami-0123456789abcdef0", VmArch::X86_64,
+            "subnet-0123456789abcdef0", "sg-0123456789abcdef0",
+            "wss://staging.example.invalid:8443/v1/relay/boat/connect", origin,
+        ).unwrap();
+        let ctx = db.app_ctx();
+        let mut provisioner = Ec2VmProvisioner::with_transport_cloud_workspace(
+            ctx.db.clone(), ctx.cipher.clone(), cfg, Arc::new(CheckLaunch),
+        ).unwrap();
+        provisioner.fleet_tag = fleet_tag(&provisioner.cfg, Some(origin), Some(origin)).unwrap();
+        provisioner.launch_instance(tenant, vm, concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).await.unwrap();
+        drop(provisioner);
+        drop(ctx);
+        db.cleanup().await;
+    }
+
+    #[test]
     fn the_mock_is_for_local_development_only() {
         use CloudVmBackend::*;
         let pick = |mode, local_dev| CloudVmBackend::select(mode, local_dev);
@@ -2031,6 +2166,16 @@ mod tests {
             "https://enterprise.example.com",
         )
         .unwrap();
+        assert_eq!(fleet_tag(&x86, None, None).unwrap(), TAG_MANAGED);
+        let mut staged = x86.clone();
+        let origin = "https://staging.example.invalid";
+        staged.relay_api_url = origin.into();
+        assert!(fleet_tag(&staged, None, Some(origin)).is_err());
+        assert!(fleet_tag(&staged, Some(origin), Some(origin)).is_err());
+        staged.relay_mtls_url = "wss://staging.example.invalid:8443/v1/relay/boat/connect".into();
+        staged.relay_mtls_api_url = format!("{origin}:8443");
+        assert!(fleet_tag(&staged, Some(origin), None).is_err());
+        assert_eq!(fleet_tag(&staged, Some(origin), Some(origin)).unwrap(), STAGING_TAG);
         assert_eq!(x86.instance_type, "m8i.xlarge");
         assert_eq!(x86.volume_gb, 40);
         assert!(x86.instance_profile.is_none());

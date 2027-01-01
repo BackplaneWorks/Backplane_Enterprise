@@ -375,7 +375,16 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
     m.routers.push(bp_ent_httplib::router(ctx.clone()));
 
     #[cfg(feature = "bridges")]
-    m.routers.push(bp_ent_bridges::router(ctx.clone()));
+    {
+        m.routers.push(bp_ent_bridges::router(ctx.clone()));
+        // Subscribed bridges hear about releases and order status changes as
+        // they are audited.
+        let feed = ctx.clone();
+        bp_ent_api::jobs::spawn_every("bridge-event-feed", bp_ent_bridges::feed::POLL_INTERVAL, move || {
+            let c = feed.clone();
+            async move { bp_ent_bridges::feed::drain_all_live(&c).await.map(|_| ()).map_err(|e| e.to_string()) }
+        });
+    }
 
     #[cfg(feature = "codev")]
     m.routers.push(bp_ent_codev::router(ctx.clone()));
@@ -436,6 +445,17 @@ async fn mounts(ctx: &AppCtx) -> anyhow::Result<Mounts> {
         }
         let client_relay_router = bp_ent_relay::client_router_with_state(state.clone());
         let mtls_relay_router = bp_ent_relay::mtls_router_with_state(state.clone());
+        // Serve the pinned staging guest binary only on the client-certificate listener.
+        let mtls_relay_router = if std::env::var("BP_STAGING_ORIGIN")
+            .is_ok_and(|origin| !origin.is_empty() && std::env::var("BP_PUBLIC_ORIGIN").ok() == Some(origin))
+        {
+            mtls_relay_router.route_service(
+                "/v1/staging/relay",
+                tower_http::services::ServeFile::new("/usr/local/bin/bp-ent-relay"),
+            )
+        } else {
+            mtls_relay_router
+        };
         // Credential handoff: a Boat fetches the vault secrets it was granted.
         #[cfg(feature = "workspace")]
         let mtls_relay_router = mtls_relay_router.merge(bp_ent_workspace::vm_secrets::vm_mtls_router(ctx.clone()));

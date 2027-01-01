@@ -1206,9 +1206,9 @@ impl WorkspaceMeterRuntime {
                 .await;
         }
         if result.stopped {
-            let _ = ledger
+            ledger
                 .release_generation_reservation(tenant_id, vm_id, expected_generation)
-                .await;
+                .await?;
         }
         Ok(result)
     }
@@ -1404,13 +1404,13 @@ impl WorkspaceMeterRuntime {
                         .await;
                 }
                 if matches!(drain, Ok(ref d) if d.stopped) {
-                    let _ = ledger
+                    ledger
                         .release_generation_reservation(
                             tenant_id,
                             vm_id,
                             snap.workspace_generation,
                         )
-                        .await;
+                        .await?;
                 }
                 report.cap_drained_workspaces += 1;
             }
@@ -1469,6 +1469,20 @@ pub async fn record_usage_in_tx(
     sink: &dyn UsageMeterSink,
     usage: &UsageRecord,
 ) -> Result<()> {
+    // Guard stops, reconciliation and deletion also pass through here.
+    // A credit-backed boot uses its readiness ledger exclusively.
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM workspace_generation_reservations
+          WHERE tenant_id=$1 AND vm_id=$2 AND status='active')",
+    )
+    .bind(usage.tenant_id.0)
+    .bind(usage.vm_id)
+    .fetch_one(&mut **tx)
+    .await?
+    {
+        return Ok(());
+    }
+
     sqlx::query(
         "INSERT INTO boat_vm_usage_records \
          (id, tenant_id, vm_id, started_at, stopped_at, duration_seconds, idempotency_key) \

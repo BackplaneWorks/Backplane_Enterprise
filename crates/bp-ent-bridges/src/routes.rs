@@ -3,7 +3,8 @@
 
 use crate::adapters::{adapter_for, InboundOutcome, InboundRawRequest};
 use crate::model::{
-    BridgeEvent, BridgeKind, BridgePublicId, BridgeView, CreateBridgeRequest, CreateBridgeResponse,
+    BridgeEvent, BridgeKind, BridgeMessageView, BridgePublicId, BridgeView, CreateBridgeRequest,
+    CreateBridgeResponse,
     DeliveryView, RotateSecretResponse, UpdateBridgeRequest,
 };
 use crate::outbound::{self, SafeHttpTransport};
@@ -68,6 +69,7 @@ pub fn router_with_svc(svc: BridgesSvc) -> Router {
             .route("/v1/bridges/{id}/rotate-secret", post(rotate_secret))
             .route("/v1/bridges/{id}/test", post(test_bridge))
             .route("/v1/bridges/{id}/deliveries", get(list_deliveries))
+            .route("/v1/bridges/{id}/messages", get(list_messages))
             .route("/v1/bridges/dispatch", post(dispatch_event))
             .with_state(svc.clone()),
         &svc.ctx,
@@ -153,6 +155,30 @@ async fn list_deliveries(
     Ok(Json(
         store::list_deliveries(&svc.ctx, principal.tenant_id, id).await?,
     ))
+}
+
+/// The bridge's quarantine inbox: what external bots and webhooks sent in.
+/// The text is untrusted and shown as data; reading it is audited.
+async fn list_messages(
+    State(svc): State<BridgesSvc>,
+    principal: Principal,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<BridgeMessageView>>> {
+    if !principal.can(Permission::AdminManage) && !principal.can(Permission::AuditRead) {
+        return Err(Error::Forbidden);
+    }
+    let mut tx = svc.ctx.db.tenant_tx(principal.tenant_id).await?;
+    let messages = store::list_messages(&svc.ctx, &mut tx, principal.tenant_id, id, 50).await?;
+    audit::append(
+        &mut tx,
+        &principal,
+        "bridge.messages.read",
+        &format!("bridge:{id}"),
+        json!({ "returned": messages.len() }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(messages))
 }
 
 async fn test_bridge(

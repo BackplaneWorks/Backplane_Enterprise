@@ -102,31 +102,31 @@ Confirm `"tunnelState": "connected_mtls"` via `GET $API/v1/vms/$VM_ID`.
 
 ## 4. Sign In and Connect Your Desktop to Your Remote Hub
 
-On your workstation, sign in once. Your browser opens on your org's sign-in; there is no token to copy and no file to edit:
+On your workstation, sign in once with `backplane`, the command Backplane installs (a Backplane that has `backplane cloud`; there is nothing else to install). Your browser opens on your org's sign-in; there is no token to copy and no file to edit:
 
 ```bash
-bp-ent-relay login --url "$API" --org my-org --home <your Backplane home>
+backplane cloud login --url "$API" --org my-org
 ```
 
-This stores the server address and a desktop token in `<home>/secrets/enterprise.json` (owner-only), the file the Backplane hub already reads for push and settings backup. `bp-ent-relay status --home <home>` shows who is signed in and your remote hubs; `bp-ent-relay logout --home <home>` revokes the token on the server and forgets it. Without `--org`, `login` uses social sign-in (`--provider google|github`) where the server has it enabled.
+This stores the server address and a desktop token in `<home>/secrets/enterprise.json` (owner-only), the file the Backplane hub already reads for push and settings backup. `backplane cloud status` shows who is signed in and your remote hubs; `backplane cloud logout` revokes the token on the server and forgets it. Without `--org`, `login` uses social sign-in (`--provider google|github`) where the server has it enabled.
 
 Then connect. It finds your remote hub (pass `--vm <name or id>` if you have several), wakes it, and keeps a relay bridge open through the control plane: no VPN, no open ports.
 
 ```bash
-bp-ent-relay connect --home <your Backplane home>
+backplane cloud connect
 ```
 
 The first time, add `--pair`:
 
 ```bash
-bp-ent-relay connect --home <your Backplane home> --pair
+backplane cloud connect --pair
 ```
 
-It pairs your desktop's Backplane with the remote hub while it connects. Nobody has to be at the VM: the remote hub makes its pairing code and approves your desktop's request by itself (the VM's `bp-vm-pairing.service`), and only the request that shows the check code your own desktop produced. You see `Paired with <hub>.`; from then on both hubs sync projects, threads, and bots over the Enterprise mTLS/WSS relay, and plain `connect` is enough. Your desktop needs Backplane's `backplane` command on its PATH (or `--backplane-bin`); with a Backplane older than the reverse-link pairing, add `--no-over-link`. The VM side is not optional: its image must include the `backplane` command and run `bp-vm-pairing.service`; a VM without them never answers the pairing request (`connect --pair` says so after 90 seconds), whatever flags the desktop uses.
+It pairs your desktop's Backplane with the remote hub while it connects. Nobody has to be at the VM: the remote hub makes its pairing code and approves your desktop's request by itself (the VM's `bp-vm-pairing.service`), and only the request that shows the check code your own desktop produced. You see `Paired with <hub>.`; from then on both hubs sync projects, threads, and bots over the Enterprise mTLS/WSS relay, and plain `connect` is enough. Each command acts on your default hub; pass `--home <your Backplane home>` for another. With a remote hub older than the reverse-link pairing, add `--no-over-link`. The VM side is not optional: its image must include the `backplane` command and run `bp-vm-pairing.service`; a VM without them never answers the pairing request (`connect --pair` says so after 90 seconds), whatever flags the desktop uses.
 
 While `connect` runs, the remote hub is reachable on your workstation at the address `connect` prints (a port of its own for each remote hub, the same every time; `--peer-listen 127.0.0.1:<port>` picks another). The bridge re-reads the sign-in at every reconnect, so signing in again does not need a restart.
 
-The older explicit form still works, for scripts: `bp-ent-relay desktop-bridge --api-url "$API" --vm-id "$VM_ID" --token-file <token file or enterprise.json> --local-hub http://127.0.0.1:3797 --peer-listen 127.0.0.1:3796`.
+The older explicit form still works, for scripts: `backplane cloud connect --api-url "$API" --vm "$VM_ID" --token-file <token file or enterprise.json> --local-hub http://127.0.0.1:3797 --peer-listen 127.0.0.1:3796` (`bp-ent-relay desktop-bridge` with `--vm-id` is the same bridge).
 
 ### Give Your Remote Hub Credentials
 
@@ -153,12 +153,12 @@ On the VM each secret becomes an environment variable named after it (`anthropic
 
 Any authenticated Enterprise account (no subscription required) can send pushes to its own registered devices:
 
-1. **Nothing to set up on either hub.** Your desktop hub uses the sign-in from `bp-ent-relay login` (section 4). Your remote hub gets its own credential from the same sync that brings its other credentials: `<vm-home>/secrets/enterprise.json` is written for it with a push-only credential (`bpe_v_…`). That credential can alert the phones of the person the VM is assigned to and nothing else: it is not an API token, and it ends when the VM is stopped, reassigned, its certificate is revoked, or you are suspended. Never put your own API token on the remote hub: it could read your whole vault. When no local APNs `.p8` key is configured, the hub delivers alerts through `POST /v1/push/send`.
+1. **Nothing to set up on either hub.** Your desktop hub uses the sign-in from `backplane cloud login` (section 4). Your remote hub gets its own credential from the same sync that brings its other credentials: `<vm-home>/secrets/enterprise.json` is written for it with a push-only credential (`bpe_v_…`). That credential can alert the phones of the person the VM is assigned to and nothing else: it is not an API token, and it ends when the VM is stopped, reassigned, its certificate is revoked, or you are suspended. Never put your own API token on the remote hub: it could read your whole vault. When no local APNs `.p8` key is configured, the hub delivers alerts through `POST /v1/push/send`.
 2. **On iPhone:** open **Settings → Notifications**, enter your Enterprise URL and user token under **Enterprise Push**, and tap **Sign in**. Your APNs device token is registered under your Enterprise account only (`GET /v1/push/devices`, strictly isolated per user).
 
 ## 6. Shared Settings Backup
 
-With `<home>/secrets/enterprise.json` on your desktop hub (written by `bp-ent-relay login`), the hub backs up its **shared settings** to your Enterprise account automatically: theme, language, quiet hours, notifications, default and favorite models, and project pins, icons, colors and groups. Folders/paths, ports, KiCad/SolidCraft pane state, builds, accounts and secrets never leave the machine; the server refuses any other key.
+With `<home>/secrets/enterprise.json` on your desktop hub (written by `backplane cloud login`), the hub backs up its **shared settings** to your Enterprise account automatically: theme, language, quiet hours, notifications, default and favorite models, and project pins, icons, colors, groups and sidebar folders. Local filesystem paths, ports, KiCad/SolidCraft pane state, builds, accounts and secrets never leave the machine; the server refuses any other key.
 
 - The hub sends a backup a few seconds after you change a shared setting, at start, and every six hours (`PUT /v1/me/settings-backup`, merged per key, last write wins).
 - A new or reinstalled machine restores from it at start: a newer setting on the machine is never overwritten.

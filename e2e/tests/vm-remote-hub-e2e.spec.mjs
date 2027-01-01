@@ -892,8 +892,8 @@ test.describe('Enterprise Remote Hub (VM) Native Full-Stack E2E', () => {
       // Verify Connect instructions use login + connect --pair (never legacy token-file bridge flags).
       await expect(page.getByRole('heading', { name: 'Connect a device' })).toBeVisible();
       const connectCode = (await page.locator('pre.code').allInnerTexts()).join('\n');
-      expect(connectCode).toContain('bp-ent-relay login --url ');
-      expect(connectCode).toContain('bp-ent-relay connect --home <your Backplane home> --pair');
+      expect(connectCode).toContain('backplane cloud login --url ');
+      expect(connectCode).toContain('backplane cloud connect --pair');
       expect(connectCode).not.toMatch(/--token-file|desktop-bridge|\bBoats?\b/i);
 
       // Open Credentials panel and give anthropic_api_key from Vault.

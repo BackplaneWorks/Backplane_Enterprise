@@ -397,7 +397,7 @@ mod tests {
         let state = crate::RelayState::with_ca(db.app_ctx(), ca.clone());
         sqlx::query(
             "INSERT INTO boat_vms (id, tenant_id, name, state, vm_tier, s3_manifest_rev)
-            VALUES ($1,$2,'restored','running','cloud_workspace',41)",
+            VALUES ($1,$2,'restored','stopped','cloud_workspace',41)",
         )
         .bind(vm)
         .bind(tenant.0)

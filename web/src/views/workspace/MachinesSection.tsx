@@ -21,8 +21,8 @@ const TUNNEL: Record<BoatVm['tunnelState'], { tone: Tone; label: string }> = {
  */
 export function connectCommands(origin: string, orgSlug: string): string {
   return [
-    `bp-ent-relay login --url ${origin} --org ${orgSlug} --home <your Backplane home>`,
-    'bp-ent-relay connect --home <your Backplane home> --pair',
+    `backplane cloud login --url ${origin} --org ${orgSlug}`,
+    'backplane cloud connect --pair',
   ].join('\n');
 }
 

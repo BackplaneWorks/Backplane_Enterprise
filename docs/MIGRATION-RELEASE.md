@@ -1,9 +1,9 @@
 # Database migration release
 
 Pass every expected new SQLx migration as a separate four-digit argument.
-For the combined credit and bridge release use `0210 0401`. For credits alone
-use `0210`. For a subsequent bridge release on a database already at 0210
-use `0401`. The script requires 0705, rejects failed or already applied
+Use `0210 0211 0401` when credit settlement, hub disks and the bridge event
+feed are all pending. If the database already has 0210 and 0211 and only
+the bridge feed is new, use `0401`. The script requires 0705, rejects failed or already applied
 entries and rolls back on any missing, extra or modified ledger entry.
 Use the regular deployment path for first installs. Never run another deploy during this procedure.
 
@@ -15,7 +15,7 @@ the build directory. As an unprivileged user with PostgreSQL server and
 client tools on PATH (including btree_gist), run
 
 ```sh
-infra/ops/test-migration-release.sh "$PREVIOUS_BINARY" "$CANDIDATE_BINARY" 0210 0401
+infra/ops/test-migration-release.sh "$PREVIOUS_BINARY" "$CANDIDATE_BINARY" 0210 0211 0401
 ```
 
 The test starts its own socket-only cluster, migrates with the old binary,
@@ -68,7 +68,7 @@ NEXT=$(git rev-parse HEAD)
 git diff --name-status "$PREVIOUS" "$NEXT" -- ':(top,glob)**/migrations/**'
 # Review additions against the server ledger. Stop on modified or deleted SQL.
 # Replace this example with exactly the pending IDs. An empty list is refused.
-MIGRATIONS=(0210 0401)
+MIGRATIONS=(0210 0211 0401)
 (( ${#MIGRATIONS[@]} > 0 )) || exit 1
 fragment=$(mktemp)
 trap 'rm -f "$fragment"' EXIT

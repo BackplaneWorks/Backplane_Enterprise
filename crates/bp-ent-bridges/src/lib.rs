@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapters;
+pub mod feed;
 pub mod model;
 pub mod outbound;
 pub mod peer;

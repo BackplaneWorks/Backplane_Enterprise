@@ -1081,6 +1081,43 @@ async fn seed_metered_vm(tdb: &TestDb, tenant: TenantId, owner: Uuid) -> Uuid {
     vm_id
 }
 
+#[tokio::test]
+async fn reservation_publishes_and_releases_only_its_own_boot() {
+    use bp_ent_core::Role;
+    let Some(tdb) = TestDb::new([migrator()]).await else { return };
+    let tenant = tdb.tenant("boot").await;
+    let owner = tdb.user(tenant, Role::Engineer).await.user_id.0;
+    let vm = seed_metered_vm(&tdb, tenant, owner).await;
+    let ledger = WorkspaceCreditLedger::new(tdb.app_ctx().db);
+    ledger.upsert_credit_account(tenant, owner, 3_000_000, None, 0).await.unwrap();
+    let boot = || async {
+        sqlx::query_as::<_, (i64, String, bool, bool)>(
+            "SELECT workspace_generation, state, started_at IS NOT NULL, stopped_at IS NOT NULL
+               FROM boat_vms WHERE tenant_id=$1 AND id=$2",
+        )
+        .bind(tenant.0)
+        .bind(vm)
+        .fetch_one(tdb.admin_pool())
+        .await
+        .unwrap()
+    };
+    let first = ledger.wake_reserve_generation(tenant, vm, 1, owner, 1_000_000).await.unwrap();
+    assert_eq!(boot().await, (first.generation, "running".into(), true, false));
+    // A running, credit-backed boot must not also consume the minute cap.
+    sqlx::query("UPDATE boat_vms SET started_at=now()-interval '2 minutes' WHERE id=$1")
+        .bind(vm).execute(tdb.admin_pool()).await.unwrap();
+    let mut tx = tdb.app_ctx().db.tenant_tx(tenant).await.unwrap();
+    assert_eq!(bp_ent_relay::guard::seconds_used(&mut tx, tenant).await.unwrap(), 0);
+    tx.commit().await.unwrap();
+    assert!(ledger.wake_reserve_generation(tenant, vm, first.generation, owner, 1_000_000).await.is_err());
+    ledger.release_generation_reservation(tenant, vm, first.generation).await.unwrap().unwrap();
+    assert_eq!(boot().await, (first.generation, "stopped".into(), false, true));
+    let next = ledger.wake_reserve_generation(tenant, vm, first.generation, owner, 1_000_000).await.unwrap();
+    assert!(ledger.release_generation_reservation(tenant, vm, first.generation).await.unwrap().is_none());
+    assert_eq!(boot().await, (next.generation, "running".into(), true, false));
+    tdb.cleanup().await;
+}
+
 /// Mint + accept a readiness receipt and open the paid interval at `cursor`.
 async fn become_ready(
     ledger: &WorkspaceCreditLedger,
