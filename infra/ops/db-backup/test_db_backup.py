@@ -207,6 +207,17 @@ class Escrow(Base):
         code, text = self.terminal(["check", self.out, self.meta])
         self.assertEqual((1, "no match"), (code, text.strip().splitlines()[-1]))
 
+    def test_check_without_a_key_to_compare_never_matches(self):
+        self.assertEqual(0, self.save()[0])
+        self.assertEqual(1, self.terminal(["check", self.dir / "absent.age", self.meta])[0])
+        for why, env in {"missing": {}, "empty": {"BP_KEK": ""}, "null": {"BP_KEK": None}}.items():
+            with self.subTest(why):
+                self.meta.write_text(json.dumps({"env": env}))
+                code, text = self.terminal(["check", self.out, self.meta], "correct horse")
+                self.assertEqual(1, code)
+                self.assertIn("no BP_KEK fingerprint", text)
+                self.assertNotIn("match", text)
+
 
 if __name__ == "__main__":
     unittest.main()
