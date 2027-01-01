@@ -51,8 +51,10 @@ on there, set `BP_VM_ALWAYS_ON_RESTART=1` exactly once in the server settings
 file and retain the Compose mapping. The check verifies this pin inside the
 new container. It refuses mismatched names before stopping the old app and
 rolls back if a running setting disappears or changes. To allow a reviewed
-difference, give the manifest generator a comma-separated list of names in
-`BPE_RELEASE_ALLOW`. Never include values. Production checks and the restart
+difference, give the manifest generator separate comma-separated lists of
+names in `BPE_RELEASE_ALLOW_ONE_SIDED` for Compose keys and
+`BPE_RELEASE_ALLOW_CHANGED` for running values or removals. It reports the
+names waived in each phase. Never include values. Production checks and the restart
 pin cannot be waived. Regenerate the fragment for each target and commit.
 
 Build from a reviewed, clean commit on a build machine. Use the full candidate
@@ -63,6 +65,11 @@ mc image too for subsequent full Compose deployments.
 ```sh
 set -euo pipefail
 NEXT=$(git rev-parse HEAD)
+git diff --name-status "$PREVIOUS" "$NEXT" -- ':(top,glob)**/migrations/**'
+# Review additions against the server ledger. Stop on modified or deleted SQL.
+# Replace this example with exactly the pending IDs. An empty list is refused.
+MIGRATIONS=(0210 0401)
+(( ${#MIGRATIONS[@]} > 0 )) || exit 1
 fragment=$(mktemp)
 trap 'rm -f "$fragment"' EXIT
 bash infra/ops/release-settings.sh staging "$NEXT" > "$fragment"
@@ -73,7 +80,7 @@ docker build -f infra/docker/Dockerfile.mc -t "backplane-enterprise-mc:$NEXT" in
 docker save "backplane-enterprise-app:$NEXT" "backplane-enterprise-mc:$NEXT" |
   ssh "$TARGET" 'sudo docker load'
 scp infra/ops/migration-release.sh "$TARGET:./migration-release.sh"
-ssh "$TARGET" "sudo bash ./migration-release.sh staging rehearse $PREVIOUS $NEXT 0210 0401"
+ssh "$TARGET" "sudo bash ./migration-release.sh staging rehearse $PREVIOUS $NEXT ${MIGRATIONS[*]}"
 ```
 
 The script locks against fast deploy, stops the app, saves Compose and a

@@ -24,11 +24,16 @@ Do not enable it as a side effect of deployment.
 
 A name present on only one side stops the switch. A changed or missing
 running setting triggers rollback. For intentional differences pass only
-the reviewed names as a comma-separated `BPE_RELEASE_ALLOW` on that invocation.
+reviewed names as comma-separated lists. Use `BPE_RELEASE_ALLOW_ONE_SIDED`
+for Compose key differences and `BPE_RELEASE_ALLOW_CHANGED` for changes or
+losses in the running environment. A key waived before the switch still has
+to survive it. The check prints the names of the exceptions used.
 This cannot waive the production checks or an existing restart pin, which
 is also verified inside the new container. Never print environment values.
-The same checks apply to manual rollback against the saved image's commit.
-Keep that commit available locally.
+During explicit rollback all settings checks are advisory, including the
+restart pin. Investigate warnings immediately after recovery. Keep the
+previous commit available locally for comparison. Fast deploy refuses changes
+found by `git diff --name-status "$current" "$next" -- ':(top,glob)**/migrations/**'`.
 
 ## Prepare once per build session
 
@@ -78,7 +83,7 @@ Once the private, encrypted Cloud Hub AMI with verified KiCad
 10.99.0-bp.17.4 manifest is ready, use the full current 40-character
 revision twice. This config-only command needs no builder.
 
-    BPE_RELEASE_ALLOW=BP_VM_AMI_ID,BP_VM_KICAD_VERSION infra/ops/fast-deploy.sh ami "$current" "$current" "$archive" "$digest" "$ami"
+    BPE_RELEASE_ALLOW_CHANGED=BP_VM_AMI_ID,BP_VM_KICAD_VERSION infra/ops/fast-deploy.sh ami "$current" "$current" "$archive" "$digest" "$ami"
 
 Confirm public /readyz, then validate provisioning on an owned scratch hub.
 AMI selection only affects new machines.

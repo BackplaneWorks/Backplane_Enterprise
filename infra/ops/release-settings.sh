@@ -6,10 +6,10 @@ set -euo pipefail
 # Variables are set by the generated fragment below.
 # shellcheck disable=SC2154
 settings_check() {
-    python3 - "$settings_target" "$settings_keys" "$settings_allow" "$@" 3<<<"${settings_snapshot:-}" <<'PY'
+    python3 - "$settings_target" "$settings_keys" "${settings_one_sided}" "${settings_changed}" "$@" 3<<<"${settings_snapshot:-}" <<'PY'
 import json, os, re, subprocess, sys
 
-target, keys, allowed, mode, app, *args = sys.argv[1:]
+target, keys, one_sided, changed, mode, app, *args = sys.argv[1:]
 pin = "BP_VM_ALWAYS_ON_RESTART"
 
 def docker(*args):
@@ -40,6 +40,7 @@ def check_policy(env):
         sys.exit("Invalid production settings: " + " ".join(sorted(invalid)))
 
 try:
+    allowed = one_sided if mode == "before" else changed
     exceptions = names(allowed.split(",")) if allowed else set()
     old = dict(s.split("=", 1) for s in json.load(os.fdopen(3)))
     if not old:
@@ -47,10 +48,12 @@ try:
     if mode == "before":
         file, envfile = args
         diff = set()
+        expected = names(keys.split(","))
         for template in ("docker-compose.yml", file):
             config = docker("compose", "--env-file", envfile, "-f", template, "config", "--format", "json")
             env = json.loads(config)["services"]["app"]["environment"]
-            diff.update(names(env) ^ names(keys.split(",")))
+            diff.update(names(env) - expected)
+        diff.update(expected - names(env))
         if old.get(pin) == "1" and env.get(pin) != "1":
             sys.exit("Restart pin missing: " + pin)
     elif mode == "after":
@@ -62,6 +65,8 @@ try:
                 sys.exit("Restart pin lost: " + pin)
     else:
         sys.exit("Unknown release settings check")
+    if diff & exceptions:
+        print("Waived " + mode + " settings: " + " ".join(sorted(diff & exceptions)), file=sys.stderr)
     if diff - exceptions:
         sys.exit("Unexpected app settings: " + " ".join(sorted(diff - exceptions)))
     check_policy(env)
@@ -83,6 +88,17 @@ settings_before() {
 
 settings_after() { settings_check after "$1"; }
 
+# A settings discrepancy must never put a failed release back in service
+# when the operator is explicitly rolling it back.
+settings_guard() {
+    local action_name=$1
+    shift
+    if ! "$@"; then
+        if [[ $action_name != rollback ]]; then return 1; fi
+        echo "WARNING: rollback continuing despite settings check failure" >&2
+    fi
+}
+
 case ${1:-} in
     production) template=infra/docker/docker-compose.yml ;;
     staging) template=infra/staging/docker-compose.yml ;;
@@ -92,6 +108,6 @@ esac
 keys=$(git show "$2:$template" | docker compose -p release-check -f - config --no-interpolate --format json 2>/dev/null |
     python3 -c 'import json,sys; print(",".join(sorted(json.load(sys.stdin)["services"]["app"]["environment"])))')
 [[ -n $keys ]]
-printf 'settings_target=%q\nsettings_revision=%q\nsettings_keys=%q\nsettings_allow=%q\n' \
-    "$1" "$2" "$keys" "${BPE_RELEASE_ALLOW:-}"
-declare -f settings_check settings_before settings_after
+printf 'settings_target=%q\nsettings_revision=%q\nsettings_keys=%q\nsettings_one_sided=%q\nsettings_changed=%q\n' \
+    "$1" "$2" "$keys" "${BPE_RELEASE_ALLOW_ONE_SIDED:-}" "${BPE_RELEASE_ALLOW_CHANGED:-}"
+declare -f settings_check settings_before settings_after settings_guard

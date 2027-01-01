@@ -100,6 +100,8 @@ recover() {
 
 main() {
     [[ $# -ge 5 ]] || { echo "usage: $0 staging|production rehearse|apply PREVIOUS_SHA NEW_SHA MIGRATION_ID..." >&2; exit 2; }
+    # Review git diff --name-status PREVIOUS NEXT -- ':(top,glob)**/migrations/**'
+    # on the build machine. The host has no checkout, so require explicit IDs.
     expect_migrations "${@:5}"
     environment=$1 action=$2 previous=$3 next=$4
     [[ $previous =~ ^[a-f0-9]{8,40}$ && $next =~ ^[a-f0-9]{8,40}$ && $next != "$previous" ]]
