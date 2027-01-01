@@ -33,6 +33,7 @@ JOBS = {
     "sbom": ("default", 1200),
     "iac-and-secrets": ("small", 900),
     "vm-image": ("small", 900),
+    "release-image": ("xlarge", 2400),
 }
 TTL_MARGIN = 900
 

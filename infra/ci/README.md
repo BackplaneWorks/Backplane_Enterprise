@@ -15,6 +15,7 @@ These replace GitHub-hosted runners. `ci.py` runs on one of our own machines. Fo
 | `sbom` | CycloneDX files for the Rust crates and the portal |
 | `iac-and-secrets` | gitleaks, trivy on `infra/` |
 | `vm-image` | `packer validate` |
+| `release-image` | the release image builds from the files `infra/ops/fast-deploy.sh` sends, and starts |
 
 All jobs run on every pull request from this repository, on every new main commit, and on main nightly after 05:17
 local time. A commit is tested as merged into main at that moment, and the status names that main commit. When main
