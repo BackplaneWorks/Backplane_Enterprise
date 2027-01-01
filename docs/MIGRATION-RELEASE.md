@@ -44,13 +44,29 @@ cutover, check that the app's environment sets `BP_VM_PROVISIONER` (`ec2`, or
 `manual` when people enroll their own machines). Bot Homes stay refused until
 `BP_BOT_HOME_PROVISIONER` is set.
 
+Compare the server Compose app keys against the candidate template in
+`infra/staging` for staging or `infra/docker` for production. Set
+`BP_INSECURE_COOKIES=0` in production. Only if automatic restart is already
+on there, set `BP_VM_ALWAYS_ON_RESTART=1` exactly once in the server settings
+file and retain the Compose mapping. The check verifies this pin inside the
+new container. It refuses mismatched names before stopping the old app and
+rolls back if a running setting disappears or changes. To allow a reviewed
+difference, give the manifest generator a comma-separated list of names in
+`BPE_RELEASE_ALLOW`. Never include values. Production checks and the restart
+pin cannot be waived. Regenerate the fragment for each target and commit.
+
 Build from a reviewed, clean commit on a build machine. Use the full candidate
 commit for NEXT and the exact running tag for PREVIOUS. Load the app image on
 the target without running the normal deployment script. Stage the matching
 mc image too for subsequent full Compose deployments.
 
 ```sh
+set -euo pipefail
 NEXT=$(git rev-parse HEAD)
+fragment=$(mktemp)
+trap 'rm -f "$fragment"' EXIT
+bash infra/ops/release-settings.sh staging "$NEXT" > "$fragment"
+scp "$fragment" "$TARGET:./settings-$NEXT.sh"
 docker build -f infra/docker/Dockerfile.backend --build-arg BIN=bp-ent-api \
   --label "org.opencontainers.image.revision=$NEXT" -t "backplane-enterprise-app:$NEXT" .
 docker build -f infra/docker/Dockerfile.mc -t "backplane-enterprise-mc:$NEXT" infra/docker
@@ -69,7 +85,8 @@ Keep the printed recovery directory private. Remove it under the site's backup
 retention policy once recovery is no longer needed.
 
 For an approved cutover use `staging apply` in place of `staging rehearse`.
-A separately authorized production release uses `production apply` with the
+For a separately authorized production release generate the fragment with
+`production` in place of `staging`, then use `production apply` with the
 production Compose file containing two pinned app image references. Success
 leaves the candidate running. Automatic rollback ends at internal readiness.
 

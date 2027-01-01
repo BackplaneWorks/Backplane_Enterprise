@@ -11,6 +11,25 @@ rejects SQL migration changes. It leaves Caddy, Postgres, MinIO, existing VM
 disks, and the production environment file in place. Recreating the app
 briefly disconnects clients. Schedule around active work.
 
+## Preserve app settings
+
+The build machine needs Docker Compose and Python 3. Use the candidate
+commit's app environment keys as the checklist for the server Compose file.
+The check reports names only. In production set `BP_INSECURE_COOKIES=0`,
+select `BP_VM_PROVISIONER=ec2` with the required EC2 inputs or select
+`manual` for operator enrollment. Only if automatic restart is already on in
+production, put `BP_VM_ALWAYS_ON_RESTART=1` exactly once in the server's
+`/etc/backplane-enterprise.env` and retain its app mapping in Compose.
+Do not enable it as a side effect of deployment.
+
+A name present on only one side stops the switch. A changed or missing
+running setting triggers rollback. For intentional differences pass only
+the reviewed names as a comma-separated `BPE_RELEASE_ALLOW` on that invocation.
+This cannot waive the production checks or an existing restart pin, which
+is also verified inside the new container. Never print environment values.
+The same checks apply to manual rollback against the saved image's commit.
+Keep that commit available locally.
+
 ## Prepare once per build session
 
     export BPE_OPS_ENV=/path/to/production.env
@@ -59,7 +78,7 @@ Once the private, encrypted Cloud Hub AMI with verified KiCad
 10.99.0-bp.17.4 manifest is ready, use the full current 40-character
 revision twice. This config-only command needs no builder.
 
-    infra/ops/fast-deploy.sh ami "$current" "$current" "$archive" "$digest" "$ami"
+    BPE_RELEASE_ALLOW=BP_VM_AMI_ID,BP_VM_KICAD_VERSION infra/ops/fast-deploy.sh ami "$current" "$current" "$archive" "$digest" "$ami"
 
 Confirm public /readyz, then validate provisioning on an owned scratch hub.
 AMI selection only affects new machines.

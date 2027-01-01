@@ -124,7 +124,15 @@ if [[ $action != rollback ]]; then
 else
   prev=unused backup=unused digest=unused ami=keep image_id=unused
 fi
-live "sudo bash -seu -o pipefail -- $action $sha $prev $ami $image_id $BPE_PROD_HOST $BPE_AWS_REGION" <<'SWITCH'
+# For a manual rollback the target is the saved image, not the running one.
+target=$sha
+if [[ $action == rollback ]]; then
+  target=$(live "sudo sed -n 's/^    image: backplane-enterprise-app:\([a-f0-9]*\)$/\1/p' /opt/backplane-enterprise/fast-releases/$sha.before" | sort -u)
+fi
+manifest=$(bash infra/ops/release-settings.sh production "$target")
+{
+printf '%s\n' "$manifest"
+cat <<'SWITCH'
 umask 077
 cd /opt/backplane-enterprise
 exec 9>/run/lock/bp-fast-deploy
@@ -168,6 +176,8 @@ else
   fi
 fi
 dc -f "$candidate" config -q
+target=$(sed -n 's/^    image: backplane-enterprise-app:\([a-f0-9]*\)$/\1/p' "$candidate" | sort -u)
+settings_before production "$target" "$app" "$candidate" /etc/backplane-enterprise.env
 saved=$(mktemp fast-releases/previous.XXXXXXXX)
 cp "$file" "$saved"
 if [[ $action != rollback ]]; then ln -sf "${saved##*/}" "fast-releases/$sha.before"; fi
@@ -180,8 +190,10 @@ recover() {
 trap recover EXIT HUP INT TERM
 mv "$candidate" "$file"
 apply
+settings_after "$app"
 trap - EXIT HUP INT TERM
 echo "healthy $(running) previous=$old saved=$saved"
 SWITCH
+} | live "sudo bash -seu -o pipefail -- $action $sha $prev $ami $image_id $BPE_PROD_HOST $BPE_AWS_REGION"
 curl --fail --silent --show-error --max-time 10 "https://$BPE_PROD_HOST/readyz" -o /dev/null
 echo "public readiness passed in ${SECONDS}s"
