@@ -1,7 +1,7 @@
 # Checks
 
 These replace GitHub-hosted runners. `ci.py` runs on one of our own machines. For each commit it starts one
-[Boat](https://boat.dev) VM per job, with a finite lifetime and none of our stored credentials, runs
+[Boat](https://boat.dev) VM per job (the four shortest jobs share one), with a finite lifetime and none of our stored credentials, runs
 `jobs/<job>.sh` in it, and sets a commit status named `ci/<job>`.
 
 | Job | Checks |
@@ -17,9 +17,13 @@ These replace GitHub-hosted runners. `ci.py` runs on one of our own machines. Fo
 | `vm-image` | `packer validate` |
 | `release-image` | the release image builds from the files `infra/ops/fast-deploy.sh` sends, and starts |
 
-All jobs run on every pull request from this repository, on every new main commit, and on main nightly after 05:17
-local time. A commit is tested as merged into main at that moment, and the status names that main commit. When main
-moves, the service tests the open pull requests again.
+All jobs run on every new commit of a pull request from this repository, on every new main commit, and on main nightly
+after 05:17 local time. A commit is tested as merged into main at that moment, and the status names that main commit.
+When main moves, only the next pull request to merge is tested again: the one labelled `next-to-merge`, or the oldest
+open one if none has the label. The others keep their results until it is their turn.
+
+The number of new VMs is limited for the whole account. The checks leave some for other work and wait when there are
+few left. They then show as pending, `waiting for a machine`, and go on by themselves.
 
 ```
 infra/ci/ci.py try [REF] [--job web]   # a local commit, before pushing; sets no status
