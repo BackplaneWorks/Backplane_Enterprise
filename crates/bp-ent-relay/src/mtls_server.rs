@@ -196,8 +196,19 @@ impl ReadinessGate {
     /// Mints a fresh `attempt_nonce`, invalidates any prior nonce, and keeps
     /// billing paused (`receipt_accepted = false`) until a valid receipt arrives.
     pub fn on_connect(&self, tenant_id: TenantId, vm_id: Uuid, cert_serial: &str) -> Uuid {
+        self.connect(tenant_id, vm_id, cert_serial, true)
+    }
+
+    // A TLS handshake alone cannot supersede an authenticated tunnel. In
+    // particular, a receipt may arrive over a different HTTP connection.
+    fn connect(&self, tenant_id: TenantId, vm_id: Uuid, cert_serial: &str, replace: bool) -> Uuid {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let st = map.entry((tenant_id, vm_id)).or_default();
+        if !replace && st.active_attempt_nonce.is_some() {
+            // This connection gets its own transport nonce. Its disconnect
+            // guard cannot invalidate the active tunnel's readiness.
+            return Uuid::new_v4();
+        }
         if let Some(prev) = st.active_attempt_nonce.take() {
             st.invalidated_nonces.insert(prev);
         }
@@ -224,8 +235,8 @@ impl ReadinessGate {
         let Some(st) = map.get_mut(&(tenant_id, vm_id)) else {
             return;
         };
-        st.invalidated_nonces.insert(attempt_nonce);
         if st.active_attempt_nonce == Some(attempt_nonce) {
+            st.invalidated_nonces.insert(attempt_nonce);
             st.active_attempt_nonce = None;
             st.active_cert_serial = None;
             st.receipt_accepted = false;
@@ -305,6 +316,28 @@ impl ReadinessGate {
         let Some(st) = map.get_mut(&(receipt.tenant_id, receipt.vm_id)) else {
             return Err(ReadinessRejectReason::NoActiveSession);
         };
+        Self::validate(st, receipt)?;
+        st.receipt_accepted = true;
+        st.confirmed_manifest_rev = receipt.hydrated_manifest_rev;
+        st.tool_name = Some(receipt.tool_name.clone());
+        st.phase = ReadinessPhase::Ready;
+        Ok(Self::build_snapshot(st))
+    }
+
+    pub(crate) fn validate_receipt(
+        &self,
+        receipt: &ReadinessReceiptSubmission,
+    ) -> std::result::Result<(), ReadinessRejectReason> {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let st = map.get(&(receipt.tenant_id, receipt.vm_id))
+            .ok_or(ReadinessRejectReason::NoActiveSession)?;
+        Self::validate(st, receipt)
+    }
+
+    fn validate(
+        st: &WorkspaceGateState,
+        receipt: &ReadinessReceiptSubmission,
+    ) -> std::result::Result<(), ReadinessRejectReason> {
         let Some(active_nonce) = st.active_attempt_nonce else {
             return Err(ReadinessRejectReason::NoActiveSession);
         };
@@ -332,11 +365,7 @@ impl ReadinessGate {
             return Err(ReadinessRejectReason::ToolNotReady);
         }
 
-        st.receipt_accepted = true;
-        st.confirmed_manifest_rev = receipt.hydrated_manifest_rev;
-        st.tool_name = Some(receipt.tool_name.clone());
-        st.phase = ReadinessPhase::Ready;
-        Ok(Self::build_snapshot(st))
+        Ok(())
     }
 
     /// Advance the paid ready-second cursor by `delta_secs` ONLY if the workspace
@@ -640,10 +669,11 @@ async fn handle_connection(
 
     // Mint a fresh per-connection attempt_nonce and automatically invalidate it
     // on disconnect so replayed receipts can never advance the paid cursor.
-    let attempt_nonce = readiness_gate.on_connect(
+    let attempt_nonce = readiness_gate.connect(
         identity.tenant_id,
         identity.vm_id,
         &identity.serial_hex,
+        false,
     );
     let _disconnect_guard = DisconnectGuard {
         gate: readiness_gate,

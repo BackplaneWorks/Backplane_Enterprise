@@ -34,7 +34,7 @@ use axum::response::IntoResponse;
 use axum::http::StatusCode;
 use axum::routing::{post, put};
 use axum::{Extension, Json, Router};
-use bp_ent_core::{audit, AppCtx, AuthKind, Error, Principal, Result, Secret, TenantId, Tx};
+use bp_ent_core::{audit, AppCtx, AuthKind, Error, Permission, Principal, Result, Role, SeatTier, Secret, TenantId, Tx, UserId};
 use bp_ent_relay::routes::check_vm_connect_access;
 use bp_ent_relay::VerifiedBoatIdentity;
 use serde::{Deserialize, Serialize};
@@ -96,9 +96,11 @@ fn valid_check(c: &str) -> bool {
 }
 
 /// The exchange for this VM, if it is still the current one: not expired and
-/// made under the VM's present assignment and run.
+/// made under the VM's present assignment and run. An unassigned VM can
+/// pair with its requesting manager. Assignment generation also changes
+/// when a VM enters or leaves the unassigned pool.
 const LIVE: &str = "p.expires_at > now() AND b.assignment_gen = p.assignment_gen AND b.started_at = p.vm_started_at \
-    AND b.state IN ('provisioning', 'running') AND b.assigned_user_id IS NOT DISTINCT FROM p.requested_by";
+    AND b.state IN ('provisioning', 'running') AND (b.assigned_user_id IS NULL OR b.assigned_user_id = p.requested_by)";
 
 // ------------------------------------------------------------- the person
 
@@ -306,9 +308,12 @@ async fn vm_step(State(st): State<VmPairState>, identity: Option<Extension<Verif
         return Err(Error::Unauthorized);
     }
     let row = sqlx::query(&format!(
-        "SELECT p.id, p.state, p.check_code, p.requested_by FROM vm_pairings p JOIN boat_vms b ON b.tenant_id = p.tenant_id AND b.id = p.vm_id \
+        "SELECT p.id, p.state, p.check_code, p.requested_by, b.assigned_user_id, u.role, u.seat_tier, \
+                (u.status = 'active' AND o.status = 'active') AS active \
+         FROM vm_pairings p JOIN boat_vms b ON b.tenant_id = p.tenant_id AND b.id = p.vm_id \
          JOIN users u ON u.tenant_id = p.tenant_id AND u.id = p.requested_by \
-         WHERE p.tenant_id = $1 AND p.vm_id = $2 AND u.status = 'active' AND {LIVE} FOR UPDATE OF p"
+         JOIN tenants o ON o.id = p.tenant_id \
+         WHERE p.tenant_id = $1 AND p.vm_id = $2 AND {LIVE} FOR UPDATE OF p"
     ))
     .bind(tenant.0)
     .bind(vm)
@@ -331,6 +336,34 @@ async fn vm_step(State(st): State<VmPairState>, identity: Option<Extension<Verif
     let id: Uuid = row.get("id");
     let state: String = row.get("state");
     let nothing = VmStepOut { id: None, want: None, check: None };
+    // The VM polls independently of the desktop. The requester must
+    // still have the permission that allowed them to start this exchange.
+    let permission = match row.get::<Option<Uuid>, _>("assigned_user_id") {
+        Some(_) => Permission::VmUse,
+        None => Permission::VmManage,
+    };
+    let allowed = if row.get::<bool, _>("active") {
+        let (permissions, _) = bp_ent_core::user_policy::resolve_principal_policy(
+            &mut tx,
+            tenant,
+            UserId(row.get("requested_by")),
+            Role::parse(row.get("role"))?,
+            SeatTier::parse(row.get("seat_tier"))?,
+        ).await?;
+        permissions.contains(&permission)
+    } else {
+        false
+    };
+    if !allowed {
+        sqlx::query("DELETE FROM vm_pairings WHERE tenant_id = $1 AND vm_id = $2 AND id = $3")
+            .bind(tenant.0)
+            .bind(vm)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(no_store(Json(nothing)));
+    }
     // An answer counts only for the exchange it names.
     let answers_this = body.id == Some(id);
     let out = match (state.as_str(), sealed.filter(|_| answers_this), body.approved.as_deref().filter(|_| answers_this)) {

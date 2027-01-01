@@ -320,6 +320,36 @@ pub struct CreditAccountSnapshot {
     pub cap_remaining_microcredits: Option<i64>,
 }
 
+/// Where a credit grant came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreditGrantKind {
+    /// An administrator added (or clawed back) credits by hand.
+    AdminGrant,
+    /// Credits included with the seat's plan for a billing period.
+    PlanIncluded,
+    /// A paid top-up.
+    Purchase,
+}
+
+impl CreditGrantKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AdminGrant => "admin_grant",
+            Self::PlanIncluded => "plan_included",
+            Self::Purchase => "purchase",
+        }
+    }
+}
+
+/// Result of [`WorkspaceCreditLedger::grant_credits`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreditGrantOutcome {
+    /// `false` when the idempotency key had already been applied.
+    pub applied: bool,
+    pub account: CreditAccountSnapshot,
+}
+
 impl CreditAccountSnapshot {
     pub fn new(
         tenant_id: TenantId,
@@ -876,7 +906,7 @@ impl WorkspaceCreditLedger {
         let ready_seconds = interval.ready_seconds();
         let microcredits_charged = interval.microcredits_charged();
 
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO workspace_settlement_outbox
                (id, tenant_id, vm_id, generation, transition_id, sponsor_tenant_id,
                 sponsor_user_id, idempotency_key, ready_seconds, microcredits_charged)
@@ -894,7 +924,25 @@ impl WorkspaceCreditLedger {
         .bind(ready_seconds)
         .bind(microcredits_charged)
         .execute(&mut **tx)
-        .await?;
+        .await?
+        .rows_affected();
+
+        // The outbox row is the exactly-once marker for this interval: only the
+        // transaction that inserts it debits the sponsor.
+        if inserted == 1 {
+            let debited = Self::debit_closed_interval_tx(tx, interval, microcredits_charged).await?;
+            if debited > 0 {
+                sqlx::query(
+                    "UPDATE workspace_settlement_outbox SET microcredits_debited = $3
+                      WHERE tenant_id = $1 AND idempotency_key = $2",
+                )
+                .bind(interval.tenant_id.0)
+                .bind(&idem_key)
+                .bind(debited)
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
 
         let row = sqlx::query(
             "SELECT id, tenant_id, vm_id, generation, transition_id, sponsor_tenant_id,
@@ -908,6 +956,283 @@ impl WorkspaceCreditLedger {
         .fetch_one(&mut **tx)
         .await?;
         row_to_outbox(&row)
+    }
+
+    /// Reset `spent_this_period_microcredits` when the account's period is from
+    /// an earlier calendar month (UTC). Call before reading the account
+    /// `FOR UPDATE` anywhere the monthly cap is checked or spend is recorded.
+    async fn roll_period_tx(
+        tx: &mut Transaction<'static, Postgres>,
+        tenant_id: TenantId,
+        user_id: Uuid,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE workspace_credit_accounts
+                SET spent_this_period_microcredits = 0,
+                    period_started_at = date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
+                    updated_at = now()
+              WHERE tenant_id = $1 AND user_id = $2
+                AND period_started_at < date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'",
+        )
+        .bind(tenant_id.0)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Take a closed paid interval's charge from its sponsor's account, in the
+    /// transaction that enqueues its settlement. The part covered by the
+    /// sponsor's still-active reservation for this generation moves from
+    /// `reserved` to spent (and is remembered on the reservation so a later
+    /// release returns only the remainder); a charge whose reservation was
+    /// already released (sponsor handoff) comes straight off the balance.
+    /// Never takes the balance below what other reservations hold. Returns the
+    /// microcredits debited (0 when the interval has no sponsor account).
+    async fn debit_closed_interval_tx(
+        tx: &mut Transaction<'static, Postgres>,
+        interval: &MeterInterval,
+        charged: i64,
+    ) -> Result<i64> {
+        let Some(sponsor) = interval.sponsor_user_id else {
+            return Ok(0);
+        };
+        if charged <= 0 {
+            return Ok(0);
+        }
+        let tenant = interval.sponsor_tenant_id;
+        Self::roll_period_tx(tx, tenant, sponsor).await?;
+        let Some(acct) = sqlx::query(
+            "SELECT balance_microcredits, reserved_microcredits
+               FROM workspace_credit_accounts
+              WHERE tenant_id = $1 AND user_id = $2
+              FOR UPDATE",
+        )
+        .bind(tenant.0)
+        .bind(sponsor)
+        .fetch_optional(&mut **tx)
+        .await?
+        else {
+            return Ok(0);
+        };
+        let balance: i64 = acct.try_get("balance_microcredits")?;
+        let reserved: i64 = acct.try_get("reserved_microcredits")?;
+
+        let from_reservation: i64 = sqlx::query_scalar(
+            "WITH r AS (
+               SELECT id, LEAST($5, reserved_microcredits - settled_microcredits) AS take
+                 FROM workspace_generation_reservations
+                WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3
+                  AND sponsor_user_id = $4 AND status = 'active'
+                  AND created_at <= $6
+                ORDER BY created_at DESC
+                LIMIT 1
+                FOR UPDATE
+             )
+             UPDATE workspace_generation_reservations g
+                SET settled_microcredits = g.settled_microcredits + r.take
+               FROM r
+              WHERE g.id = r.id
+              RETURNING r.take",
+        )
+        .bind(interval.tenant_id.0)
+        .bind(interval.vm_id)
+        .bind(interval.generation)
+        .bind(sponsor)
+        .bind(charged)
+        .bind(interval.wall_started_at)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(0);
+
+        let new_reserved = reserved.saturating_sub(from_reservation).max(0);
+        let debit = charged.min(balance.saturating_sub(new_reserved)).max(0);
+        sqlx::query(
+            "UPDATE workspace_credit_accounts
+                SET balance_microcredits = balance_microcredits - $3,
+                    reserved_microcredits = $4,
+                    spent_this_period_microcredits = spent_this_period_microcredits + $3,
+                    updated_at = now()
+              WHERE tenant_id = $1 AND user_id = $2",
+        )
+        .bind(tenant.0)
+        .bind(sponsor)
+        .bind(debit)
+        .bind(new_reserved)
+        .execute(&mut **tx)
+        .await?;
+        Ok(debit)
+    }
+
+    /// Add credits to (or, with a negative amount, claw back from) a user's
+    /// account, recording the grant. Additive and idempotent on
+    /// `(tenant, idempotency_key)`: a replay changes nothing and returns
+    /// `applied = false`. Creates the account on first grant. A clawback may
+    /// not take the balance below what is currently reserved.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn grant_credits_tx(
+        tx: &mut Transaction<'static, Postgres>,
+        tenant_id: TenantId,
+        user_id: Uuid,
+        microcredits: i64,
+        kind: CreditGrantKind,
+        reason: Option<&str>,
+        granted_by: Option<Uuid>,
+        idempotency_key: &str,
+    ) -> Result<CreditGrantOutcome> {
+        if microcredits == 0 {
+            return Err(Error::invalid("a credit grant must be non-zero"));
+        }
+        if !(8..=128).contains(&idempotency_key.len()) {
+            return Err(Error::invalid("idempotencyKey must be 8 to 128 characters"));
+        }
+        if reason.is_some_and(|r| r.chars().count() > 500) {
+            return Err(Error::invalid("reason must be at most 500 characters"));
+        }
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = $1 AND id = $2)",
+        )
+        .bind(tenant_id.0)
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !member {
+            return Err(Error::NotFound);
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO workspace_credit_grants
+               (id, tenant_id, user_id, microcredits, kind, reason, granted_by, idempotency_key)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (tenant_id, idempotency_key) DO NOTHING",
+        )
+        .bind(Uuid::new_v4())
+        .bind(tenant_id.0)
+        .bind(user_id)
+        .bind(microcredits)
+        .bind(kind.as_str())
+        .bind(reason)
+        .bind(granted_by)
+        .bind(idempotency_key)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        let applied = inserted == 1;
+        if !applied {
+            // A key names one grant: replaying it for someone else, or for a
+            // different amount, is a caller bug and must not look like success.
+            let same: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM workspace_credit_grants
+                  WHERE tenant_id = $1 AND idempotency_key = $2
+                    AND user_id = $3 AND microcredits = $4)",
+            )
+            .bind(tenant_id.0)
+            .bind(idempotency_key)
+            .bind(user_id)
+            .bind(microcredits)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !same {
+                return Err(Error::conflict(
+                    "idempotencyKey was already used for a different credit grant",
+                ));
+            }
+        } else {
+            Self::roll_period_tx(tx, tenant_id, user_id).await?;
+            sqlx::query(
+                "INSERT INTO workspace_credit_accounts (tenant_id, user_id)
+                 VALUES ($1, $2) ON CONFLICT (tenant_id, user_id) DO NOTHING",
+            )
+            .bind(tenant_id.0)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+            let ok = sqlx::query(
+                "UPDATE workspace_credit_accounts
+                    SET balance_microcredits = balance_microcredits + $3,
+                        updated_at = now()
+                  WHERE tenant_id = $1 AND user_id = $2
+                    AND balance_microcredits + $3 >= reserved_microcredits",
+            )
+            .bind(tenant_id.0)
+            .bind(user_id)
+            .bind(microcredits)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            if ok != 1 {
+                return Err(Error::conflict(
+                    "a clawback cannot take the balance below credits that are reserved or already spent",
+                ));
+            }
+        }
+        let row = sqlx::query(
+            "SELECT balance_microcredits, monthly_cap_microcredits,
+                    spent_this_period_microcredits, reserved_microcredits
+               FROM workspace_credit_accounts
+              WHERE tenant_id = $1 AND user_id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(CreditGrantOutcome {
+            applied,
+            account: CreditAccountSnapshot::new(
+                tenant_id,
+                user_id,
+                row.try_get("balance_microcredits")?,
+                row.try_get("monthly_cap_microcredits")?,
+                row.try_get("spent_this_period_microcredits")?,
+                row.try_get("reserved_microcredits")?,
+            ),
+        })
+    }
+
+    /// [`Self::grant_credits_tx`] in its own transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn grant_credits(
+        &self,
+        tenant_id: TenantId,
+        user_id: Uuid,
+        microcredits: i64,
+        kind: CreditGrantKind,
+        reason: Option<&str>,
+        granted_by: Option<Uuid>,
+        idempotency_key: &str,
+    ) -> Result<CreditGrantOutcome> {
+        let mut tx = self.db.tenant_tx(tenant_id).await?;
+        let out = Self::grant_credits_tx(
+            &mut tx, tenant_id, user_id, microcredits, kind, reason, granted_by, idempotency_key,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    /// Make an existing account's monthly spend cap equal `cap` (the effective
+    /// org/user policy cap; `None` is uncapped). A user with no account has
+    /// nothing to spend, so none is created.
+    pub async fn set_monthly_cap_tx(
+        tx: &mut Transaction<'static, Postgres>,
+        tenant_id: TenantId,
+        user_id: Uuid,
+        cap_microcredits: Option<i64>,
+    ) -> Result<()> {
+        if cap_microcredits.is_some_and(|c| c < 0) {
+            return Err(Error::invalid("monthly cap must be non-negative"));
+        }
+        sqlx::query(
+            "UPDATE workspace_credit_accounts
+                SET monthly_cap_microcredits = $3, updated_at = now()
+              WHERE tenant_id = $1 AND user_id = $2
+                AND monthly_cap_microcredits IS DISTINCT FROM $3",
+        )
+        .bind(tenant_id.0)
+        .bind(user_id)
+        .bind(cap_microcredits)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
     }
 
     /// Record a free wall-clock window (`idle_grace`, `outage`, or `save_drain`).
@@ -1327,7 +1652,11 @@ impl WorkspaceCreditLedger {
         let mut tx = self.db.tenant_tx(tenant_id).await?;
         let row = sqlx::query(
             "SELECT balance_microcredits, monthly_cap_microcredits,
-                    spent_this_period_microcredits, reserved_microcredits
+                    CASE WHEN period_started_at
+                              < date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                         THEN 0 ELSE spent_this_period_microcredits
+                    END AS spent_this_period_microcredits,
+                    reserved_microcredits
                FROM workspace_credit_accounts
               WHERE tenant_id = $1 AND user_id = $2",
         )
@@ -1407,6 +1736,7 @@ impl WorkspaceCreditLedger {
             return Err(Error::invalid("reserve_microcredits must be positive"));
         }
         let mut tx = self.db.tenant_tx(tenant_id).await?;
+        Self::roll_period_tx(&mut tx, tenant_id, user_id).await?;
         let row = sqlx::query(
             "SELECT balance_microcredits, monthly_cap_microcredits,
                     spent_this_period_microcredits, reserved_microcredits
@@ -1562,6 +1892,7 @@ impl WorkspaceCreditLedger {
         }
         let new_generation = current_gen + 1;
 
+        Self::roll_period_tx(&mut tx, tenant_id, sponsor_user_id).await?;
         let acct_row = sqlx::query(
             "SELECT balance_microcredits, monthly_cap_microcredits,
                     spent_this_period_microcredits, reserved_microcredits
@@ -1705,6 +2036,7 @@ impl WorkspaceCreditLedger {
             ));
         }
 
+        Self::roll_period_tx(&mut tx, req.tenant_id, req.new_sponsor_user_id).await?;
         let incoming_acct = sqlx::query(
             "SELECT balance_microcredits, monthly_cap_microcredits,
                     spent_this_period_microcredits, reserved_microcredits
@@ -1745,7 +2077,7 @@ impl WorkspaceCreditLedger {
                     released_at = now()
               WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 AND status = 'active'
               RETURNING id, tenant_id, vm_id, generation, sponsor_tenant_id, sponsor_user_id,
-                        reserved_microcredits, status, created_at, released_at",
+                        reserved_microcredits, settled_microcredits, status, created_at, released_at",
         )
         .bind(req.tenant_id.0)
         .bind(req.vm_id)
@@ -1757,6 +2089,8 @@ impl WorkspaceCreditLedger {
             Some(r) => {
                 let prev_user: Uuid = r.try_get("sponsor_user_id")?;
                 let prev_amt: i64 = r.try_get("reserved_microcredits")?;
+                let prev_unsettled =
+                    prev_amt.saturating_sub(r.try_get::<i64, _>("settled_microcredits")?);
                 sqlx::query(
                     "UPDATE workspace_credit_accounts
                         SET reserved_microcredits = GREATEST(0, reserved_microcredits - $3),
@@ -1765,7 +2099,7 @@ impl WorkspaceCreditLedger {
                 )
                 .bind(req.tenant_id.0)
                 .bind(prev_user)
-                .bind(prev_amt)
+                .bind(prev_unsettled)
                 .execute(&mut *tx)
                 .await?;
                 let st: String = r.try_get("status")?;
@@ -1897,7 +2231,7 @@ impl WorkspaceCreditLedger {
                     released_at = now()
               WHERE tenant_id = $1 AND vm_id = $2 AND generation = $3 AND status = 'active'
               RETURNING id, tenant_id, vm_id, generation, sponsor_tenant_id, sponsor_user_id,
-                        reserved_microcredits, status, created_at, released_at",
+                        reserved_microcredits, settled_microcredits, status, created_at, released_at",
         )
         .bind(tenant_id.0)
         .bind(vm_id)
@@ -1911,6 +2245,7 @@ impl WorkspaceCreditLedger {
         };
         let sponsor_user_id: Uuid = r.try_get("sponsor_user_id")?;
         let amt: i64 = r.try_get("reserved_microcredits")?;
+        let unsettled = amt.saturating_sub(r.try_get::<i64, _>("settled_microcredits")?);
         sqlx::query(
             "UPDATE workspace_credit_accounts
                 SET reserved_microcredits = GREATEST(0, reserved_microcredits - $3),
@@ -1919,7 +2254,7 @@ impl WorkspaceCreditLedger {
         )
         .bind(tenant_id.0)
         .bind(sponsor_user_id)
-        .bind(amt)
+        .bind(unsettled)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -2001,7 +2336,7 @@ impl WorkspaceCreditLedger {
                 SET status = 'released',
                     released_at = now()
               WHERE tenant_id = $1 AND vm_id = $2 AND status = 'active'
-              RETURNING sponsor_user_id, reserved_microcredits",
+              RETURNING sponsor_user_id, reserved_microcredits - settled_microcredits AS unsettled",
         )
         .bind(tenant_id.0)
         .bind(vm_id)
@@ -2010,7 +2345,7 @@ impl WorkspaceCreditLedger {
 
         for row in released {
             let sponsor_user_id: Uuid = row.try_get("sponsor_user_id")?;
-            let amt: i64 = row.try_get("reserved_microcredits")?;
+            let amt: i64 = row.try_get("unsettled")?;
             sqlx::query(
                 "UPDATE workspace_credit_accounts
                     SET reserved_microcredits = GREATEST(0, reserved_microcredits - $3),

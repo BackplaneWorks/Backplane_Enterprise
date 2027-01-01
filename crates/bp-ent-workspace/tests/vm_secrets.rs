@@ -556,3 +556,74 @@ async fn a_vm_can_alert_its_persons_phones_and_do_nothing_else() {
     assert!(log.iter().any(|(a, k, d)| a == "push.sent" && k == "system" && d.contains(&vm_id.to_string())));
     assert!(!log.iter().any(|(_, _, d)| all.iter().any(|t| d.contains(t.as_str()))));
 }
+
+#[tokio::test]
+async fn vm_secret_sync_enforces_user_overrides_seat_tier_org_hard_deny_and_tenant_status() {
+    let Some(db) = TestDb::new([bp_ent_relay::migrator(), bp_ent_push::migrator(), migrator()]).await else { return };
+    let app = router_with_limits(db.app_ctx(), 1000);
+    let mtls = vm_mtls_router_with_rate(db.app_ctx(), 1000);
+    let t = db.tenant("acme").await;
+    let ann = db.user(t, Role::Engineer).await;
+    let ann_s = session(&db, &ann).await;
+    let (ann_vm, ann_cert) = vm(&db, t, Some(&ann), "running").await;
+    let ann_key = secret(&app, &ann_s, "user", "gh-token", "ghp-override-test", &[]).await;
+
+    let (s, _) = call(&app, Method::PUT, &format!("/v1/vms/{ann_vm}/secrets/{ann_key}"), &ann_s, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, r) = sync(&mtls, Some(&ann_cert), json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(names(&r), vec![("GH_TOKEN".to_string(), Some("ghp-override-test".to_string()))]);
+
+    // 1. Per-user Deny override on `secrets.read` immediately stops delivery.
+    sqlx::query(
+        "INSERT INTO user_permission_overrides (tenant_id, user_id, overrides) \
+         VALUES ($1, $2, '{\"capabilities\":{\"secrets.read\":\"deny\"}}'::jsonb)",
+    )
+    .bind(t.0)
+    .bind(ann.user_id.0)
+    .execute(db.admin_pool())
+    .await
+    .unwrap();
+    let (s, r) = sync(&mtls, Some(&ann_cert), json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(names(&r).is_empty(), "user deny override on secrets.read must stop VM secret sync: {r}");
+
+    // Clear override -> resumes delivery.
+    sqlx::query("DELETE FROM user_permission_overrides WHERE tenant_id = $1 AND user_id = $2")
+        .bind(t.0)
+        .bind(ann.user_id.0)
+        .execute(db.admin_pool())
+        .await
+        .unwrap();
+    let (_, r) = sync(&mtls, Some(&ann_cert), json!({})).await;
+    assert_eq!(names(&r).len(), 1);
+
+    // 2. Downgrading to `bot_only` seat tier (which lacks `SecretsRead`) immediately stops delivery.
+    sqlx::query("UPDATE users SET seat_tier = 'bot_only' WHERE id = $1")
+        .bind(ann.user_id.0)
+        .execute(db.admin_pool())
+        .await
+        .unwrap();
+    let (s, r) = sync(&mtls, Some(&ann_cert), json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(names(&r).is_empty(), "bot_only seat tier must stop VM secret sync: {r}");
+
+    // Restore full seat -> resumes delivery.
+    sqlx::query("UPDATE users SET seat_tier = 'enterprise_full' WHERE id = $1")
+        .bind(ann.user_id.0)
+        .execute(db.admin_pool())
+        .await
+        .unwrap();
+    let (_, r) = sync(&mtls, Some(&ann_cert), json!({})).await;
+    assert_eq!(names(&r).len(), 1);
+
+    // 3. Suspending the tenant returns 403 Forbidden from vm_sync (and reveals nothing).
+    sqlx::query("UPDATE tenants SET status = 'suspended' WHERE id = $1")
+        .bind(t.0)
+        .execute(db.admin_pool())
+        .await
+        .unwrap();
+    let (s, r) = sync(&mtls, Some(&ann_cert), json!({})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "suspended tenant must be forbidden from vm_sync: {r}");
+    assert!(!r.to_string().contains("ghp-override-test"));
+}

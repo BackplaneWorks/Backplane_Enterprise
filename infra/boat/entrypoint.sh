@@ -25,6 +25,7 @@ fi
 # variables, into PROVIDER_ENV_FILE, which the hub starts with.
 PROVIDER_ENV_FILE="${PROVIDER_ENV_FILE:-/var/lib/backplane-boat/provider.env}"
 SECRETS_SYNC_INTERVAL_SECS="${SECRETS_SYNC_INTERVAL_SECS:-60}"
+CONFIG_SYNC_INTERVAL_SECS="${CONFIG_SYNC_INTERVAL_SECS:-60}"
 RELAY_MTLS_API_URL="${RELAY_MTLS_API_URL:-}"
 secrets_sync() {
   bp-ent-relay vm-secrets-sync \
@@ -62,6 +63,7 @@ backplane-hub \
 HUB_PID=$!
 
 SYNC_PID=""
+CONFIG_SYNC_PID=""
 if [[ -n "${RELAY_MTLS_API_URL}" ]]; then
   (
     # Exit code 10: an agent sign-in variable changed. The hub only reads its
@@ -74,6 +76,15 @@ if [[ -n "${RELAY_MTLS_API_URL}" ]]; then
     fi
   ) &
   SYNC_PID=$!
+
+  bp-ent-relay vm-config-sync \
+    --api-url "${RELAY_MTLS_API_URL}" \
+    --ca-cert "${CERT_DIR}/ca.pem" \
+    --client-cert "${CERT_DIR}/device.crt" \
+    --client-key "${CERT_DIR}/device.key" \
+    --home "${BOAT_HOME}" \
+    --watch "${CONFIG_SYNC_INTERVAL_SECS}" &
+  CONFIG_SYNC_PID=$!
 fi
 
 /usr/local/bin/boat-relay-agent.sh run &
@@ -88,7 +99,7 @@ AGENT_PID=$!
 RENEW_PID=$!
 
 cleanup() {
-  kill ${SYNC_PID:+"${SYNC_PID}"} "${RENEW_PID}" "${AGENT_PID}" "${HUB_PID}" 2>/dev/null || true
+  kill ${SYNC_PID:+"${SYNC_PID}"} ${CONFIG_SYNC_PID:+"${CONFIG_SYNC_PID}"} "${RENEW_PID}" "${AGENT_PID}" "${HUB_PID}" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 

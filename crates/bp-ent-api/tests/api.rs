@@ -953,3 +953,147 @@ async fn per_user_permissions_overrides_seat_tiers_bulk_and_security_gates() {
         "SQL-level filter must find permission changes older than 550 newer unrelated events"
     );
 }
+
+#[tokio::test]
+async fn approval_queue_rejects_device_and_narrow_tokens_and_scoped_bot_grants_require_bots_grant() {
+    let h = harness!();
+    let t = h.db.tenant("acme").await;
+    let (admin_p, admin) = h.session(t, Role::OrgAdmin).await;
+    let (admin2_p, admin2) = h.session(t, Role::OrgAdmin).await;
+    let (buyer_p, _buyer) = h.session(t, Role::Purchasing).await;
+
+    // Mint a DeviceToken and a narrowed parts:read UserToken for Purchasing & OrgAdmin.
+    let buyer_dev = h.db.token(&buyer_p, AuthKind::DeviceToken).await;
+    let admin_dev = h.db.token(&admin_p, AuthKind::DeviceToken).await;
+    let mut tx = h.db.app_ctx().db.tenant_tx(t).await.unwrap();
+    let (_, buyer_narrow) = bp_ent_core::auth::issue_token(
+        &mut tx,
+        t,
+        buyer_p.user_id,
+        AuthKind::UserToken,
+        "narrow",
+        &bp_ent_core::rbac::Scopes::Only(vec![bp_ent_core::Permission::PartsRead]),
+        std::time::Duration::from_secs(600),
+    )
+    .await
+    .unwrap();
+    let (_, admin_narrow) = bp_ent_core::auth::issue_token(
+        &mut tx,
+        t,
+        admin_p.user_id,
+        AuthKind::UserToken,
+        "narrow-admin",
+        &bp_ent_core::rbac::Scopes::Only(vec![bp_ent_core::Permission::PartsRead]),
+        std::time::Duration::from_secs(600),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // DeviceTokens and narrowed tokens cannot view approvals and /v1/me reports false.
+    for tok in [&buyer_dev, &admin_dev, buyer_narrow.expose(), admin_narrow.expose()] {
+        let (s, me, _) = h.call(Method::GET, "/v1/me", Cred::Bearer(tok), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(me["canViewApprovals"], false, "narrow/device token must not claim canViewApprovals");
+        let (s, _, _) = h.call(Method::GET, "/v1/admin/approvals", Cred::Bearer(tok), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "narrow/device token must not read /v1/admin/approvals");
+    }
+
+    // Create an org bot and a pending bot approval request.
+    let bot_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO org_bots (id, tenant_id, handle, name, provider, model, instructions_enc, created_by, updated_by) \
+         VALUES ($1, $2, 'ci-bot', 'CI Bot', 'anthropic', 'claude-sonnet', $3, $4, $4)",
+    )
+    .bind(bot_id)
+    .bind(t.0)
+    .bind(&[1u8; 16][..])
+    .bind(admin_p.user_id.0)
+    .execute(h.db.admin_pool())
+    .await
+    .unwrap();
+
+    let mut tx = h.db.app_ctx().db.tenant_tx(t).await.unwrap();
+    let bot_actor = bp_ent_core::audit::BotAuditActor {
+        tenant_id: t,
+        bot_id,
+        bot_name: "ci-bot".into(),
+        machine_id: uuid::Uuid::new_v4(),
+        machine_name: "bot-home-1".into(),
+        term: 1,
+        on_behalf_of: Some(admin_p.user_id),
+        on_behalf_of_name: Some("Admin".into()),
+    };
+    let req_id = match bp_ent_core::policy::require_approval_for_bot(
+        &mut tx,
+        &bot_actor,
+        bp_ent_core::policy::GateKind::BotAction { capability: "design.write".into() },
+        &format!("bot:{bot_id}:design.write:project:alpha"),
+        "alpha",
+        json!({ "capability": "design.write" }),
+        json!({ "capability": "design.write" }),
+        true,
+    )
+    .await
+    .unwrap()
+    {
+        bp_ent_core::policy::Approval::Pending { request_id } => request_id,
+        other => panic!("expected Pending, got {other:?}"),
+    };
+    tx.commit().await.unwrap();
+
+    // Deny compute.bots.grant on admin2 via per-user override: admin2 can still approve `once`,
+    // but MUST be forbidden from minting a persistent scoped bot grant (`this_project`).
+    let (s, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("/v1/admin/users/{}/permissions", admin2_p.user_id.0),
+            Cred::Cookie(&admin),
+            Some(json!({ "capabilities": { "compute.bots.grant": "deny" } })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let decide_path = format!("/v1/admin/approvals/{req_id}/decide");
+    let (s, _, _) = h
+        .call(
+            Method::POST,
+            &decide_path,
+            Cred::Cookie(&admin2),
+            Some(json!({ "decision": "approved", "scope": "this_project" })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "approver without BotsGrant cannot mint persistent bot_grants");
+
+    // Verify rollback: request is still pending and zero bot_grants were created.
+    let status: String = sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+        .bind(req_id)
+        .fetch_one(h.db.admin_pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "pending");
+    let grant_count: i64 = sqlx::query_scalar("SELECT count(*) FROM bot_grants WHERE bot_id = $1")
+        .bind(bot_id)
+        .fetch_one(h.db.admin_pool())
+        .await
+        .unwrap();
+    assert_eq!(grant_count, 0);
+
+    // Interactive OrgAdmin WITH BotsGrant succeeds and creates the scoped grant.
+    let (s, out, _) = h
+        .call(
+            Method::POST,
+            &decide_path,
+            Cred::Cookie(&admin),
+            Some(json!({ "decision": "approved", "scope": "this_project" })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(out["grant"]["id"].is_string());
+    let grant_count: i64 = sqlx::query_scalar("SELECT count(*) FROM bot_grants WHERE bot_id = $1")
+        .bind(bot_id)
+        .fetch_one(h.db.admin_pool())
+        .await
+        .unwrap();
+    assert_eq!(grant_count, 1);
+}

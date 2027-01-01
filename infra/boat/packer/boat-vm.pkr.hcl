@@ -272,6 +272,11 @@ build {
   }
 
   provisioner "file" {
+    source      = "${path.root}/../systemd/bp-vm-config-sync.service"
+    destination = "/tmp/bp-vm-config-sync.service"
+  }
+
+  provisioner "file" {
     source      = "${path.root}/../systemd/bp-vm-pairing.service"
     destination = "/tmp/bp-vm-pairing.service"
   }
@@ -380,6 +385,7 @@ build {
       "sudo install -o root -g root -m 0644 /tmp/bp-boat-cert-renew.service /etc/systemd/system/bp-boat-cert-renew.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-boat-cert-renew.timer /etc/systemd/system/bp-boat-cert-renew.timer",
       "sudo install -o root -g root -m 0644 /tmp/bp-vm-secrets-sync.service /etc/systemd/system/bp-vm-secrets-sync.service",
+      "sudo install -o root -g root -m 0644 /tmp/bp-vm-config-sync.service /etc/systemd/system/bp-vm-config-sync.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-vm-pairing.service /etc/systemd/system/bp-vm-pairing.service",
       "sudo install -o root -g root -m 0644 /tmp/bp-vm-cert-ensure.service /etc/systemd/system/bp-vm-cert-ensure.service",
       # Idle-only hub updater (root timer): installs only an operator-pinned, SHA-256-checked build fetched over the VM's own mTLS tunnel; no inbound port.
@@ -388,7 +394,7 @@ build {
       "sudo install -o root -g root -m 0644 /tmp/bp-hub-update.timer /etc/systemd/system/bp-hub-update.timer",
       # Backplane KiCad runtime, SHA-256 pinned (fail closed), root-owned and read-only to the VM user, in <BOAT_HOME>/kicad/<version>.
       "sudo env BACKPLANE_KICAD_VERSION=\"$${BACKPLANE_KICAD_VERSION}\" BACKPLANE_KICAD_SHA256=\"$${BACKPLANE_KICAD_SHA256}\" TARGET_ARCH=\"$${TARGET_ARCH}\" bash /tmp/install-kicad.sh",
-      "sudo rm -rf /tmp/boat-relay-agent.sh /tmp/ensure-uberbot.py /tmp/bp-vm-uberbot.service /tmp/bp-boat-*.service /tmp/bp-boat-*.timer /tmp/bp-vm-secrets-sync.service /tmp/bp-vm-pairing.service /tmp/bp-vm-cert-ensure.service /tmp/hub-update.py /tmp/bp-hub-update.service /tmp/bp-hub-update.timer /tmp/install-kicad.sh /tmp/bp-local-artifacts",
+      "sudo rm -rf /tmp/boat-relay-agent.sh /tmp/ensure-uberbot.py /tmp/bp-vm-uberbot.service /tmp/bp-boat-*.service /tmp/bp-boat-*.timer /tmp/bp-vm-secrets-sync.service /tmp/bp-vm-config-sync.service /tmp/bp-vm-pairing.service /tmp/bp-vm-cert-ensure.service /tmp/hub-update.py /tmp/bp-hub-update.service /tmp/bp-hub-update.timer /tmp/install-kicad.sh /tmp/bp-local-artifacts",
       # Claude Code for the hub's bots: its own installer (it checks the download against its release manifest), into a root-owned folder the VM user can run but not change.
       "[ -z \"$${CLAUDE_CODE_VERSION}\" ] || sudo install -d -m 0755 /opt/claude-code",
       "[ -z \"$${CLAUDE_CODE_VERSION}\" ] || curl --fail --silent --show-error --location https://claude.ai/install.sh -o /tmp/claude-install.sh",
@@ -446,7 +452,7 @@ build {
       "sudo nft delete table inet bp_imds_guard",
       "sudo systemctl disable --now ssh.service ssh.socket || true",
       "sudo systemctl daemon-reload",
-      "sudo systemctl enable bp-boat-hub.service bp-boat-relay-agent.service bp-boat-cert-renew.timer bp-vm-secrets-sync.service bp-vm-pairing.service bp-vm-cert-ensure.service bp-vm-uberbot.service bp-hub-update.timer",
+      "sudo systemctl enable bp-boat-hub.service bp-boat-relay-agent.service bp-boat-cert-renew.timer bp-vm-secrets-sync.service bp-vm-config-sync.service bp-vm-pairing.service bp-vm-cert-ensure.service bp-vm-uberbot.service bp-hub-update.timer",
       "sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*"
     ]
   }

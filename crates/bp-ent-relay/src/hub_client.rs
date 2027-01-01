@@ -31,6 +31,9 @@
 //! - An open socket is re-checked against the token and the VM assignment
 //!   every [`RECHECK_INTERVAL`].
 
+#[cfg(target_os = "linux")]
+pub(crate) mod checkpoint;
+
 use crate::protocol::{RelayChannel, RelayFrame};
 use crate::registry::TunnelPacket;
 use crate::routes::{check_vm_connect_access, desktop_session_still_valid, touch_vm_activity, RelayState};
@@ -377,6 +380,7 @@ pub struct HubMux {
     http_sem: Arc<Semaphore>,
     ws_sem: Arc<Semaphore>,
     last_touch: Arc<AtomicU64>,
+    ready_generation: Arc<AtomicU64>,
 }
 
 impl Default for HubMux {
@@ -386,11 +390,22 @@ impl Default for HubMux {
             http_sem: Arc::new(Semaphore::new(MAX_HTTP_PER_VM)),
             ws_sem: Arc::new(Semaphore::new(MAX_WS_PER_VM)),
             last_touch: Arc::new(AtomicU64::new(0)),
+            ready_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 }
 
 impl HubMux {
+    // Scope the right to checkpoint to the socket that actually restored this
+    // generation. A replacement tunnel starts without that right.
+    pub(crate) fn mark_ready(&self, generation: i64) {
+        self.ready_generation.store(generation as u64, Ordering::Release);
+    }
+
+    fn can_checkpoint(&self, generation: i64) -> bool {
+        generation > 0 && self.ready_generation.load(Ordering::Acquire) == generation as u64
+    }
+
     /// A frame payload that arrived from the VM on the hub-client channel.
     pub async fn deliver(&self, payload: &[u8]) {
         let Some(msg) = Msg::decode(payload) else { return };
@@ -705,22 +720,48 @@ pub async fn request_guest_checkpoint(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    let body = Bytes::from(
-        serde_json::json!({
-            "generation": generation,
-            "budgetSecs": budget_secs.clamp(1, 60),
-        })
-        .to_string(),
-    );
     let started = Instant::now();
     let timeout = Duration::from_secs(budget_secs.clamp(1, 60) as u64);
+    // Reserve an internal method that cannot enter through a phone request.
+    // A legacy hub serving POST remains usable when S3 is not configured.
+    let rev = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1000) as i64;
+    let rev = rev.max(last_confirmed_manifest_rev.saturating_add(1));
+    let upload = match tokio::time::timeout(timeout, crate::ec2_provisioner::workspace_snapshot_url(
+        tenant_id, vm_id, rev, crate::ec2_provisioner::S3SyncMethod::PutObject,
+    )).await {
+        Ok(Ok(url)) => url,
+        _ => return crate::lifecycle::CheckpointOutcome::Failed {
+            last_confirmed_manifest_rev,
+            reason: "workspace storage unavailable".into(),
+            workspace_reachable: true,
+        },
+    };
+    let internal = upload.is_some();
+    let (method, payload) = if let Some(url) = upload {
+        if !mux.can_checkpoint(generation) {
+            return crate::lifecycle::CheckpointOutcome::Failed {
+                last_confirmed_manifest_rev,
+                reason: "workspace has not completed restore on this tunnel".into(),
+                workspace_reachable: true,
+            };
+        }
+        (Method::from_bytes(b"CHECKPOINT").unwrap(), serde_json::json!({
+            "generation": generation, "url": url, "manifestRev": rev,
+        }))
+    } else {
+        (Method::POST, serde_json::json!({
+            "generation": generation, "budgetSecs": budget_secs.clamp(1, 60),
+        }))
+    };
+    let body = Bytes::from(payload.to_string());
+    let timeout = timeout.saturating_sub(started.elapsed());
 
     let call = async {
         let resp = forward_http(
             to_vm,
             mux,
             permit,
-            Method::POST,
+            method,
             "/workspace/checkpoint".to_string(),
             &headers,
             body,
@@ -737,7 +778,9 @@ pub async fn request_guest_checkpoint(
         Ok((StatusCode::OK, raw)) => {
             let parsed: serde_json::Value =
                 serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null);
-            if let Some(manifest_rev) = parsed.get("manifestRev").and_then(|v| v.as_i64()) {
+            if let Some(manifest_rev) = parsed.get("manifestRev").and_then(|v| v.as_i64())
+                .filter(|v| !internal || (*v > last_confirmed_manifest_rev && *v == rev))
+            {
                 let duration_secs = parsed
                     .get("durationSecs")
                     .and_then(|v| v.as_i64())
@@ -1067,6 +1110,8 @@ struct AgentMaps {
 /// One relay session's hub-client side on the VM.
 #[derive(Clone)]
 pub struct HubAgent {
+    #[cfg(target_os = "linux")]
+    workspace: std::path::PathBuf,
     cfg: Option<Arc<HubAgentConfig>>,
     /// `host:port` of the hub, loopback only (None: this agent's hub address cannot serve clients).
     hub: Option<String>,
@@ -1112,6 +1157,8 @@ impl HubAgent {
     pub fn new(cfg: Option<Arc<HubAgentConfig>>, local_hub: &str, frame_tx: mpsc::Sender<RelayFrame>) -> Self {
         Self {
             cfg,
+            #[cfg(target_os = "linux")]
+            workspace: checkpoint::ROOT.into(),
             hub: loopback_authority(local_hub),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
@@ -1165,6 +1212,10 @@ impl HubAgent {
             Msg::HttpReq { id, method, path, headers, last, body } => {
                 if self.cfg.is_none() || self.hub.is_none() {
                     return self.refuse_http(id, 503, "phone access is not enabled on this VM").await;
+                }
+                #[cfg(target_os = "linux")]
+                if method == "CHECKPOINT" && path == "/workspace/checkpoint" && last {
+                    return self.start_http(id, PartialReq { method, path, headers, body }).await;
                 }
                 if !method_allowed(&method) || !client_path_allowed(&path) {
                     return self.refuse_http(id, 403, "not available through the relay").await;
@@ -1268,6 +1319,18 @@ impl HubAgent {
     }
 
     async fn run_http(&self, id: Uuid, req: PartialReq) {
+        #[cfg(target_os = "linux")]
+        if req.method == "CHECKPOINT" {
+            let Ok(upload) = serde_json::from_slice::<checkpoint::Upload>(&req.body) else {
+                return self.refuse_http(id, 400, "invalid checkpoint request").await;
+            };
+            let Ok(rev) = checkpoint::save(&self.workspace, upload).await else {
+                return self.refuse_http(id, 503, "workspace checkpoint failed").await;
+            };
+            let body = serde_json::json!({"manifestRev": rev}).to_string().into_bytes();
+            self.send(Msg::HttpRep { id, status: 200, headers: vec![], last: true, body }).await;
+            return;
+        }
         let (Some(hub), Some(token)) = (self.hub.as_deref(), self.credential()) else {
             return self.refuse_http(id, 503, "the hub's credential is not available on this VM").await;
         };
@@ -1439,6 +1502,22 @@ impl HubAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn checkpoint_permission_is_scoped_to_one_ready_generation_and_tunnel() {
+        let registry = crate::registry::TunnelRegistry::new();
+        let tenant = bp_ent_core::TenantId::new();
+        let vm = Uuid::new_v4();
+        let _first = registry.register_vm(tenant, vm).await;
+        let (_, mux) = registry.hub_client(tenant, vm).await.unwrap();
+        assert!(!mux.can_checkpoint(1));
+        mux.mark_ready(1);
+        assert!(mux.can_checkpoint(1));
+        assert!(!mux.can_checkpoint(2));
+        let _next = registry.register_vm(tenant, vm).await;
+        let (_, next) = registry.hub_client(tenant, vm).await.unwrap();
+        assert!(!next.can_checkpoint(1));
+    }
 
     #[test]
     fn every_message_round_trips() {

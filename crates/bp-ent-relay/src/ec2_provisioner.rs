@@ -14,7 +14,7 @@
 //!   terminate / describe lookups filter strictly on those tags.
 //! - Never runs customer workloads on the control-plane host kernel.
 
-use crate::lifecycle::{LocalMockProvisioner, VmProvisioner};
+use crate::lifecycle::{LocalMockProvisioner, ManualProvisioner, UnavailableProvisioner, VmProvisioner};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -1471,36 +1471,99 @@ impl VmProvisioner for Ec2VmProvisioner {
     }
 }
 
-/// Select the configured `VmProvisioner` from environment:
-/// `BP_VM_PROVISIONER=mock` (default) or `ec2`.
-pub fn provisioner_from_env(db: Db, cipher: EnvelopeCipher) -> anyhow::Result<Arc<dyn VmProvisioner>> {
-    let mode = env_any(&["BP_VM_PROVISIONER", "BP_BOAT_PROVISIONER"])
-        .unwrap_or_else(|| "mock".to_string())
-        .to_ascii_lowercase();
-    match mode.as_str() {
-        "mock" | "" => Ok(Arc::new(LocalMockProvisioner::default())),
-        "ec2" => {
-            let cfg = Ec2Config::from_env()?;
-            Ok(Arc::new(Ec2VmProvisioner::new(db, cipher, cfg)?))
+/// What backs cloud VMs (`BP_VM_PROVISIONER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloudVmBackend {
+    Ec2,
+    Manual,
+    Mock,
+    Unavailable,
+}
+
+impl CloudVmBackend {
+    /// The mock reports machines that do not exist, so it is for a local
+    /// development server only. Anywhere else, asking for it stops the server
+    /// at startup, and setting nothing means cloud VMs are refused.
+    fn select(mode: Option<&str>, local_dev: bool) -> anyhow::Result<Self> {
+        match mode.map(str::to_ascii_lowercase).as_deref() {
+            Some("ec2") => Ok(Self::Ec2),
+            Some("manual") => Ok(Self::Manual),
+            Some("mock") if local_dev => Ok(Self::Mock),
+            Some("mock") => anyhow::bail!(
+                "BP_VM_PROVISIONER=mock launches nothing and is only for local development \
+                 (BP_INSECURE_COOKIES=1); use ec2, or manual when people enroll their own machines"
+            ),
+            None if local_dev => Ok(Self::Mock),
+            None => Ok(Self::Unavailable),
+            Some(other) => anyhow::bail!("unknown BP_VM_PROVISIONER {other:?} (expected ec2, manual or mock)"),
         }
-        other => anyhow::bail!("unknown BP_VM_PROVISIONER {other:?} (expected mock or ec2)"),
     }
 }
 
-/// Build the production two-tier [`crate::lifecycle::TierRouterProvisioner`]:
-/// - `bot_home` → [`crate::lifecycle::FirecrackerHostProvisioner`] backed by the
-///   operator-only `bp_scheduler` pool (`BP_SCHEDULER_DATABASE_URL`) when set,
-///   falling back to [`LocalMockProvisioner`] in local/dev environments.
-/// - `cloud_workspace` → [`provisioner_from_env`] (`Ec2VmProvisioner` in prod,
-///   `LocalMockProvisioner` in local/dev).
+/// What backs Bot Homes (`BP_BOT_HOME_PROVISIONER`). Never the mock and never
+/// a guess from other settings: unset means Bot Homes are refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BotHomeBackend {
+    /// A dedicated EC2 machine per Bot Home, launched like a cloud VM.
+    Ec2,
+    Firecracker,
+    Unavailable,
+}
+
+impl BotHomeBackend {
+    fn select(mode: Option<&str>, cloud: CloudVmBackend) -> anyhow::Result<Self> {
+        match mode.map(str::to_ascii_lowercase).as_deref() {
+            None => Ok(Self::Unavailable),
+            Some("ec2") if cloud == CloudVmBackend::Ec2 => Ok(Self::Ec2),
+            Some("ec2") => anyhow::bail!("BP_BOT_HOME_PROVISIONER=ec2 needs BP_VM_PROVISIONER=ec2"),
+            Some("firecracker") => Ok(Self::Firecracker),
+            Some(other) => anyhow::bail!("unknown BP_BOT_HOME_PROVISIONER {other:?} (expected ec2 or firecracker)"),
+        }
+    }
+}
+
+fn cloud_backend_from_env() -> anyhow::Result<CloudVmBackend> {
+    CloudVmBackend::select(
+        env_any(&["BP_VM_PROVISIONER", "BP_BOAT_PROVISIONER"]).as_deref(),
+        bp_ent_core::config::env_flag("BP_INSECURE_COOKIES"),
+    )
+}
+
+/// The [`VmProvisioner`] for cloud VMs, from `BP_VM_PROVISIONER`: `ec2`,
+/// `manual` (people enroll their own machines) or, in local development only,
+/// `mock`. Unset outside local development, cloud VMs are refused.
+pub fn provisioner_from_env(db: Db, cipher: EnvelopeCipher) -> anyhow::Result<Arc<dyn VmProvisioner>> {
+    Ok(match cloud_backend_from_env()? {
+        CloudVmBackend::Ec2 => Arc::new(Ec2VmProvisioner::new(db, cipher, Ec2Config::from_env()?)?),
+        CloudVmBackend::Manual => Arc::new(ManualProvisioner),
+        CloudVmBackend::Mock => Arc::new(LocalMockProvisioner::default()),
+        CloudVmBackend::Unavailable => {
+            tracing::warn!("BP_VM_PROVISIONER is not set: creating and waking cloud VMs is refused");
+            Arc::new(UnavailableProvisioner::cloud_workspace())
+        }
+    })
+}
+
+/// Build the two-tier [`crate::lifecycle::TierRouterProvisioner`]:
+/// - `bot_home` → `BP_BOT_HOME_PROVISIONER`: `ec2` (a dedicated machine each) or
+///   `firecracker` ([`crate::lifecycle::FirecrackerHostProvisioner`] over the
+///   operator-only `BP_SCHEDULER_DATABASE_URL` pool). Unset, they are refused.
+/// - `cloud_workspace` → [`provisioner_from_env`].
 /// - `desktop` → rejected (user-managed local machine).
 pub async fn tier_provisioner_from_env(
     db: Db,
     cipher: EnvelopeCipher,
 ) -> anyhow::Result<Arc<dyn VmProvisioner>> {
+    let bot_home_backend =
+        BotHomeBackend::select(env_any(&["BP_BOT_HOME_PROVISIONER"]).as_deref(), cloud_backend_from_env()?)?;
     let cloud_workspace = provisioner_from_env(db.clone(), cipher)?;
-    let bot_home: Arc<dyn VmProvisioner> =
-        if let Some(sched_url) = env_any(&["BP_SCHEDULER_DATABASE_URL"]) {
+    let bot_home: Arc<dyn VmProvisioner> = match bot_home_backend {
+        BotHomeBackend::Unavailable => Arc::new(UnavailableProvisioner::bot_home()),
+        BotHomeBackend::Ec2 => cloud_workspace.clone(),
+        BotHomeBackend::Firecracker => {
+            let sched_url = env_any(&["BP_SCHEDULER_DATABASE_URL"]).ok_or_else(|| {
+                anyhow::anyhow!("BP_BOT_HOME_PROVISIONER=firecracker needs BP_SCHEDULER_DATABASE_URL")
+            })?;
             let sched_pool = sqlx::postgres::PgPoolOptions::new()
                 .max_connections(5)
                 .acquire_timeout(Duration::from_secs(10))
@@ -1519,9 +1582,8 @@ pub async fn tier_provisioner_from_env(
             Arc::new(crate::lifecycle::FirecrackerHostProvisioner::new(
                 inv, agent, placement, region,
             ))
-        } else {
-            Arc::new(LocalMockProvisioner::default())
-        };
+        }
+    };
 
     let resolver = Arc::new(crate::lifecycle::DbVmTierResolver::new(db));
     Ok(Arc::new(crate::lifecycle::TierRouterProvisioner::new(
@@ -1555,6 +1617,28 @@ pub struct S3WorkspaceSyncConfig {
     pub bucket: String,
     pub region: String,
     pub ttl_secs: u64,
+}
+
+/// Opt-in durable guest storage. Only the control plane has IAM credentials.
+/// Never include the returned bearer URL in logs, audits or error bodies.
+pub(crate) async fn workspace_snapshot_url(
+    tenant: TenantId,
+    vm: Uuid,
+    rev: i64,
+    method: S3SyncMethod,
+) -> Result<Option<String>> {
+    let Some(bucket) = env_any(&["BP_VM_WORKSPACE_S3_BUCKET"]) else {
+        return Ok(None);
+    };
+    let region = env_any(&["BP_VM_WORKSPACE_S3_REGION", "BP_VM_AWS_REGION", "AWS_REGION"])
+        .ok_or_else(|| Error::invalid("workspace storage region missing"))?;
+    let transport = HttpsEc2Transport::new(&region).map_err(Error::upstream)?;
+    let creds = transport.credentials().await?;
+    let config = S3WorkspaceSyncConfig { bucket, region, ttl_secs: 120 };
+    presign_workspace_s3_url(
+        &config, &creds, tenant, vm, &format!("snapshots/{rev}.bpws"),
+        method, OffsetDateTime::now_utc(),
+    ).map(Some)
 }
 
 fn uri_encode_s3(input: &str, encode_slash: bool) -> String {
@@ -1669,6 +1753,29 @@ pub fn presign_workspace_s3_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mock_is_for_local_development_only() {
+        use CloudVmBackend::*;
+        let pick = |mode, local_dev| CloudVmBackend::select(mode, local_dev);
+        assert!(pick(Some("mock"), false).is_err());
+        assert!(pick(Some("MOCK"), false).is_err());
+        assert_eq!(pick(None, false).unwrap(), Unavailable);
+        assert_eq!(pick(Some("ec2"), false).unwrap(), Ec2);
+        assert_eq!(pick(Some("manual"), false).unwrap(), Manual);
+        assert_eq!(pick(None, true).unwrap(), Mock);
+        assert!(pick(Some("ec3"), true).is_err());
+    }
+
+    #[test]
+    fn a_bot_home_needs_a_backend_named_for_it() {
+        use CloudVmBackend::*;
+        for cloud in [Ec2, Manual, Mock, Unavailable] {
+            assert_eq!(BotHomeBackend::select(None, cloud).unwrap(), BotHomeBackend::Unavailable);
+            assert_eq!(BotHomeBackend::select(Some("ec2"), cloud).is_ok(), cloud == Ec2);
+            assert!(BotHomeBackend::select(Some("mock"), cloud).is_err());
+        }
+    }
     use crate::lifecycle::VmArch;
 
     #[test]

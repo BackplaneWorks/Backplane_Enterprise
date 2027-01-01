@@ -47,9 +47,27 @@ if [[ -r /sys/kernel/mm/ksm/run ]]; then
     fi
 fi
 
-# 2. Reject privileged UID/GID (must be unprivileged per-VM numeric ID >= 10000).
+# 2. Reject privileged or non-numeric UID/GID (must be unprivileged per-VM numeric ID >= 10000).
+if [[ ! "${VM_UID}" =~ ^[0-9]+$ || ! "${VM_GID}" =~ ^[0-9]+$ ]]; then
+    echo "FATAL: VM_UID (${VM_UID}) and VM_GID (${VM_GID}) must be numeric" >&2
+    exit 1
+fi
 if (( VM_UID < 10000 || VM_GID < 10000 )); then
     echo "FATAL: VM_UID (${VM_UID}) and VM_GID (${VM_GID}) must be >= 10000" >&2
+    exit 1
+fi
+
+# 2b. Verify kernel, squashfs rootfs, and LUKS2 overlay inputs exist before staging.
+if [[ ! -f "${KERNEL_IMG}" || ! -r "${KERNEL_IMG}" ]]; then
+    echo "FATAL: KERNEL_IMG (${KERNEL_IMG}) must be a readable file" >&2
+    exit 1
+fi
+if [[ ! -f "${ROOTFS_SQFS}" || ! -r "${ROOTFS_SQFS}" ]]; then
+    echo "FATAL: ROOTFS_SQFS (${ROOTFS_SQFS}) must be a readable file" >&2
+    exit 1
+fi
+if [[ ! -b "${LUKS_DEV}" && ! -f "${LUKS_DEV}" ]]; then
+    echo "FATAL: LUKS_DEV (${LUKS_DEV}) must be a block device or file" >&2
     exit 1
 fi
 
@@ -59,9 +77,32 @@ echo "25000 100000" > "${CGROUP_ROOT}/cpu.max"
 echo "296M" > "${CGROUP_ROOT}/memory.max"
 echo "128" > "${CGROUP_ROOT}/pids.max"
 
-# 4. Write Firecracker VM JSON config INSIDE the jailer chroot root (0400, owned by VM_UID:VM_GID)
-#    so the jailed Firecracker process can read `/vm-config.json` after chroot().
+# 4. Stage kernel, read-only rootfs, LUKS2 overlay, and Firecracker VM JSON config
+#    INSIDE the jailer chroot root so the jailed Firecracker process can open
+#    `/vmlinux`, `/rootfs.squashfs`, `/overlay.ext4`, and `/vm-config.json` after chroot().
 install -d -m 0750 -o "${VM_UID}" -g "${VM_GID}" "${CHROOT_ROOT}"
+
+stage_file_ro() {
+    local src="$1" dst="$2"
+    rm -f "${dst}"
+    ln "${src}" "${dst}" 2>/dev/null || cp -f "${src}" "${dst}"
+    chown "${VM_UID}:${VM_GID}" "${dst}"
+    chmod 0400 "${dst}"
+}
+
+stage_file_ro "${KERNEL_IMG}" "${CHROOT_ROOT}/vmlinux"
+stage_file_ro "${ROOTFS_SQFS}" "${CHROOT_ROOT}/rootfs.squashfs"
+
+rm -f "${CHROOT_ROOT}/overlay.ext4"
+if [[ -b "${LUKS_DEV}" ]]; then
+    read -r maj_hex min_hex < <(stat -L -c '%t %T' "${LUKS_DEV}")
+    mknod "${CHROOT_ROOT}/overlay.ext4" b "$((16#${maj_hex}))" "$((16#${min_hex}))"
+else
+    ln "${LUKS_DEV}" "${CHROOT_ROOT}/overlay.ext4" 2>/dev/null || cp -f "${LUKS_DEV}" "${CHROOT_ROOT}/overlay.ext4"
+fi
+chown "${VM_UID}:${VM_GID}" "${CHROOT_ROOT}/overlay.ext4"
+chmod 0600 "${CHROOT_ROOT}/overlay.ext4"
+
 VM_CONFIG_JSON="${CHROOT_ROOT}/vm-config.json"
 
 cat > "${VM_CONFIG_JSON}" <<EOF

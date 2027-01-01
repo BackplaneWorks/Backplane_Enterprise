@@ -14,6 +14,8 @@
 //! - Only validated Backplane HMAC signature/content-type headers cross the tunnel.
 //! - Never forwards arbitrary URLs, hosts, or ports (zero SSRF).
 
+mod readiness;
+
 use crate::protocol::{RelayChannel, RelayFrame, MAX_FRAME_BYTES};
 use anyhow::{bail, Context};
 use axum::body::Body;
@@ -1589,6 +1591,11 @@ pub async fn connect_boat_mtls_ws(
     client_cert_path: &Path,
     client_key_path: &Path,
 ) -> anyhow::Result<WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>> {
+    let cfg = boat_tls_config(ca_cert_path, client_cert_path, client_key_path)?;
+    connect_boat_with_config(relay_url, cfg).await
+}
+
+fn boat_tls_config(ca_cert_path: &Path, client_cert_path: &Path, client_key_path: &Path) -> anyhow::Result<ClientConfig> {
     let ca_pem = std::fs::read(ca_cert_path).context("read CA cert")?;
     let cert_pem = std::fs::read(client_cert_path).context("read client cert")?;
     let key_pem = std::fs::read(client_key_path).context("read client key")?;
@@ -1610,6 +1617,13 @@ pub async fn connect_boat_mtls_ws(
         .with_root_certificates(roots)
         .with_client_auth_cert(certs, key)?;
 
+    Ok(cfg)
+}
+
+async fn connect_boat_with_config(
+    relay_url: &str,
+    cfg: ClientConfig,
+) -> anyhow::Result<WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>> {
     let parsed = url::Url::parse(relay_url).context("invalid relay_url")?;
     let host = parsed.host_str().context("relay_url missing host")?.to_string();
     let port = parsed.port_or_known_default().unwrap_or(8443);
@@ -1701,7 +1715,7 @@ pub async fn run_boat_agent(
     hub_token_file: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let mut tunnel = TunnelHandle::new();
-    if let Some(token_file) = hub_token_file {
+    if let Some(token_file) = hub_token_file.clone() {
         tracing::info!(token_file = %token_file.display(), "boat-agent serves view clients (phones) from the hub");
         tunnel = tunnel.with_hub_client(crate::hub_client::HubAgentConfig { token_file });
     }
@@ -1711,8 +1725,15 @@ pub async fn run_boat_agent(
     let mut backoff = RECONNECT_MIN;
     loop {
         let initial_stamp = file_stamp(&client_cert);
-        match connect_boat_mtls_ws(&relay_url, &ca_cert, &client_cert, &client_key).await {
-            Ok(ws) => {
+        let connect = async {
+            // Read once so certificate rotation cannot give the readiness
+            // requests a different identity from the tunnel they describe.
+            let cfg = boat_tls_config(&ca_cert, &client_cert, &client_key)?;
+            let ws = connect_boat_with_config(&relay_url, cfg.clone()).await?;
+            Ok::<_, anyhow::Error>((ws, cfg))
+        };
+        match connect.await {
+            Ok((ws, cfg)) => {
                 tracing::info!("boat-agent connected to enterprise relay");
                 backoff = RECONNECT_MIN;
                 let (shut_tx, shut_rx) = watch::channel(false);
@@ -1731,7 +1752,14 @@ pub async fn run_boat_agent(
                         }
                     }
                 });
-                run_ws_session_until(ws, local_hub.clone(), tunnel.clone(), shut_rx).await;
+                let session = run_ws_session_until(ws, local_hub.clone(), tunnel.clone(), shut_rx);
+                tokio::pin!(session);
+                // Dropping the report future on disconnect also cancels any
+                // outstanding probe. Completing it must never close the tunnel.
+                tokio::select! {
+                    _ = &mut session => {}
+                    _ = readiness::report(&relay_url, cfg, &local_hub, hub_token_file.as_deref()) => session.await,
+                }
                 watch_task.abort();
                 tracing::warn!("boat-agent relay session closed; reconnecting");
             }

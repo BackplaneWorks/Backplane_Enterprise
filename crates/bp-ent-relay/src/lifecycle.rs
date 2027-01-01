@@ -212,6 +212,77 @@ pub trait VmProvisioner: Send + Sync {
     fn kicad_version(&self) -> Option<String> {
         None
     }
+    /// Why a VM of this tier cannot be had here, in words for the caller.
+    /// `None` when this provisioner can back it. Asked before a VM is created,
+    /// so that no row ever stands for a machine nobody can bring up.
+    fn refusal(&self, _tier: VmTier) -> Option<&'static str> {
+        None
+    }
+}
+
+/// Stands in for a tier this server has no machines for: every call is refused
+/// with the same message. Stop and terminate are refused as well, because
+/// "stopped" would be a guess about a machine this server cannot reach.
+pub struct UnavailableProvisioner {
+    message: &'static str,
+}
+
+impl UnavailableProvisioner {
+    pub fn bot_home() -> Self {
+        Self { message: "Bot Homes are not available on this server: no machines are set up to run them" }
+    }
+
+    pub fn cloud_workspace() -> Self {
+        Self { message: "cloud VMs are not available on this server: no machines are set up to run them" }
+    }
+
+    fn refuse(&self) -> Result<()> {
+        Err(Error::conflict(self.message))
+    }
+}
+
+#[async_trait]
+impl VmProvisioner for UnavailableProvisioner {
+    async fn start_vm(&self, _tenant_id: TenantId, _vm_id: Uuid) -> Result<()> {
+        self.refuse()
+    }
+
+    async fn stop_vm(&self, _tenant_id: TenantId, _vm_id: Uuid) -> Result<()> {
+        self.refuse()
+    }
+
+    async fn terminate_vm(&self, _tenant_id: TenantId, _vm_id: Uuid) -> Result<()> {
+        self.refuse()
+    }
+
+    fn refusal(&self, _tier: VmTier) -> Option<&'static str> {
+        Some(self.message)
+    }
+}
+
+/// For a server whose people bring their own machines and enroll them with a
+/// token (`BP_VM_PROVISIONER=manual`): there is nothing to launch or stop here.
+/// It cannot back a Bot Home, which the server itself has to keep running.
+#[derive(Default)]
+pub struct ManualProvisioner;
+
+#[async_trait]
+impl VmProvisioner for ManualProvisioner {
+    async fn start_vm(&self, _tenant_id: TenantId, _vm_id: Uuid) -> Result<()> {
+        Ok(())
+    }
+
+    async fn stop_vm(&self, _tenant_id: TenantId, _vm_id: Uuid) -> Result<()> {
+        Ok(())
+    }
+
+    async fn terminate_vm(&self, _tenant_id: TenantId, _vm_id: Uuid) -> Result<()> {
+        Ok(())
+    }
+
+    fn refusal(&self, tier: VmTier) -> Option<&'static str> {
+        (tier == VmTier::BotHome).then(|| UnavailableProvisioner::bot_home().message)
+    }
 }
 
 #[derive(Default)]
@@ -402,6 +473,14 @@ impl VmProvisioner for TierRouterProvisioner {
 
     fn kicad_version(&self) -> Option<String> {
         self.cloud_workspace.kicad_version()
+    }
+
+    fn refusal(&self, tier: VmTier) -> Option<&'static str> {
+        match tier {
+            VmTier::BotHome => self.bot_home.refusal(tier),
+            VmTier::CloudWorkspace => self.cloud_workspace.refusal(tier),
+            VmTier::Desktop => None,
+        }
     }
 }
 

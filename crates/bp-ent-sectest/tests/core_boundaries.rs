@@ -191,6 +191,7 @@ async fn key_rows_are_tenant_scoped() {
     assert_eq!(seen, vec![a.0]);
     // The service role has no DELETE on key rows (losing one loses the data).
     assert!(sqlx::query("DELETE FROM tenant_keys").execute(&mut *tx).await.is_err());
+    drop(tx);
     db.cleanup().await;
 }
 
@@ -265,6 +266,7 @@ async fn token_scopes_narrow_and_never_widen_the_role() {
     let mut tx = ctx.db.tenant_tx(a).await.unwrap();
     let too_long = std::time::Duration::from_secs(400 * 24 * 3600);
     assert!(auth::issue_token(&mut tx, a, admin.user_id, AuthKind::UserToken, "x", &Scopes::All, too_long).await.is_err());
+    drop(tx);
     db.cleanup().await;
 }
 

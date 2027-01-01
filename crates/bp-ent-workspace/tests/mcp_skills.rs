@@ -9,7 +9,8 @@ use bp_ent_core::policy::{self, McpSkillPolicy};
 use bp_ent_core::rbac::Scopes;
 use bp_ent_core::testkit::{TestDb, TEST_ORIGIN};
 use bp_ent_core::{auth, AuthKind, Permission, Principal, Role};
-use bp_ent_relay::VerifiedBoatIdentity;
+use bp_ent_relay::vm_config::{sync_once, ConfigSyncConfig};
+use bp_ent_relay::{BoatCa, MtlsRelayServer, VerifiedBoatIdentity};
 use bp_ent_workspace::hub_sync::vm_mtls_router_with_rate;
 use bp_ent_workspace::{migrator, router_with_limits};
 use http_body_util::BodyExt;
@@ -421,6 +422,12 @@ async fn skills_inline_scripts_approval_git_and_vm_mtls_sync() {
     assert_eq!(body2["unchanged"], true);
     assert!(body2.get("skills").is_none());
 
+    // GET /v1/hub/config?haveFingerprint=<fp> also returns unchanged: true.
+    let (st, user_same) = call(&app, Method::GET, &format!("/v1/hub/config?haveFingerprint={fp}"), &eng_s, None).await;
+    assert_eq!(st, StatusCode::OK, "{user_same}");
+    assert_eq!(user_same["unchanged"], true);
+    assert!(user_same.get("skills").is_none());
+
     // Revoking the device cert immediately blocks mTLS sync (401).
     sqlx::query("UPDATE boat_device_certs SET revoked_at = now() WHERE tenant_id = $1 AND vm_id = $2")
         .bind(ta.0)
@@ -432,6 +439,287 @@ async fn skills_inline_scripts_approval_git_and_vm_mtls_sync() {
     req.extensions_mut().insert(ident);
     let resp = mtls_app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn vm_config_sync_end_to_end_over_mtls() {
+    let Some(db) = TestDb::new([bp_ent_relay::migrator(), bp_ent_push::migrator(), migrator()]).await else {
+        return;
+    };
+    let ctx = db.app_ctx();
+    let app = router_with_limits(ctx.clone(), 60);
+    let mtls_app = vm_mtls_router_with_rate(ctx.clone(), 60);
+
+    let ta = db.tenant("acme-mtls-sync").await;
+    let admin = db.user(ta, Role::OrgAdmin).await;
+    let eng = db.user(ta, Role::Engineer).await;
+    let admin_s = session(&db, &admin).await;
+
+    // Seed one org MCP server and one org inline skill with a supporting file.
+    let (st, mcp_out) = call(
+        &app,
+        Method::POST,
+        "/v1/mcp/servers",
+        &admin_s,
+        Some(json!({
+            "scope": "org",
+            "slug": "parts-mcp",
+            "name": "Parts MCP",
+            "transport": "http",
+            "url": "https://parts.acme.test/mcp"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{mcp_out}");
+
+    let (st, skill_out) = call(
+        &app,
+        Method::POST,
+        "/v1/skills",
+        &admin_s,
+        Some(json!({
+            "scope": "org",
+            "slug": "drc-check",
+            "name": "DRC Check",
+            "description": "Run DRC checks",
+            "sourceKind": "inline",
+            "content": "---\nname: drc-check\ndescription: Run DRC checks\n---\nAlways run DRC.",
+            "files": { "references/rules.md": "# Rules\nClearance >= 0.15mm" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{skill_out}");
+    let skill_id = skill_out["id"].as_str().unwrap().to_string();
+
+    // Stand up a real TLS 1.3 + mTLS server with a BoatCa-issued VM device cert.
+    let ca = BoatCa::generate_ephemeral("Test Boat CA").unwrap();
+    let vm_id = Uuid::new_v4();
+    let issued = ca.issue_device_cert(ta, vm_id, Duration::from_secs(3600)).unwrap();
+
+    sqlx::query(
+        "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, state, started_at) \
+         VALUES ($1, $2, 'cloud-hub-1', $3, 'running', now())",
+    )
+    .bind(vm_id)
+    .bind(ta.0)
+    .bind(eng.user_id.0)
+    .execute(db.admin_pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO boat_device_certs (serial_hex, tenant_id, vm_id, spiffe_uri, expires_at) \
+         VALUES ($1, $2, $3, $4, now() + interval '12 hours')",
+    )
+    .bind(&issued.serial_hex)
+    .bind(ta.0)
+    .bind(vm_id)
+    .bind(&issued.spiffe_uri)
+    .execute(db.admin_pool())
+    .await
+    .unwrap();
+
+    let server = MtlsRelayServer::new(&ca, &["127.0.0.1", "localhost"], mtls_app).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        let _ = server.serve(listener).await;
+    });
+
+    let tmp = std::env::temp_dir().join(format!("bpe-vmcfg-e2e-{}", Uuid::new_v4().simple()));
+    let home = tmp.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let ca_path = tmp.join("ca.pem");
+    let cert_path = tmp.join("device.crt");
+    let key_path = tmp.join("device.key");
+    std::fs::write(&ca_path, ca.ca_cert_pem()).unwrap();
+    std::fs::write(&cert_path, &issued.cert_pem).unwrap();
+    std::fs::write(&key_path, issued.key_pem.expose()).unwrap();
+
+    // Plant a hand-added skill on the VM that must survive sync and cleanup.
+    let hand_dir = home.join("skills/local-only");
+    std::fs::create_dir_all(&hand_dir).unwrap();
+    std::fs::write(hand_dir.join("SKILL.md"), "# Hand-added skill\n").unwrap();
+
+    let cfg = ConfigSyncConfig {
+        api_url: format!("https://127.0.0.1:{}", addr.port()),
+        ca_cert: ca_path,
+        client_cert: cert_path,
+        client_key: key_path,
+        home: home.clone(),
+    };
+
+    // 1. Initial sync materializes MCP config and org inline skill + extra file.
+    let r1 = sync_once(&cfg).await.unwrap();
+    assert!(!r1.unchanged);
+    assert_eq!(r1.mcp_servers, 1);
+    assert_eq!(r1.skills_synced, 1);
+    assert_eq!(r1.skills_removed, 0);
+    assert!(home.join("skills/drc-check/SKILL.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(home.join("skills/drc-check/references/rules.md")).unwrap(),
+        "# Rules\nClearance >= 0.15mm"
+    );
+    let mcp_json: Value = serde_json::from_str(&std::fs::read_to_string(home.join("mcp.enterprise.json")).unwrap()).unwrap();
+    assert_eq!(mcp_json["servers"][0]["id"], "parts-mcp");
+
+    // 2. Second sync sends haveFingerprint and returns unchanged: true.
+    let r2 = sync_once(&cfg).await.unwrap();
+    assert!(r2.unchanged);
+    assert_eq!(r2.fingerprint, r1.fingerprint);
+
+    // 3. Disabling the skill removes it from the VM without touching hand-added skills.
+    let (st, dis) = call(&app, Method::POST, &format!("/v1/skills/{skill_id}/disable"), &admin_s, None).await;
+    assert_eq!(st, StatusCode::OK, "{dis}");
+    let r3 = sync_once(&cfg).await.unwrap();
+    assert!(!r3.unchanged);
+    assert_eq!(r3.skills_synced, 0);
+    assert_eq!(r3.skills_removed, 1);
+    assert!(!home.join("skills/drc-check").exists());
+    assert_eq!(std::fs::read_to_string(hand_dir.join("SKILL.md")).unwrap(), "# Hand-added skill\n");
+
+    // 4. Revoking the device cert rejects subsequent syncs.
+    sqlx::query("UPDATE boat_device_certs SET revoked_at = now() WHERE tenant_id = $1 AND vm_id = $2")
+        .bind(ta.0)
+        .bind(vm_id)
+        .execute(db.admin_pool())
+        .await
+        .unwrap();
+    let err = sync_once(&cfg).await.unwrap_err();
+    assert!(err.to_string().contains("expired or revoked"), "{err:#}");
+
+    srv_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn vm_hub_config_enforces_effective_user_policy_and_tenant_status() {
+    let Some(db) = TestDb::new([bp_ent_relay::migrator(), bp_ent_push::migrator(), migrator()]).await else {
+        return;
+    };
+    let ctx = db.app_ctx();
+    let app = router_with_limits(ctx.clone(), 60);
+    let mtls_app = vm_mtls_router_with_rate(ctx.clone(), 60);
+
+    let ta = db.tenant("acme-policy-sync").await;
+    let admin = db.user(ta, Role::OrgAdmin).await;
+    let eng = db.user(ta, Role::Engineer).await;
+    let admin_s = session(&db, &admin).await;
+    let eng_s = session(&db, &eng).await;
+
+    // Role-scoped org skill (engineer only) + personal engineer skill.
+    let (st, _) = call(
+        &app,
+        Method::POST,
+        "/v1/skills",
+        &admin_s,
+        Some(json!({
+            "scope": "org",
+            "slug": "eng-only-skill",
+            "name": "Eng Only",
+            "description": "Engineer org skill",
+            "sourceKind": "inline",
+            "content": "# Eng Only",
+            "allowedRoles": ["engineer"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = call(
+        &app,
+        Method::POST,
+        "/v1/skills",
+        &eng_s,
+        Some(json!({
+            "scope": "user",
+            "slug": "eng-personal",
+            "name": "Eng Personal",
+            "description": "Personal skill",
+            "sourceKind": "inline",
+            "content": "# Personal"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let vm_id = Uuid::new_v4();
+    let serial = Uuid::new_v4().simple().to_string();
+    let spiffe_uri = format!("spiffe://backplane.enterprise/tenant/{}/vm/{vm_id}", ta.0);
+    sqlx::query(
+        "INSERT INTO boat_vms (id, tenant_id, name, assigned_user_id, state, started_at) \
+         VALUES ($1, $2, 'policy-vm', $3, 'running', now())",
+    )
+    .bind(vm_id)
+    .bind(ta.0)
+    .bind(eng.user_id.0)
+    .execute(db.admin_pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO boat_device_certs (serial_hex, tenant_id, vm_id, spiffe_uri, expires_at) \
+         VALUES ($1, $2, $3, $4, now() + interval '12 hours')",
+    )
+    .bind(&serial)
+    .bind(ta.0)
+    .bind(vm_id)
+    .bind(&spiffe_uri)
+    .execute(db.admin_pool())
+    .await
+    .unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    let ident = VerifiedBoatIdentity {
+        tenant_id: ta,
+        vm_id,
+        serial_hex: serial,
+        spiffe_uri,
+        not_before: now,
+        not_after: now + Duration::from_secs(3600),
+    };
+
+    // Baseline: Engineer with full seat gets both role-scoped org skill and personal skill.
+    let mut req = Request::builder().method(Method::POST).uri("/v1/relay/vm/config").body(Body::empty()).unwrap();
+    req.extensions_mut().insert(ident.clone());
+    let resp = mtls_app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["skills"].as_array().unwrap().len(), 2);
+
+    // Deny `AiLlmUse` via per-user override: Engineer's personal & role-scoped org skills drop out.
+    {
+        let mut overrides = bp_ent_core::user_policy::UserPermissionOverrides::default();
+        overrides.capabilities.insert(
+            bp_ent_core::user_policy::Capability::AiLlmUse,
+            bp_ent_core::user_policy::OverrideDecision::Deny,
+        );
+        let mut tx = ctx.db.tenant_tx(ta).await.unwrap();
+        bp_ent_core::user_policy::save_user_overrides(&mut tx, ta, eng.user_id, admin.user_id, &overrides)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let mut req = Request::builder().method(Method::POST).uri("/v1/relay/vm/config").body(Body::empty()).unwrap();
+    req.extensions_mut().insert(ident.clone());
+    let resp = mtls_app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["skills"].as_array().unwrap().len(), 0, "policy-denied user must not receive personal or role-scoped skills: {body}");
+
+    // Suspending the tenant immediately blocks mTLS hub config sync (403).
+    sqlx::query("UPDATE tenants SET status = 'suspended' WHERE id = $1")
+        .bind(ta.0)
+        .execute(db.admin_pool())
+        .await
+        .unwrap();
+
+    let mut req = Request::builder().method(Method::POST).uri("/v1/relay/vm/config").body(Body::empty()).unwrap();
+    req.extensions_mut().insert(ident);
+    let resp = mtls_app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     db.cleanup().await;
 }

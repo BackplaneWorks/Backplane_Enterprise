@@ -222,3 +222,85 @@ async fn a_pairing_exchange_ends_with_reassignment_restart_or_time() {
     }
     assert!(codes.contains(&StatusCode::TOO_MANY_REQUESTS) && codes[0] == StatusCode::OK, "{codes:?}");
 }
+
+#[tokio::test]
+async fn unassigned_vm_pairs_only_with_the_requesting_manager() {
+    let Some(db) = TestDb::new([bp_ent_relay::migrator(), bp_ent_push::migrator(), migrator()]).await else { return };
+    let app = router_with_limits(db.app_ctx(), 1000);
+    let mtls = vm_mtls_router_with_rate(db.app_ctx(), 1000);
+    let tenant = db.tenant("acme").await;
+    let admin = db.user(tenant, Role::OrgAdmin).await;
+    let other = db.user(tenant, Role::OrgAdmin).await;
+    let engineer = db.user(tenant, Role::Engineer).await;
+    let token = db.token(&admin, AuthKind::UserToken).await;
+    let other_token = db.token(&other, AuthKind::UserToken).await;
+    let engineer_token = db.token(&engineer, AuthKind::UserToken).await;
+    let (vm_id, cert) = vm(&db, tenant, None).await;
+    let path = format!("/v1/vms/{vm_id}/pairing");
+    let check_path = format!("{path}/check");
+
+    assert_eq!(user_call(&app, Method::POST, &path, &engineer_token, None).await.0, StatusCode::FORBIDDEN);
+    let (status, ask) = user_call(&app, Method::POST, &path, &token, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = ask["id"].as_str().unwrap();
+    let get = format!("{path}?id={id}");
+    assert_eq!(vm_call(&mtls, Some(&cert), json!({})).await.1, json!({"id":id, "want":"code"}));
+    assert_eq!(vm_call(&mtls, Some(&cert), json!({"id":id, "code":"ABCD1234"})).await.0, StatusCode::OK);
+    assert_eq!(user_call(&app, Method::GET, &get, &other_token, None).await.1["state"], "none");
+    assert_eq!(user_call(&app, Method::GET, &get, &token, None).await.1["code"], "ABCD1234");
+    let check = json!({"id":id, "check":"000123"});
+    assert_eq!(user_call(&app, Method::PUT, &check_path, &other_token, Some(check.clone())).await.0, StatusCode::CONFLICT);
+    assert_eq!(user_call(&app, Method::PUT, &check_path, &token, Some(check)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(vm_call(&mtls, Some(&cert), json!({})).await.1, json!({"id":id, "want":"approve", "check":"000123"}));
+    assert_eq!(vm_call(&mtls, Some(&cert), json!({"id":id, "approved":"000123"})).await.0, StatusCode::OK);
+    assert_eq!(user_call(&app, Method::GET, &get, &token, None).await.1["state"], "done");
+
+    // Assignment and release back to the pool must end the old exchange.
+    for owner in [Some(engineer.user_id.0), None] {
+        sqlx::query("UPDATE boat_vms SET assigned_user_id = $2 WHERE id = $1")
+            .bind(vm_id).bind(owner).execute(db.admin_pool()).await.unwrap();
+    }
+    assert_eq!(user_call(&app, Method::GET, &get, &token, None).await.1["state"], "none");
+
+    // The VM must recheck manager permissions even when no desktop is polling.
+    assert_eq!(user_call(&app, Method::POST, &path, &token, None).await.0, StatusCode::ACCEPTED);
+    sqlx::query("UPDATE users SET role = 'engineer' WHERE id = $1")
+        .bind(admin.user_id.0).execute(db.admin_pool()).await.unwrap();
+    assert_eq!(vm_call(&mtls, Some(&cert), json!({})).await, (StatusCode::OK, json!({})));
+}
+
+#[tokio::test]
+async fn vm_poll_rechecks_the_requesters_effective_access_before_approval() {
+    let Some(db) = TestDb::new([bp_ent_relay::migrator(), bp_ent_push::migrator(), migrator()]).await else { return };
+    let app = router_with_limits(db.app_ctx(), 1000);
+    let mtls = vm_mtls_router_with_rate(db.app_ctx(), 1000);
+    let tenant = db.tenant("access").await;
+    for change in ["deny", "seat", "suspend"] {
+        // A bot-only seat excludes VmManage, but the base policy permits VmUse.
+        let manager = change == "seat";
+        let owner = db.user(tenant, if manager { Role::OrgAdmin } else { Role::Engineer }).await;
+        let token = db.token(&owner, AuthKind::UserToken).await;
+        let (vm_id, cert) = vm(&db, tenant, (!manager).then_some(&owner)).await;
+        let path = format!("/v1/vms/{vm_id}/pairing");
+        let (status, ask) = user_call(&app, Method::POST, &path, &token, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = ask["id"].as_str().unwrap();
+        assert_eq!(vm_call(&mtls, Some(&cert), json!({"id":id,"code":"POLL1234"})).await.0, StatusCode::OK);
+        assert_eq!(user_call(&app, Method::GET, &format!("{path}?id={id}"), &token, None).await.1["code"], "POLL1234");
+        let check = json!({"id":id,"check":"123456"});
+        assert_eq!(user_call(&app, Method::PUT, &format!("{path}/check"), &token, Some(check)).await.0, StatusCode::NO_CONTENT);
+
+        match change {
+            "deny" => sqlx::query("INSERT INTO user_permission_overrides (tenant_id, user_id, overrides) VALUES ($1, $2, $3)")
+                .bind(tenant.0).bind(owner.user_id.0).bind(json!({"capabilities":{"compute.vm.use":"deny"}})),
+            "seat" => sqlx::query("UPDATE users SET seat_tier = 'bot_only' WHERE id = $1").bind(owner.user_id.0),
+            _ => sqlx::query("UPDATE tenants SET status = 'suspended' WHERE id = $1").bind(tenant.0),
+        }.execute(db.admin_pool()).await.unwrap();
+
+        assert_eq!(vm_call(&mtls, Some(&cert), json!({})).await, (StatusCode::OK, json!({})), "{change}");
+        sqlx::query("DELETE FROM user_permission_overrides WHERE user_id = $1").bind(owner.user_id.0).execute(db.admin_pool()).await.unwrap();
+        sqlx::query("UPDATE users SET seat_tier = 'enterprise_full' WHERE id = $1").bind(owner.user_id.0).execute(db.admin_pool()).await.unwrap();
+        sqlx::query("UPDATE tenants SET status = 'active' WHERE id = $1").bind(tenant.0).execute(db.admin_pool()).await.unwrap();
+        assert_eq!(user_call(&app, Method::GET, &format!("{path}?id={id}"), &token, None).await.1["state"], "none", "{change} must end the exchange");
+    }
+}
