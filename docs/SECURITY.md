@@ -203,7 +203,7 @@ See [§6](#6-encryption-at-rest-and-key-management) for the design.
 
 | Threat | Control | Status |
 |--------|---------|--------|
-| Vulnerable or yanked crate | `cargo deny check` (advisories, yanked) + `cargo audit`, on every push and daily (`.github/workflows/security.yml`) | R (workflow not yet run on GitHub) |
+| Vulnerable or yanked crate | `cargo deny check` (advisories, yanked) + `cargo audit`, on every pull request, on main and nightly (`infra/ci/jobs/rust-supply-chain.sh`) | R |
 | Copyleft or unknown-license dependency | `deny.toml` license allowlist | R |
 | Second TLS stack / system OpenSSL | `deny.toml` bans `openssl`, `native-tls`; everything uses rustls | R |
 | Dependency from an unknown registry or git URL | `deny.toml` `[sources]` | R |
@@ -421,7 +421,7 @@ What the software provides, where the evidence is, and what the operator still h
 | CC6.6 | Protection against threats from outside the boundary | TLS 1.3 edge; WAF rate rule; no public DB/VM ports; mTLS for VMs; CSRF, CSP, HSTS | Terraform, `nginx.conf`, tests | Pen test; WAF tuning |
 | CC6.7 | Data in transit and movement | TLS everywhere; `rds.force_ssl`; `SafeHttp` for outbound; `no-store` on tenant data | Terraform, `safehttp.rs` | DLP for exports if required |
 | CC6.8 | Prevention of malicious software | Uploaded documents never rendered; mail reduced to text; attachments not executed | `orders/routes.rs`, `mail/sanitize.rs` | Malware scan of stored documents if required |
-| CC7.1 | Vulnerability detection | `cargo deny`, `cargo audit`, `npm audit`, trivy, gitleaks, daily schedule | `.github/workflows/security.yml` | Triage SLA; patch records |
+| CC7.1 | Vulnerability detection | `cargo deny`, `cargo audit`, `npm audit`, trivy, gitleaks, nightly run | `infra/ci/` | Triage SLA; patch records |
 | CC7.2 | Monitoring for anomalies | Structured JSON logs with request ids; audit log; CloudWatch | Logs | Alerting rules; SIEM; on-call |
 | CC7.3–7.5 | Incident evaluation, response, recovery | Tamper-evident audit trail; token and certificate revocation; crypto-shred; key rotation runbook | §6, §7 | Incident response plan; tabletop exercises; breach notification process |
 | CC8.1 | Change management | Migrations fail if a table is not isolated; isolation suite in CI; lockfile builds; SBOM per build | `db::verify_isolation`, CI | Branch protection, required reviews, deploy approvals |

@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Checks for this repository, run on our own machines instead of hosted runners.
+
+Each job in JOBS runs infra/ci/jobs/<job>.sh in a fresh Boat VM that has a finite
+lifetime and none of our stored credentials. The result is a commit status named
+ci/<job>, so a pull request shows it. Logs and artifacts stay on this machine.
+
+  ci.py try [REF]       test a local commit, pushed or not; reports nothing to GitHub
+  ci.py run SHA         test a pushed commit and report commit statuses
+  ci.py serve           watch main and open pull requests, and run main every night
+
+A commit is tested as it would be after merging into main. A pull request from a
+fork is never run by `serve`: read it first, then use `run`.
+"""
+import argparse, concurrent.futures as cf, datetime as dt, fcntl, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+
+REPO = os.environ.get("BPE_CI_REPO", "BackplaneWorks/Backplane_Enterprise")
+BOAT = os.environ.get("BPE_CI_BOAT") or shutil.which("boat") or str(Path.home() / ".ascii/bin/boat")
+STATE = Path(os.environ.get("BPE_CI_STATE") or Path.home() / ".local/state/bpe-ci")
+MIRROR = STATE / "repo.git"
+NIGHTLY = dt.time(5, 17)  # local time; daily, so new advisories surface without a push
+KEEP_DAYS = 90
+STALE_PENDING = 3 * 3600
+
+# job: (machine size, most seconds the script may take). The VM outlives that by TTL_MARGIN at most.
+JOBS = {
+    "rust-supply-chain": ("default", 1200),
+    "rust-tests": ("xlarge", 3600),
+    "web": ("default", 1800),
+    "sbom": ("default", 1200),
+    "iac-and-secrets": ("small", 900),
+    "vm-image": ("small", 900),
+}
+TTL_MARGIN = 900
+
+
+class Infra(Exception):
+    """The machine failed, not the check."""
+
+
+def sh(*cmd, cwd=None, timeout=300, ok=True):
+    p = subprocess.run([str(c) for c in cmd], cwd=cwd, timeout=timeout, text=True, capture_output=True)
+    if ok and p.returncode:
+        raise RuntimeError(f"{' '.join(map(str, cmd[:4]))}: exit {p.returncode}: {(p.stderr or p.stdout).strip()[-600:]}")
+    return p
+
+
+def boat(*args, timeout=300):
+    try:
+        return sh(BOAT, *args, timeout=timeout).stdout
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        raise Infra(str(e)) from e
+
+
+def say(text):
+    print(f"{dt.datetime.now():%H:%M:%S} {text}", flush=True)
+
+
+def fetch():
+    STATE.mkdir(parents=True, exist_ok=True)
+    if not MIRROR.exists():
+        sh("git", "init", "-q", "--bare", MIRROR)
+        sh("git", "remote", "add", "origin", f"https://github.com/{REPO}.git", cwd=MIRROR)
+    sh("git", "fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/pull/*/head:refs/pull/*", cwd=MIRROR, timeout=900)
+
+
+def merged_tree(repo, sha):
+    """The tree of `sha` merged into main, and main's commit. Tree None: it conflicts."""
+    main = sh("git", "rev-parse", "refs/remotes/origin/main", cwd=repo).stdout.strip()
+    p = sh("git", "merge-tree", "--write-tree", "--no-messages", main, sha, cwd=repo, ok=False)
+    if p.returncode > 1:
+        raise RuntimeError(f"git merge-tree: {p.stderr.strip()[-400:]}")
+    return (p.stdout.split()[0] if p.returncode == 0 else None), main
+
+
+def status(sha, job, state, text, report):
+    say(f"{sha[:10]} {job}: {state}: {text}")
+    if report:
+        for attempt in range(4):
+            p = sh("gh", "api", "-X", "POST", f"repos/{REPO}/statuses/{sha}", "-f", f"state={state}",
+                   "-f", f"context=ci/{job}", "-f", f"description={text[:139]}", ok=False)
+            if p.returncode == 0:
+                return
+            time.sleep(5 * (attempt + 1))
+        raise RuntimeError(f"could not set the status ci/{job} on {sha}: {p.stderr.strip()[-300:]}")
+
+
+def lines(stream):
+    """Text lines of `boat exec`, which wraps its output in JSON frames when it is piped."""
+    rest = ""
+    for raw in stream:
+        try:
+            frame = json.loads(raw)
+            rest += frame.get("data") or "" if isinstance(frame, dict) else raw
+        except ValueError:
+            rest += raw
+        *whole, rest = rest.split("\n")
+        yield from whole
+    if rest:
+        yield rest
+
+
+def on_machine(job, src, sha, steps, log, out):
+    """Run the job in a new VM. Returns (exit code, name of the last step).
+
+    `steps` are the names in the job's script: the step goes into a public status, and
+    anything else the job prints must not."""
+    size, limit = JOBS[job]
+    box = None
+    created = boat("new", "--json", "--no-update", "--no-env", "--no-snapshots", "--type", size, "--ttl", limit + TTL_MARGIN,
+                   "--name", f"bpe-ci-{job}-{sha[:8]}", "--label", "purpose=bpe-ci", timeout=600)
+    try:
+        for line in created.splitlines():
+            box = json.loads(line).get("id") or box
+        if not box:
+            raise Infra("no machine id")
+        boat("files", "--no-update", "put", box, src, "/home/user/src.tgz", timeout=600)
+        cmd = f"mkdir /home/user/src && cd /home/user/src && tar -xzf ../src.tgz && CI_OUT=/home/user/ci-out timeout {limit} bash infra/ci/jobs/{job}.sh 2>&1; echo \"::exit $?\""
+        code, step = None, "setup"
+        with open(log, "w") as f:
+            p = subprocess.Popen([BOAT, "exec", "--no-update", "--timeout", "0", box, "--", "bash", "-c", cmd],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            killer = threading.Timer(limit + 300, p.kill)
+            killer.start()
+            for line in lines(p.stdout):
+                f.write(line + "\n")
+                f.flush()
+                if line.startswith("::step ") and line[7:] in steps:
+                    step = line[7:]
+                elif m := re.fullmatch(r"::exit (\d+)", line):
+                    code = int(m[1])
+            p.wait()
+            killer.cancel()
+        if code is None or p.returncode:
+            raise Infra("the connection to the machine ended before the job did")
+        boat("exec", "--no-update", "--timeout", "300", box, "--", "bash", "-c", "mkdir -p /home/user/ci-out && tar -czf /home/user/ci-out.tgz -C /home/user/ci-out .", timeout=400)
+        boat("files", "--no-update", "get", box, "/home/user/ci-out.tgz", out, timeout=600)
+        return code, step
+    finally:
+        if box:
+            p = sh(BOAT, "delete", "--no-update", "--yes", box, ok=False)
+            if p.returncode:
+                say(f"could not delete {box}; its lifetime ends it: {p.stderr.strip()[-200:]}")
+
+
+def run_job(job, src, sha, base, steps, folder, report):
+    started = time.time()
+    status(sha, job, "pending", f"running on main {base[:8]}", report)
+    log, out = folder / f"{job}.log", folder / f"{job}.tgz"
+    for attempt in (1, 2):
+        try:
+            code, step = on_machine(job, src, sha, steps, log, out)
+            break
+        except Infra as e:
+            say(f"{sha[:10]} {job}: machine trouble, attempt {attempt}: {e}")
+    else:
+        status(sha, job, "error", f"the machine failed twice; the check did not finish (on main {base[:8]})", report)
+        return False
+    took = f"{(time.time() - started) / 60:.1f} min, on main {base[:8]}"
+    if code:
+        why = "timed out in" if code == 124 else "failed at"
+        status(sha, job, "failure", f"{why}: {step} ({took})", report)
+    else:
+        status(sha, job, "success", f"passed ({took})", report)
+    return code == 0
+
+
+def run(repo, sha, jobs, report):
+    """Run the jobs on one commit. True: all passed. None: another run holds this commit."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / f"{sha}.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say(f"{sha[:10]} is already being tested")
+            return None
+        tree, base = merged_tree(repo, sha)
+        if not tree:
+            for job in jobs:
+                status(sha, job, "failure", f"conflicts with main {base[:8]}", report)
+            return False
+        folder = STATE / "runs" / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{sha[:10]}"
+        folder.mkdir(parents=True)
+        with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+            src = Path(tmp) / "src.tgz"
+            sh("git", "archive", "-o", src, tree, cwd=repo)
+            steps = {j: set(re.findall(r"^step ([a-z0-9 -]{1,60})$", sh("git", "show", f"{tree}:infra/ci/jobs/{j}.sh", cwd=repo, ok=False).stdout, re.M)) for j in jobs}
+            with cf.ThreadPoolExecutor(len(jobs)) as pool:
+                results = list(pool.map(lambda j: run_job(j, src, sha, base, steps[j], folder, report), jobs))
+        say(f"{sha[:10]}: {sum(results)}/{len(jobs)} passed; logs in {folder}")
+        return all(results)
+
+
+def unfinished(sha, main):
+    """Jobs without a result for this commit merged into the current main."""
+    have = {s["context"]: s for s in json.loads(sh("gh", "api", f"repos/{REPO}/commits/{sha}/status?per_page=100").stdout)["statuses"]}
+    def open_(job):
+        s = have.get(f"ci/{job}")
+        if not s:
+            return True
+        age = time.time() - dt.datetime.fromisoformat(s["updated_at"].replace("Z", "+00:00")).timestamp()
+        if s["state"] == "pending":
+            return age > STALE_PENDING
+        return sha != main and f"on main {main[:8]}" not in (s["description"] or "") and f"with main {main[:8]}" not in (s["description"] or "")
+    return [j for j in JOBS if open_(j)]
+
+
+def notify(text):
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-u", "critical", "Backplane Enterprise checks", text], check=False)
+
+
+def serve(every):
+    busy, nightly_file = {}, STATE / "nightly"
+    def go(sha, jobs, nightly=False):
+        try:
+            if run(MIRROR, sha, jobs, True) is False and nightly:
+                notify(f"The nightly run failed on main {sha[:8]}.")
+        except Exception as e:
+            say(f"{sha[:10]}: {e}")
+            if nightly:
+                notify(f"The nightly run did not finish: {e}"[:200])
+    def start(sha, jobs, nightly=False):
+        if jobs and not (sha in busy and busy[sha].is_alive()):
+            busy[sha] = threading.Thread(target=go, args=(sha, jobs, nightly), daemon=True)
+            busy[sha].start()
+            return True
+        return False
+    while True:
+        try:
+            fetch()
+            main = sh("git", "rev-parse", "refs/remotes/origin/main", cwd=MIRROR).stdout.strip()
+            now = dt.datetime.now()
+            last = nightly_file.read_text().strip() if nightly_file.exists() else ""
+            if now.time() >= NIGHTLY and last != str(now.date()) and start(main, list(JOBS), True):
+                nightly_file.write_text(str(now.date()))
+            heads = {main}
+            for pr in json.loads(sh("gh", "api", f"repos/{REPO}/pulls?state=open&per_page=100").stdout):
+                if (pr["head"]["repo"] or {}).get("full_name") == REPO:
+                    heads.add(pr["head"]["sha"])
+            for sha in heads:
+                if not (sha in busy and busy[sha].is_alive()):
+                    start(sha, unfinished(sha, main))
+            for old in (STATE / "runs").glob("*"):
+                if time.time() - old.stat().st_mtime > KEEP_DAYS * 86400:
+                    shutil.rmtree(old, ignore_errors=True)
+        except Exception as e:  # keep watching through a network fault
+            say(f"watch: {e}")
+        time.sleep(every)
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = a.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("try"); t.add_argument("ref", nargs="?", default="HEAD")
+    r = sub.add_parser("run"); r.add_argument("sha")
+    for p in (t, r):
+        p.add_argument("--job", action="append", choices=list(JOBS), help="only this job; repeat for more")
+    s = sub.add_parser("serve"); s.add_argument("--every", type=int, default=60)
+    o = a.parse_args()
+    if o.cmd == "serve":
+        STATE.mkdir(parents=True, exist_ok=True)
+        serve(o.every)
+    local = o.cmd == "try"
+    repo = Path(sh("git", "rev-parse", "--show-toplevel").stdout.strip()) if local else MIRROR
+    sh("git", "fetch", "-q", "origin", "main", cwd=repo) if local else fetch()
+    sha = sh("git", "rev-parse", "--verify", f"{o.ref if local else o.sha}^{{commit}}", cwd=repo).stdout.strip()
+    sys.exit(0 if run(repo, sha, o.job or list(JOBS), not local) else 1)
+
+
+if __name__ == "__main__":
+    main()
