@@ -22,10 +22,11 @@ const SECTIONS: Array<{ id: WorkspaceSection; label: string }> = [
   { id: 'account', label: 'Account' },
 ];
 
-/** `#/workspace/vault` -> `vault`. */
+/** `#/workspace/vault` -> `vault`. Legacy `#/admin/vms` -> `machines`. */
 function sectionFromHash(): WorkspaceSection | null {
   if (typeof window === 'undefined') return null;
   const [tab, raw] = window.location.hash.replace(/^#\/?/, '').split('/');
+  if (tab === 'admin' && raw === 'vms') return 'machines';
   if (tab !== 'workspace') return null;
   // Access tokens used to be a tab of their own; they are part of Account now.
   if (raw === 'access') return 'account';

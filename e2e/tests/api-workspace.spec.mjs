@@ -327,6 +327,25 @@ test.describe('Workspace API E2E: Settings Sync, Secrets Vault & Shared Org Bots
     expect(listed).toBeTruthy();
     expect(listed.instructions).toBeUndefined();
 
+    // GET single bot returns full instructions; PATCH bumps revision
+    const gotBot = await apiFetch(`/v1/bots/${botId}`, { sessionCookie: sess });
+    expect(gotBot.status).toBe(200);
+    expect(gotBot.json.instructions).toContain('differential pair');
+
+    const patchedBot = await apiFetch(`/v1/bots/${botId}`, {
+      sessionCookie: sess,
+      method: 'PATCH',
+      body: { description: 'Checks DRC, skew, and decoupling' },
+    });
+    expect(patchedBot.status).toBe(200);
+    expect(patchedBot.json.revision).toBeGreaterThan(bot.json.revision);
+    expect(patchedBot.json.description).toBe('Checks DRC, skew, and decoupling');
+
+    // Bot grants endpoint returns a list (empty for a fresh bot)
+    const grants = await apiFetch(`/v1/bots/${botId}/grants`, { sessionCookie: sess });
+    expect(grants.status).toBe(200);
+    expect(Array.isArray(grants.json)).toBe(true);
+
     const dis = await apiFetch(`/v1/bots/${botId}/disable`, { sessionCookie: sess, method: 'POST' });
     expect(dis.status).toBe(200);
     expect(dis.json.status).toBe('disabled');
@@ -350,7 +369,126 @@ test.describe('Workspace API E2E: Settings Sync, Secrets Vault & Shared Org Bots
     expect(mcpBot.status).toBe(201);
     expect(['pending_approval', 'active']).toContain(mcpBot.json.status);
 
-    await apiFetch(`/v1/bots/${botId}`, { sessionCookie: sess, method: 'DELETE' });
+    const delBot = await apiFetch(`/v1/bots/${botId}`, { sessionCookie: sess, method: 'DELETE' });
+    expect([200, 204]).toContain(delBot.status);
+    const goneBot = await apiFetch(`/v1/bots/${botId}`, { sessionCookie: sess });
+    expect(goneBot.status).toBe(404);
+
     await apiFetch(`/v1/bots/${mcpBot.json.id}`, { sessionCookie: sess, method: 'DELETE' });
+  });
+
+  test('Remote Workspaces / Cloud Hubs API lifecycle: create, duplicate-name 409, alwaysOn, vault credential handoff, delete', async () => {
+    const auth = liveAuthOpts();
+    test.skip(!auth, 'Set BP_ADMIN_TOKEN or BP_SESSION_COOKIE');
+
+    const me = await apiFetch('/v1/me', auth);
+    expect(me.status).toBe(200);
+
+    const suffix = Date.now().toString().slice(-6);
+    const hubName = `qa-hub-${suffix}`;
+    let vmId = null;
+    let secretId = null;
+
+    try {
+      const created = await apiFetch('/v1/vms', {
+        ...auth,
+        method: 'POST',
+        body: { name: hubName, assignedUserId: me.json.userId, alwaysOn: false },
+      });
+      // Billing gate may refuse VM creation in unlicensed/zero-minute setups; skip cleanly if 402.
+      test.skip(created.status === 402, 'Tenant billing/minute cap does not allow Cloud Hub creation');
+      expect([200, 201]).toContain(created.status);
+      vmId = created.json.id;
+      expect(created.json.name).toBe(hubName);
+      expect(created.json.tunnelState).toBe('stopped');
+      expect(created.json.alwaysOn).toBe(false);
+
+      // Duplicate name for the same owner is rejected with 409 Conflict
+      const dup = await apiFetch('/v1/vms', {
+        ...auth,
+        method: 'POST',
+        body: { name: hubName, assignedUserId: me.json.userId },
+      });
+      expect(dup.status).toBe(409);
+
+      // GET /v1/vms and GET /v1/vms/{id}
+      const list = await apiFetch('/v1/vms', auth);
+      expect(list.status).toBe(200);
+      expect(list.json.some((v) => v.id === vmId)).toBe(true);
+
+      const getOne = await apiFetch(`/v1/vms/${vmId}`, auth);
+      expect(getOne.status).toBe(200);
+      expect(getOne.json.id).toBe(vmId);
+
+      // Toggle alwaysOn via PATCH /v1/vms/{id}
+      const patchOn = await apiFetch(`/v1/vms/${vmId}`, {
+        ...auth,
+        method: 'PATCH',
+        body: { alwaysOn: true },
+      });
+      expect(patchOn.status).toBe(200);
+      expect(patchOn.json.alwaysOn).toBe(true);
+
+      const patchOff = await apiFetch(`/v1/vms/${vmId}`, {
+        ...auth,
+        method: 'PATCH',
+        body: { alwaysOn: false },
+      });
+      expect(patchOff.status).toBe(200);
+      expect(patchOff.json.alwaysOn).toBe(false);
+
+      // Vault credential handoff to Cloud Hub (never leaks plaintext)
+      const secName = `qa_hub_cred_${suffix}`;
+      const secVal = `bp-hub-secret-${suffix}-xyz`;
+      const sec = await apiFetch('/v1/vault/secrets', {
+        ...auth,
+        method: 'POST',
+        body: { scope: 'user', name: secName, value: secVal, description: 'QA hub handoff test' },
+      });
+      expect(sec.status).toBe(201);
+      secretId = sec.json.id;
+
+      const grant = await apiFetch(`/v1/vms/${vmId}/secrets/${secretId}`, {
+        ...auth,
+        method: 'PUT',
+      });
+      expect([200, 201, 204]).toContain(grant.status);
+
+      const creds = await apiFetch(`/v1/vms/${vmId}/secrets`, auth);
+      expect(creds.status).toBe(200);
+      expect(JSON.stringify(creds.json)).not.toContain(secVal);
+      const entry = creds.json.find((c) => c.secretId === secretId);
+      expect(entry).toBeTruthy();
+      expect(entry.status).toBe('pending');
+      expect(entry.envName).toBeTruthy();
+
+      const revoke = await apiFetch(`/v1/vms/${vmId}/secrets/${secretId}`, {
+        ...auth,
+        method: 'DELETE',
+      });
+      expect([200, 204]).toContain(revoke.status);
+
+      const credsAfter = await apiFetch(`/v1/vms/${vmId}/secrets`, auth);
+      expect(credsAfter.status).toBe(200);
+      expect(credsAfter.json.some((c) => c.secretId === secretId)).toBe(false);
+
+      // Delete Cloud Hub -> returns { deleted: true, id } and removes it from active list
+      const del = await apiFetch(`/v1/vms/${vmId}`, { ...auth, method: 'DELETE' });
+      expect(del.status).toBe(200);
+      expect(del.json.deleted).toBe(true);
+      expect(del.json.id).toBe(vmId);
+      vmId = null;
+
+      const listAfter = await apiFetch('/v1/vms', auth);
+      expect(listAfter.status).toBe(200);
+      expect(listAfter.json.some((v) => v.id === created.json.id)).toBe(false);
+    } finally {
+      if (vmId) {
+        await apiFetch(`/v1/vms/${vmId}`, { ...auth, method: 'DELETE' }).catch(() => {});
+      }
+      if (secretId) {
+        await apiFetch(`/v1/vault/secrets/${secretId}`, { ...auth, method: 'DELETE' }).catch(() => {});
+      }
+    }
   });
 });

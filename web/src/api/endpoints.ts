@@ -242,6 +242,9 @@ export const api = {
     apiRequest<{ deleted: boolean; id: string }>(`/v1/vms/${encodeURIComponent(vmId)}`, { method: 'DELETE' }),
   unlinkDesktopHub: (vmId: string) =>
     apiRequest<{ unlinked: boolean }>(`/v1/machines/desktop/${encodeURIComponent(vmId)}/unlink`, { method: 'POST' }),
+  /** Undo an admin's unlink: lets that person link desktop hubs again. */
+  allowDesktopHubs: (userId: string) =>
+    apiRequest<{ allowed: boolean; userId: string }>('/v1/machines/desktop/allow', { method: 'POST', body: { userId } }),
 
   // Admin Governance, Audit, KMS & Stripe Billing
   listUsers: () => apiRequest<OrgUser[]>('/v1/admin/users'),

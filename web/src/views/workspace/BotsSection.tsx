@@ -37,6 +37,33 @@ const splitList = (raw: string) =>
     .map((s) => s.trim())
     .filter(Boolean);
 
+const MAX_MCP_SERVERS = 8;
+const MAX_SECRET_NAMES = 16;
+
+function validateMcpUrls(urls: string[]): string | null {
+  if (urls.length > MAX_MCP_SERVERS) {
+    return `At most ${MAX_MCP_SERVERS} external MCP servers are allowed.`;
+  }
+  for (const raw of urls) {
+    let u: URL;
+    try {
+      u = new URL(raw);
+    } catch {
+      return 'External MCP servers must be valid https:// URLs.';
+    }
+    if (u.protocol !== 'https:' || !u.hostname || u.username || u.password || u.hash) {
+      return 'External MCP servers must be https:// URLs without credentials or fragments.';
+    }
+    if (u.search) {
+      return 'External MCP server URLs cannot include a query string; store keys in the vault.';
+    }
+    if (u.toString().length > 300) {
+      return 'External MCP server URL is too long (max 300 characters).';
+    }
+  }
+  return null;
+}
+
 function botState(bot: OrgBot): { tone: Tone; label: string } {
   if (bot.policyBlocked) return { tone: 'bad', label: 'blocked by policy' };
   if (bot.status === 'pending_approval') return { tone: 'warn', label: 'awaiting approval' };
@@ -57,6 +84,7 @@ export const BotsSection: React.FC = () => {
   const { principal, llmPolicy, notify, recordAudit, navigate } = useSession();
   const ws = useWorkspaceApi();
   const canManage = hasPermission(principal, 'BotsManage');
+  const canOperate = hasPermission(principal, 'BotsOperate');
   const canGrant = hasPermission(principal, 'BotsGrant');
   const seesApprovals = hasPermission(principal, 'AdminManage');
 
@@ -74,7 +102,13 @@ export const BotsSection: React.FC = () => {
   const [secretNames, setSecretNames] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [busyBot, setBusyBot] = useState<string | null>(null);
+  const [loadingEdit, setLoadingEdit] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
+  const [detailsOpen, setDetailsOpen] = useState<string | null>(null);
+  const [detailsByBot, setDetailsByBot] = useState<Record<string, OrgBot>>({});
+  const [detailsLoading, setDetailsLoading] = useState<string | null>(null);
+  const [detailsError, setDetailsError] = useState<Record<string, string | null>>({});
   const [grantsOpen, setGrantsOpen] = useState<string | null>(null);
   const [grantsByBot, setGrantsByBot] = useState<Record<string, BotGrant[]>>({});
   const [grantsLoading, setGrantsLoading] = useState<string | null>(null);
@@ -82,6 +116,28 @@ export const BotsSection: React.FC = () => {
   const [confirmingGrant, setConfirmingGrant] = useState<string | null>(null);
   const [revokingGrant, setRevokingGrant] = useState<string | null>(null);
   const [revokedJustNow, setRevokedJustNow] = useState<Record<string, boolean>>({});
+
+  const loadDetails = async (botId: string) => {
+    setDetailsLoading(botId);
+    setDetailsError((prev) => ({ ...prev, [botId]: null }));
+    try {
+      const full = await ws.getBot(botId);
+      setDetailsByBot((prev) => ({ ...prev, [botId]: full }));
+    } catch (err) {
+      setDetailsError((prev) => ({ ...prev, [botId]: errText(err, 'Could not load bot details') }));
+    } finally {
+      setDetailsLoading((cur) => (cur === botId ? null : cur));
+    }
+  };
+
+  const toggleDetails = (botId: string) => {
+    if (detailsOpen === botId) {
+      setDetailsOpen(null);
+      return;
+    }
+    setDetailsOpen(botId);
+    void loadDetails(botId);
+  };
 
   const loadGrants = async (botId: string) => {
     setGrantsLoading(botId);
@@ -137,10 +193,13 @@ export const BotsSection: React.FC = () => {
   };
 
   const openEdit = async (bot: OrgBot) => {
+    if (loadingEdit) return;
     setFormError(null);
+    setLoadingEdit(bot.id);
     try {
       // The list carries no instructions; the single read does.
       const full = await ws.getBot(bot.id);
+      setDetailsByBot((prev) => ({ ...prev, [bot.id]: full }));
       setDraft({
         handle: full.handle,
         name: full.name,
@@ -158,31 +217,58 @@ export const BotsSection: React.FC = () => {
       setEditing(bot.id);
     } catch (err) {
       notify('error', errText(err, 'Could not open the bot'));
+    } finally {
+      setLoadingEdit((cur) => (cur === bot.id ? null : cur));
     }
   };
 
-  const replace = (bot: OrgBot) =>
+  const replace = (bot: OrgBot) => {
+    if (bot.instructions !== undefined) {
+      setDetailsByBot((prev) => ({ ...prev, [bot.id]: bot }));
+    }
     bots.setData((prev) => {
       const rest = (prev ?? []).filter((b) => b.id !== bot.id);
       const { instructions: _instructions, ...row } = bot;
       return [...rest, row].sort((a, b) => a.name.localeCompare(b.name));
     });
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     const handle = draft.handle.trim();
+    const name = draft.name.trim();
+    const model = draft.model.trim();
+    const mcpServers = splitList(servers);
+    const secrets = splitList(secretNames);
+    if (!name) {
+      setFormError('Name is required.');
+      return;
+    }
     if (editing === 'new' && !HANDLE_RE.test(handle)) {
       setFormError('A handle is 2–32 lowercase letters, digits and “-”.');
+      return;
+    }
+    if (!model || /\s/.test(model)) {
+      setFormError('Model must be a single model ID without spaces.');
+      return;
+    }
+    const mcpErr = validateMcpUrls(mcpServers);
+    if (mcpErr) {
+      setFormError(mcpErr);
+      return;
+    }
+    if (secrets.length > MAX_SECRET_NAMES) {
+      setFormError(`At most ${MAX_SECRET_NAMES} vault secrets are allowed.`);
       return;
     }
     const body: BotDraft = {
       ...draft,
       handle,
-      name: draft.name.trim(),
+      name,
       description: draft.description.trim(),
-      model: draft.model.trim(),
-      mcpServers: splitList(servers),
-      secretNames: splitList(secretNames),
+      model,
+      mcpServers,
+      secretNames: secrets,
     };
     setBusy(true);
     setFormError(null);
@@ -211,6 +297,7 @@ export const BotsSection: React.FC = () => {
   };
 
   const handleToggle = async (bot: OrgBot) => {
+    setBusyBot(bot.id);
     try {
       const updated = bot.status === 'disabled' ? await ws.activateBot(bot.id) : await ws.disableBot(bot.id);
       replace(updated);
@@ -218,11 +305,14 @@ export const BotsSection: React.FC = () => {
       notify('success', `${bot.name} is ${updated.status === 'active' ? 'active' : updated.status.replace('_', ' ')}.`);
     } catch (err) {
       notify('error', errText(err, 'Could not change the bot'));
+    } finally {
+      setBusyBot((cur) => (cur === bot.id ? null : cur));
     }
   };
 
   /** An approval may have been given since: ask the server to pick it up. */
   const handleCheckApproval = async (bot: OrgBot) => {
+    setBusyBot(bot.id);
     try {
       const updated = await ws.activateBot(bot.id);
       replace(updated);
@@ -234,19 +324,26 @@ export const BotsSection: React.FC = () => {
       );
     } catch (err) {
       notify('error', errText(err, 'Could not check the approval'));
+    } finally {
+      setBusyBot((cur) => (cur === bot.id ? null : cur));
     }
   };
 
   const handleDelete = async (bot: OrgBot) => {
+    setBusyBot(bot.id);
     try {
       await ws.deleteBot(bot.id);
       bots.setData((prev) => (prev ?? []).filter((b) => b.id !== bot.id));
+      setEditing((cur) => (cur === bot.id ? null : cur));
+      setGrantsOpen((cur) => (cur === bot.id ? null : cur));
+      setDetailsOpen((cur) => (cur === bot.id ? null : cur));
       recordAudit('bot.deleted', bot.handle);
       notify('success', `${bot.name} removed.`);
     } catch (err) {
       notify('error', errText(err, 'Could not remove the bot'));
     } finally {
       setConfirming(null);
+      setBusyBot((cur) => (cur === bot.id ? null : cur));
     }
   };
 
@@ -436,9 +533,10 @@ export const BotsSection: React.FC = () => {
 
       {bots.error ? (
         <LoadError text={bots.error} onRetry={() => void bots.reload()} />
+      ) : bots.loading && list.length === 0 ? (
+        editing === null && <div className="panel-body dim sm">Loading shared bots…</div>
       ) : list.length === 0 ? (
-        editing === null &&
-        !bots.loading && (
+        editing === null && (
           <Empty
             title={canManage ? 'No shared bots yet' : 'No bots are shared with you'}
             icon="bridge"
@@ -472,7 +570,11 @@ export const BotsSection: React.FC = () => {
             <tbody>
               {list.map((bot) => {
                 const state = botState(bot);
-                const showingGrants = grantsOpen === bot.id;
+                const canManageBot = canManage && bot.canManage !== false;
+                const rowBusy = busyBot === bot.id;
+                const showingDetails = detailsOpen === bot.id;
+                const detailBot = detailsByBot[bot.id];
+                const showingGrants = canOperate && grantsOpen === bot.id;
                 const botGrants = grantsByBot[bot.id];
                 const activeGrantCount = botGrants?.filter((g) => grantStatus(g) === 'active').length;
                 return (
@@ -499,7 +601,14 @@ export const BotsSection: React.FC = () => {
                               {bot.mcpServers.length} MCP server{bot.mcpServers.length === 1 ? '' : 's'}
                             </Tag>
                           )}
-                          {bot.tools.length === 0 && bot.mcpServers.length === 0 && <span className="faint">—</span>}
+                          {bot.secretNames.length > 0 && (
+                            <Tag>
+                              {bot.secretNames.length} secret{bot.secretNames.length === 1 ? '' : 's'}
+                            </Tag>
+                          )}
+                          {bot.tools.length === 0 && bot.mcpServers.length === 0 && bot.secretNames.length === 0 && (
+                            <span className="faint">—</span>
+                          )}
                         </span>
                       </td>
                       <td>
@@ -522,12 +631,17 @@ export const BotsSection: React.FC = () => {
                         </div>
                       </td>
                       <td className="shrink">
-                        {canManage && confirming === bot.id ? (
+                        {canManageBot && confirming === bot.id ? (
                           <div className="row tight nowrap">
-                            <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleDelete(bot)}>
-                              Remove for everyone
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              disabled={rowBusy}
+                              onClick={() => void handleDelete(bot)}
+                            >
+                              {rowBusy ? 'Removing…' : 'Remove for everyone'}
                             </button>
-                            <button type="button" className="btn btn-sm" onClick={() => setConfirming(null)}>
+                            <button type="button" className="btn btn-sm" disabled={rowBusy} onClick={() => setConfirming(null)}>
                               Cancel
                             </button>
                           </div>
@@ -535,27 +649,57 @@ export const BotsSection: React.FC = () => {
                           <div className="row tight nowrap">
                             <button
                               type="button"
-                              className={showingGrants ? 'btn btn-primary btn-sm' : 'btn btn-sm'}
-                              aria-expanded={showingGrants}
-                              onClick={() => toggleGrants(bot.id)}
+                              className={showingDetails ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'}
+                              aria-expanded={showingDetails}
+                              onClick={() => toggleDetails(bot.id)}
                             >
-                              Grants{activeGrantCount !== undefined ? ` (${activeGrantCount})` : ''}
+                              Details
                             </button>
-                            {canManage && (
+                            {canOperate && (
+                              <button
+                                type="button"
+                                className={showingGrants ? 'btn btn-primary btn-sm' : 'btn btn-sm'}
+                                aria-expanded={showingGrants}
+                                onClick={() => toggleGrants(bot.id)}
+                              >
+                                Grants{activeGrantCount !== undefined ? ` (${activeGrantCount})` : ''}
+                              </button>
+                            )}
+                            {canManageBot && (
                               <>
-                                <button type="button" className="btn btn-sm" onClick={() => void openEdit(bot)}>
-                                  Edit
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  disabled={rowBusy || loadingEdit === bot.id}
+                                  onClick={() => void openEdit(bot)}
+                                >
+                                  {loadingEdit === bot.id ? 'Opening…' : 'Edit'}
                                 </button>
                                 {bot.status === 'pending_approval' ? (
-                                  <button type="button" className="btn btn-sm" onClick={() => void handleCheckApproval(bot)}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    disabled={rowBusy}
+                                    onClick={() => void handleCheckApproval(bot)}
+                                  >
                                     Check approval
                                   </button>
                                 ) : (
-                                  <button type="button" className="btn btn-sm" onClick={() => void handleToggle(bot)}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    disabled={rowBusy}
+                                    onClick={() => void handleToggle(bot)}
+                                  >
                                     {bot.status === 'disabled' ? 'Activate' : 'Disable'}
                                   </button>
                                 )}
-                                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirming(bot.id)}>
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  disabled={rowBusy}
+                                  onClick={() => setConfirming(bot.id)}
+                                >
                                   Remove
                                 </button>
                               </>
@@ -564,6 +708,54 @@ export const BotsSection: React.FC = () => {
                         )}
                       </td>
                     </tr>
+                    {showingDetails && (
+                      <tr className="ws-detail">
+                        <td colSpan={6}>
+                          <div className="stack sm-gap">
+                            <div className="between">
+                              <strong className="sm">Configuration for {bot.name}</strong>
+                              <span className="dim sm mono">
+                                {bot.updatedBy ? `Updated by ${bot.updatedBy} · ` : ''}rev {bot.revision}
+                              </span>
+                            </div>
+                            {detailsLoading === bot.id && !detailBot ? (
+                              <div className="dim sm">Loading instructions…</div>
+                            ) : detailsError[bot.id] ? (
+                              <LoadError text={detailsError[bot.id] as string} onRetry={() => void loadDetails(bot.id)} />
+                            ) : (
+                              <>
+                                <div>
+                                  <div className="field-cap">Instructions</div>
+                                  {detailBot?.instructions ? (
+                                    <pre className="ws-code">{detailBot.instructions}</pre>
+                                  ) : (
+                                    <div className="dim sm">No instructions set.</div>
+                                  )}
+                                </div>
+                                {bot.mcpServers.length > 0 && (
+                                  <div>
+                                    <div className="field-cap">External MCP servers</div>
+                                    <div className="mono sm break">{bot.mcpServers.join(', ')}</div>
+                                  </div>
+                                )}
+                                {bot.secretNames.length > 0 && (
+                                  <div>
+                                    <div className="field-cap">Vault secrets</div>
+                                    <div className="row tight">
+                                      {bot.secretNames.map((s) => (
+                                        <Tag key={s}>
+                                          <span className="mono">{s}</span>
+                                        </Tag>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
                     {showingGrants && (
                       <tr className="ws-detail">
                         <td colSpan={6}>

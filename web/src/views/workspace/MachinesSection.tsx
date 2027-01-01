@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { CloudCompute } from './CloudCompute';
 import { api } from '../../api/endpoints';
 import type { PushDevice, VaultSecret, VmCredential } from '../../api/workspace';
@@ -423,6 +423,9 @@ const HubRow: React.FC<HubRowProps> = ({
   );
 };
 
+const WAKING_REFRESH_MS = 3_000;
+const IDLE_REFRESH_MS = 20_000;
+
 /** Workspace → Cloud Hubs: the hubs, what each was given, and the one place that says how a desktop or phone connects. */
 export const MachinesSection: React.FC = () => {
   const { principal, sandboxMode, boatVms, setBoatVms, notify, recordAudit } = useSession();
@@ -440,6 +443,35 @@ export const MachinesSection: React.FC = () => {
   const [device, setDevice] = useState<'desktop' | 'phone'>('desktop');
   const [copied, setCopied] = useState(false);
   const orgSlug = principal?.tenantSlug || '<your workspace>';
+  // People an admin stopped from linking desktop hubs in this visit, so the unlink can be undone here.
+  const [blocked, setBlocked] = useState<{ userId: string; who: string }[]>([]);
+
+  // A hub changes without anyone clicking here: a wake finishes, the idle stop fires, a desktop
+  // links or goes away. Ask again while this page is open, sooner while something is on its way up.
+  const anyWaking = boatVms.some((vm) => vm.kind !== 'desktop' && vm.tunnelState === 'waking');
+  const actionRunning = busy !== null;
+  useEffect(() => {
+    if (sandboxMode || actionRunning) return;
+    let live = true;
+    const timer = setInterval(
+      () => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        api.listBoatVms().then(
+          (list) => {
+            if (live) setBoatVms(list);
+          },
+          () => {
+            // Keep what is shown: a dropped poll is not news, and a 401 ends the session by itself.
+          },
+        );
+      },
+      anyWaking ? WAKING_REFRESH_MS : IDLE_REFRESH_MS,
+    );
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [sandboxMode, anyWaking, actionRunning, setBoatVms]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -509,16 +541,42 @@ export const MachinesSection: React.FC = () => {
     setBusy(vm.id);
     try {
       if (!sandboxMode) await api.unlinkDesktopHub(vm.id);
-      setBoatVms((prev) => prev.filter((v) => v.id !== vm.id));
+      // An admin unlinking someone else's desktop hub retires all of that person's desktop hubs
+      // and refuses them new ones until an admin allows it again.
+      const byAdmin = !isMine(vm);
+      const owner = vm.assignedUserId;
+      setBoatVms((prev) =>
+        prev.filter((v) => v.id !== vm.id && !(byAdmin && owner && v.kind === 'desktop' && v.assignedUserId === owner)),
+      );
+      if (byAdmin && owner) {
+        setBlocked((prev) => [
+          ...prev.filter((b) => b.userId !== owner),
+          { userId: owner, who: vm.assignedUserEmail || 'That person' },
+        ]);
+      }
       recordAudit('desktop_machine.unlinked', vm.name);
       notify(
         'success',
         isMine(vm)
           ? `${vm.name} unlinked. It stays unlinked until you link it again in Backplane on that computer.`
-          : `${vm.name} unlinked. ${vm.assignedUserEmail || 'Its owner'} cannot link a desktop hub until an admin allows it again.`,
+          : `${vm.name} unlinked. ${vm.assignedUserEmail || 'Its owner'} cannot link a desktop hub until an admin allows it again (Allow again, above the list).`,
       );
     } catch (err) {
       notify('error', errText(err, 'Could not unlink the desktop hub'));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleAllow = async (entry: { userId: string; who: string }) => {
+    setBusy(`allow:${entry.userId}`);
+    try {
+      if (!sandboxMode) await api.allowDesktopHubs(entry.userId);
+      setBlocked((prev) => prev.filter((b) => b.userId !== entry.userId));
+      recordAudit('desktop_machine.allowed', entry.who);
+      notify('success', `${entry.who} can link a desktop hub again by signing in to Backplane on that computer.`);
+    } catch (err) {
+      notify('error', errText(err, 'Could not allow desktop hubs again'));
     } finally {
       setBusy(null);
     }
@@ -644,6 +702,22 @@ export const MachinesSection: React.FC = () => {
             </span>
           </form>
         )}
+
+        {blocked.map((entry) => (
+          <div key={entry.userId} className="panel-foot" role="status">
+            <span>
+              <strong>{entry.who}</strong> cannot link a desktop hub until you allow it again.
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy === `allow:${entry.userId}`}
+              onClick={() => void handleAllow(entry)}
+            >
+              Allow again
+            </button>
+          </div>
+        ))}
 
         {boatVms.length === 0 ? (
           !adding && (

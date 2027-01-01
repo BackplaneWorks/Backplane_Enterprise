@@ -370,4 +370,166 @@ describe('Enterprise bot portal UI', () => {
     await waitFor(() => expect(screen.getByText(/Revoked just now by you/)).toBeInTheDocument());
     expect(screen.queryByRole('button', { name: 'Revoke' })).toBeNull();
   });
+
+  it('hides Grants and management controls from non-operators while allowing read-only Details inspection', async () => {
+    const librarianMe = {
+      ...adminMe,
+      email: 'lib@acme.test',
+      displayName: 'Sam Patel',
+      role: 'librarian',
+      canViewApprovals: false,
+      permissions: ['parts:read', 'parts:write', 'llm:use'],
+    };
+    serve(librarianMe, {
+      '/v1/bots': [
+        {
+          id: 'bot-1',
+          handle: 'bom-buyer',
+          name: 'BOM Buyer',
+          description: 'Checks distributor stock.',
+          provider: 'anthropic',
+          model: 'claude-sonnet-4',
+          tools: ['librarian', 'orders'],
+          mcpServers: ['https://mcp.distributor.example/v1'],
+          secretNames: ['distributor-api-key'],
+          allowedRoles: ['librarian'],
+          status: 'active',
+          revision: 3,
+          createdAt: '2026-11-01T00:00:00Z',
+          updatedAt: '2026-12-01T00:00:00Z',
+          canManage: false,
+        },
+      ],
+      '/v1/bots/bot-1': {
+        id: 'bot-1',
+        handle: 'bom-buyer',
+        name: 'BOM Buyer',
+        description: 'Checks distributor stock.',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4',
+        instructions: 'Never place orders automatically.',
+        tools: ['librarian', 'orders'],
+        mcpServers: ['https://mcp.distributor.example/v1'],
+        secretNames: ['distributor-api-key'],
+        allowedRoles: ['librarian'],
+        status: 'active',
+        revision: 3,
+        createdAt: '2026-11-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+        canManage: false,
+      },
+      '/v1/orders': [],
+    });
+
+    window.history.replaceState(null, '', '/#/workspace/bots');
+    render(<App />);
+
+    expect(await screen.findByText('BOM Buyer')).toBeInTheDocument();
+    expect(screen.getByText('1 secret')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Grants/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Publish bot' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }));
+    expect(await screen.findByText('Never place orders automatically.')).toBeInTheDocument();
+    expect(screen.getByText('distributor-api-key')).toBeInTheDocument();
+    expect(screen.getByText('https://mcp.distributor.example/v1')).toBeInTheDocument();
+  });
+
+  it('supports create, edit, disable, activate, and remove lifecycle and validates MCP URLs before submit', async () => {
+    const writes: Write[] = [];
+    const createdBot = {
+      id: 'bot-new',
+      handle: 'drc-guard',
+      name: 'DRC Guard',
+      description: 'Runs DRC checks.',
+      provider: 'anthropic',
+      model: 'claude-fable-5-2',
+      instructions: 'Check clearance rules.',
+      tools: ['kicad'],
+      mcpServers: [],
+      secretNames: [],
+      allowedRoles: [],
+      status: 'active',
+      revision: 1,
+      createdAt: '2026-12-10T00:00:00Z',
+      updatedAt: '2026-12-10T00:00:00Z',
+      canManage: true,
+    };
+
+    const routes: Record<string, unknown> = {
+      '/v1/bots': [],
+      '/v1/bots/bot-new': createdBot,
+      '/v1/admin/llm-policy': {
+        providers: [{ provider: 'anthropic', models: ['claude-*'], zdr: true }],
+        zdrRequired: false,
+        allowExternalMcp: false,
+        monthlyBudgetCents: null,
+      },
+      '/v1/orders': [],
+      '/v1/admin/approvals': [],
+    };
+
+    serve(adminMe, routes, writes, (w) => {
+      if (w.method === 'POST' && w.path === '/v1/bots') return createdBot;
+      if (w.method === 'PATCH' && w.path === '/v1/bots/bot-new') {
+        return { ...createdBot, ...(w.body as Record<string, unknown>), revision: 2 };
+      }
+      if (w.method === 'POST' && w.path === '/v1/bots/bot-new/disable') {
+        return { ...createdBot, name: 'DRC Guard v2', status: 'disabled', revision: 2 };
+      }
+      if (w.method === 'POST' && w.path === '/v1/bots/bot-new/activate') {
+        return { ...createdBot, name: 'DRC Guard v2', status: 'active', revision: 2 };
+      }
+      return {};
+    });
+
+    window.history.replaceState(null, '', '/#/workspace/bots');
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Publish bot' }));
+    const form = screen.getByRole('button', { name: 'Publish bot' }).closest('form') as HTMLFormElement;
+    fireEvent.change(within(form).getByLabelText('Name *'), { target: { value: 'DRC Guard' } });
+    fireEvent.change(within(form).getByLabelText(/Handle \*/), { target: { value: 'drc-guard' } });
+    fireEvent.change(within(form).getByLabelText(/Model \*/), { target: { value: 'claude-fable-5-2' } });
+
+    // Rejects query-string MCP URL before sending
+    fireEvent.change(within(form).getByLabelText(/External MCP servers/), {
+      target: { value: 'https://mcp.example/v1?api_key=leak' },
+    });
+    fireEvent.submit(form);
+    expect(await within(form).findByRole('alert')).toHaveTextContent(/query string/i);
+    expect(writes).toHaveLength(0);
+
+    // Clear invalid MCP URL and submit valid bot
+    fireEvent.change(within(form).getByLabelText(/External MCP servers/), { target: { value: '' } });
+    fireEvent.change(within(form).getByLabelText('Instructions'), { target: { value: 'Check clearance rules.' } });
+    fireEvent.submit(form);
+
+    expect(await screen.findByText('DRC Guard')).toBeInTheDocument();
+    expect(writes[0]).toMatchObject({ method: 'POST', path: '/v1/bots' });
+
+    // Edit
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const editForm = (await screen.findByRole('button', { name: 'Save changes' })).closest('form') as HTMLFormElement;
+    fireEvent.change(within(editForm).getByLabelText('Name *'), { target: { value: 'DRC Guard v2' } });
+    fireEvent.submit(editForm);
+    expect(await screen.findByText('DRC Guard v2')).toBeInTheDocument();
+    expect(writes[1]).toMatchObject({ method: 'PATCH', path: '/v1/bots/bot-new' });
+
+    // Disable -> Activate
+    fireEvent.click(screen.getByRole('button', { name: 'Disable' }));
+    expect(await screen.findByRole('button', { name: 'Activate' })).toBeInTheDocument();
+    expect(writes[2]).toEqual({ method: 'POST', path: '/v1/bots/bot-new/disable', body: undefined });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Activate' }));
+    expect(await screen.findByRole('button', { name: 'Disable' })).toBeInTheDocument();
+    expect(writes[3]).toEqual({ method: 'POST', path: '/v1/bots/bot-new/activate', body: undefined });
+
+    // Remove
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Remove for everyone' }));
+    await waitFor(() => expect(screen.queryByText('DRC Guard v2')).toBeNull());
+    expect(writes[4]).toEqual({ method: 'DELETE', path: '/v1/bots/bot-new', body: undefined });
+  });
 });

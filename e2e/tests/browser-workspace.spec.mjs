@@ -119,7 +119,7 @@ test.describe('Workspace & CAD Viewer E2E', () => {
 
       await page.getByRole('button', { name: /Enter as Org Admin/i }).click();
       await page.locator('nav.nav').getByRole('button', { name: /^Workspace/i }).click();
-      await expect(page.getByRole('heading', { name: 'Workspace' })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Workspace', exact: true })).toBeVisible();
 
       for (const tabLabel of ['Cloud Hubs', 'Shared bots', 'Vault', 'Settings sync', 'Account']) {
         await page.getByRole('tab', { name: tabLabel, exact: true }).click();
@@ -161,7 +161,7 @@ test.describe('Workspace & CAD Viewer E2E', () => {
 
       // 1. Machines
       await page.locator('nav.nav').getByRole('button', { name: /^Workspace/i }).click();
-      await expect(page.getByRole('heading', { name: 'Workspace' })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Workspace', exact: true })).toBeVisible();
       await expect(page.getByRole('tab', { name: 'Cloud Hubs', exact: true })).toHaveAttribute('aria-selected', 'true');
       await page.waitForLoadState('networkidle');
       await assertNoHorizontalOverflow(page, 'live-ws-machines 1440px');
@@ -243,6 +243,19 @@ test.describe('Workspace & CAD Viewer E2E', () => {
     test('Boards live E2E: real KiCad SVG renders + CAD & files artifact table on ui-review-stickhub', async ({ page }) => {
       const mon = attachMonitors(page, { allowInitialMe401: true });
       await loginAsAdmin(page);
+
+      // The viewer needs a board. Make one when the org has none, so this test also passes alone.
+      const boards = await page.request.get('/v1/boards');
+      if (boards.ok() && (await boards.json()).length === 0) {
+        const ts = Date.now();
+        const made = await page.request.post('/v1/boards', {
+          headers: { 'X-BP-CSRF': '1', Origin: new URL(BASE_URL).origin },
+          data: { name: `QA Viewer Board ${ts}`, slug: `qa-viewer-${ts}`, widthMm: 50, heightMm: 40, layerCount: 2 },
+        });
+        expect(made.status(), await made.text()).toBeLessThan(300);
+        await page.reload();
+        await expect(page.getByText('live session')).toBeVisible();
+      }
 
       await page.locator('nav.nav').getByRole('button', { name: /Boards & Review/i }).click();
       const boardSelect = page.getByLabel('Select Board');

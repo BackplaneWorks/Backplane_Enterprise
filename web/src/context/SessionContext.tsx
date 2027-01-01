@@ -87,25 +87,43 @@ function parseHash(hash: string): { tab: NavTab | null; section: AdminSection | 
   return { tab, section };
 }
 
+const WORKSPACE_SECTIONS = ['machines', 'bots', 'mcp', 'vault', 'settings', 'account'] as const;
+type WorkspaceSectionSlug = (typeof WORKSPACE_SECTIONS)[number];
+
+function parseWorkspaceSection(raw: string | undefined): WorkspaceSectionSlug | null {
+  if (!raw) return null;
+  if (raw === 'access') return 'account';
+  return WORKSPACE_SECTIONS.find((sec) => sec === raw) ?? null;
+}
+
 /**
  * The server sends the browser back to plain paths after an external round trip
  * (mailbox consent, Stripe, a failed sign-in): `/purchasing?mail=connected`,
- * `/admin/billing`, `/login?error=…`. Map those onto the hash routes the portal uses.
+ * `/admin/billing`, `/workspace/bots`, `/login?error=…`. Map those onto the hash routes the portal uses.
  */
 export function parsePath(
   pathname: string,
   search: string,
-): { tab: NavTab | null; section: AdminSection | null; notice: ToastMessage | null } {
+): {
+  tab: NavTab | null;
+  section: AdminSection | null;
+  workspaceSection: WorkspaceSectionSlug | null;
+  notice: ToastMessage | null;
+} {
   const [rawTab, rawSection] = pathname.replace(/^\/+|\/+$/g, '').split('/');
+  if (rawTab === 'admin' && rawSection === 'vms') {
+    return { tab: 'workspace', section: null, workspaceSection: 'machines', notice: null };
+  }
   const tab = NAV_TABS.find((t) => t === rawTab) ?? null;
-  const section = ADMIN_SECTIONS.find((sec) => sec === rawSection) ?? null;
+  const section = tab === 'admin' ? (ADMIN_SECTIONS.find((sec) => sec === rawSection) ?? null) : null;
+  const workspaceSection = tab === 'workspace' ? parseWorkspaceSection(rawSection) : null;
   let notice: ToastMessage | null = null;
   if (tab === 'purchasing') {
     const mail = new URLSearchParams(search).get('mail');
     if (mail === 'connected') notice = { kind: 'success', text: 'Mailbox connected. Order emails will sync shortly.' };
     else if (mail === 'failed') notice = { kind: 'error', text: 'The mailbox was not connected. Try again, or check the provider consent.' };
   }
-  return { tab, section, notice };
+  return { tab, section, workspaceSection, notice };
 }
 
 export interface ToastMessage {
@@ -386,6 +404,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     load('MCP & skill policy', admin, api.getMcpSkillPolicy, setMcpSkillPolicy);
     if (!admin && me.role !== 'external_reviewer') {
       load('workspace policy', true, api.getPolicy, (res) => {
+        if (res.llmPolicy) setLlmPolicy(res.llmPolicy);
         if (res.mcpSkillPolicy) setMcpSkillPolicy(res.mcpSkillPolicy);
       });
     }
@@ -471,6 +490,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (target.tab && canAccessTab(normalized, target.tab)) {
           setActiveTabState(target.tab);
           if (target.section) setAdminSection(target.section);
+          if (!fromHash.tab && fromPath.tab === 'workspace' && fromPath.workspaceSection && typeof window !== 'undefined') {
+            window.history.replaceState(null, '', `/#/workspace/${fromPath.workspaceSection}`);
+          }
         } else {
           setActiveTabState('overview');
         }

@@ -22,6 +22,20 @@ function duration(seconds: number) {
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`;
 }
 
+/** Why an action did not go through, in words the person can act on. */
+function actionError(cause: unknown, action: ComputeAction['action']): string {
+  if (!(cause instanceof ApiError)) return 'The workspace could not be updated. Check your connection and try again.';
+  // The server's 403 carries no reason. For a wake it is the billing gate or a lost permission.
+  if (cause.status === 403) {
+    return action === 'wake'
+      ? 'This workspace can’t be started right now. Check that your organization’s billing is active, or ask an admin.'
+      : 'You no longer have access to this workspace. Ask an admin.';
+  }
+  if (cause.status === 404) return 'This Cloud Workspace is no longer available.';
+  if (cause.status >= 500) return 'The server could not update the workspace. Try again in a moment.';
+  return cause.message;
+}
+
 export function CloudCompute({ sandbox }: { sandbox: boolean }) {
   const [status, setStatus] = useState<CloudComputeStatus | null>(() => sandbox ? sandboxCompute() : null);
   const [error, setError] = useState('');
@@ -53,8 +67,12 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
       } catch (cause) {
         if (controller.signal.aborted) return;
         if (epoch === readEpoch.current) {
-          setUnavailable(cause instanceof ApiError && cause.status === 404);
+          // 404: this server has no cloud compute. 403: this person may not use it. Neither will
+          // change by asking again, so the card goes away instead of saying "temporarily".
+          const gone = cause instanceof ApiError && (cause.status === 404 || cause.status === 403);
+          setUnavailable(gone);
           setStale(true);
+          if (gone) return;
         }
       }
       timer = setTimeout(refresh, 4_000);
@@ -103,7 +121,7 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
       setStatus(result);
       setConfirm(null);
     } catch (cause) {
-      setError(cause instanceof ApiError ? cause.message : 'The workspace could not be updated. Try again.');
+      setError(actionError(cause, action.action));
       setStale(true);
     } finally {
       setBusy(false);
@@ -197,7 +215,7 @@ export function CloudCompute({ sandbox }: { sandbox: boolean }) {
                 {workspace.eligibleSponsors.filter((entry) => entry.id !== workspace.currentSponsor?.id).map((entry) => (
                   <label key={entry.id}>
                     <input type="radio" name={`${capInput}-sponsor`} checked={sponsorId === entry.id} onChange={() => setSponsorId(entry.id)} />
-                    <span>{entry.name}<small>{formatCredits(entry.balanceCredits)} credits available</small></span>
+                    <span>{entry.name}{entry.balanceCredits !== undefined && <small>{formatCredits(entry.balanceCredits)} credits available</small>}</span>
                   </label>
                 ))}
               </fieldset>

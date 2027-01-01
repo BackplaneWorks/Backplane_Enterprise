@@ -7,6 +7,17 @@ set -euo pipefail
 # and strict execvpe env allowlists (values passed via envp only, never env(1)/process argv).
 # Never touches DISPLAY :0, never passes passwords/URLs on CLI argv, never prints tokens/secrets.
 
+# npm run test:native-compute uses only the API, its local mock VM
+# provisioner and Postgres. Keep this fixture out of normal hub runs.
+COMPUTE_ONLY=0
+COMPUTE_BROWSER=0
+if [[ "${1:-}" == --compute-only || "${1:-}" == --compute-browser ]]; then
+  if [[ "$1" == --compute-browser ]]; then COMPUTE_BROWSER=1; fi
+  COMPUTE_ONLY=1
+  shift
+  set -- tests/api-cloud-compute.spec.mjs "$@"
+fi
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 E2E_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 ROOT_DIR="$(cd -- "${E2E_DIR}/.." && pwd)"
@@ -48,15 +59,15 @@ if [[ ! -x "${BP_API_BIN}" ]]; then
   echo "error: candidate bp-ent-api binary missing or not executable: ${BP_API_BIN}" >&2
   exit 1
 fi
-if [[ ! -x "${BP_RELAY_BIN}" ]]; then
+if [[ "$COMPUTE_ONLY" == 0 ]] && [[ ! -x "${BP_RELAY_BIN}" ]]; then
   echo "error: candidate bp-ent-relay binary missing or not executable: ${BP_RELAY_BIN}" >&2
   exit 1
 fi
-if [[ -z "${BP_HUB_BIN}" || ! -x "${BP_HUB_BIN}" ]]; then
+if [[ "$COMPUTE_ONLY" == 0 ]] && [[ -z "${BP_HUB_BIN}" || ! -x "${BP_HUB_BIN}" ]]; then
   echo "error: backplane-hub binary missing (set BP_HUB_BIN or add to PATH)" >&2
   exit 1
 fi
-if [[ ! -f "${WEB_DIST_DIR}/index.html" ]]; then
+if [[ "$COMPUTE_ONLY" == 0 || "$COMPUTE_BROWSER" == 1 ]] && [[ ! -f "${WEB_DIST_DIR}/index.html" ]]; then
   echo "error: candidate web assets missing (${WEB_DIST_DIR}/index.html); build web/dist or set BP_WEB_DIR" >&2
   exit 1
 fi
@@ -312,6 +323,29 @@ SELECT gen_random_uuid(), id, 'eng@acme.test', 'Acme Engineer', 'engineer', 'act
 FROM tenants WHERE slug = 'acme';
 SQL
 
+REVIEWER_TOK=""
+if [[ "$COMPUTE_ONLY" == 1 ]]; then
+  psql_admin "${DB_NAME}" -v ON_ERROR_STOP=1 -q <<'SQL'
+INSERT INTO users (id, tenant_id, email, name, role, status)
+SELECT gen_random_uuid(), id, 'review@acme.test', 'Reviewer', 'external_reviewer', 'active'
+FROM tenants WHERE slug = 'acme';
+
+INSERT INTO boat_vms (id, tenant_id, assigned_user_id, name, vm_tier, arch)
+SELECT gen_random_uuid(), tenant_id, id, tier, tier, arch
+FROM users CROSS JOIN (VALUES ('bot_home', 'arm64'), ('cloud_workspace', 'x86_64')) AS vm(tier, arch)
+WHERE email = 'admin@acme.test';
+
+-- Compute status syncs the account cap from governance before each wake.
+UPDATE tenant_settings
+SET governance_policy = governance_policy || '{"monthlyComputeCreditCap":50}'::jsonb
+WHERE tenant_id = (SELECT id FROM tenants WHERE slug = 'acme');
+
+INSERT INTO workspace_credit_accounts (tenant_id, user_id, balance_microcredits)
+SELECT tenant_id, id, 100000000 FROM users WHERE email = 'admin@acme.test';
+SQL
+  REVIEWER_TOK="$(api_setup token issue --slug acme --email review@acme.test --name e2e-review --ttl-days 1 --activate)"
+fi
+
 ADMIN_TOK="$(api_setup token issue --slug acme --email admin@acme.test --name e2e-admin --ttl-days 1 --activate)"
 ENG_TOK="$(api_setup token issue --slug acme --email eng@acme.test --name e2e-eng --ttl-days 1 --activate)"
 BETA_TOK="$(api_setup token issue --slug beta --email admin@beta.test --name e2e-beta --ttl-days 1 --activate)"
@@ -377,6 +411,7 @@ BP_PUBLIC_ORIGIN="${API_ORIGIN}" \
 BP_API_BASE_URL="${API_ORIGIN}" \
 BP_INSECURE_COOKIES=1 \
 BP_KEK="${KEK_VAL}" \
+BP_VM_PROVISIONER=mock \
 BP_BOAT_CA_EPHEMERAL=1 \
 BP_RELAY_MTLS_ADDR="127.0.0.1:${MTLS_PORT}" \
 BP_RELAY_MTLS_HOST="localhost,127.0.0.1" \
@@ -388,7 +423,7 @@ RUST_LOG="${RUST_LOG_LEVEL}" \
 python3 "${ISOLATE_LAUNCHER}" \
   --new-pgroup \
   PATH HOME TMPDIR DATABASE_URL BP_PUBLIC_ORIGIN BP_API_BASE_URL BP_INSECURE_COOKIES \
-  BP_KEK BP_BOAT_CA_EPHEMERAL BP_RELAY_MTLS_ADDR BP_RELAY_MTLS_HOST BP_BIND \
+  BP_KEK BP_VM_PROVISIONER BP_BOAT_CA_EPHEMERAL BP_RELAY_MTLS_ADDR BP_RELAY_MTLS_HOST BP_BIND \
   BP_HTTP_ALLOW_PRIVATE BP_LOG_FORMAT BP_WEB_DIR RUST_LOG -- \
   "${BP_API_BIN}" serve >"${TMP_DIR}/bp-ent-api.log" 2>&1 &
 API_PID=$!
@@ -410,6 +445,7 @@ curl -fsS "${API_ORIGIN}/v1/relay/health" >/dev/null
 PW_ALLOW=(
   PATH HOME TMPDIR XDG_CONFIG_HOME XDG_CACHE_HOME DISPLAY
   BP_BASE_URL BP_MTLS_URL BP_MTLS_API_URL
+  BP_COMPUTE_FIXTURE BP_COMPUTE_BROWSER BP_REVIEWER_TOKEN
   BP_ADMIN_TOKEN BP_ENGINEER_TOKEN BP_TENANT_B_TOKEN BP_SESSION_COOKIE BP_ADMIN_TOKEN_FILE
   BP_RELAY_BIN BP_HUB_BIN BP_VM_AGENT_SCRIPT BP_E2E_TMP
 )
@@ -435,6 +471,9 @@ DISPLAY="" \
 BP_BASE_URL="${API_ORIGIN}" \
 BP_MTLS_URL="wss://127.0.0.1:${MTLS_PORT}/v1/relay/boat/connect" \
 BP_MTLS_API_URL="https://127.0.0.1:${MTLS_PORT}" \
+BP_COMPUTE_BROWSER="$COMPUTE_BROWSER" \
+BP_COMPUTE_FIXTURE="$COMPUTE_ONLY" \
+BP_REVIEWER_TOKEN="$REVIEWER_TOK" \
 BP_ADMIN_TOKEN="${ADMIN_TOK}" \
 BP_ENGINEER_TOKEN="${ENG_TOK}" \
 BP_TENANT_B_TOKEN="${BETA_TOK}" \

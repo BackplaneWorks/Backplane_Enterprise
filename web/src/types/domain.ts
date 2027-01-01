@@ -409,6 +409,8 @@ export interface OrderEmailEvent {
 export interface BoatVm {
   id: string;
   name: string;
+  /** The person it belongs to; null for a hub nobody was assigned. */
+  assignedUserId?: string | null;
   assignedUserEmail: string;
   region: string;
   kicadVersion: string;

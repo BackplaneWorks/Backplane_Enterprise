@@ -1,4 +1,4 @@
-import { apiRequest } from './client';
+import { apiRequest, SESSION_ENDED_EVENT } from './client';
 
 export type WorkspacePhase = 'asleep' | 'restoring' | 'resume_fallback' | 'reconnecting' | 'ready' | 'idle_grace' | 'save_drain';
 export type ComputeAction =
@@ -9,7 +9,8 @@ export type ComputeAction =
 export interface Sponsor {
   id: string;
   name: string;
-  balanceCredits: number;
+  /** Sent only for sponsors the viewer may see the balance of (never for someone else's current sponsorship). */
+  balanceCredits?: number;
 }
 
 export interface CloudComputeStatus {
@@ -50,7 +51,18 @@ export const cloudComputeApi = {
       headers: { 'Content-Type': 'application/json', 'X-BP-CSRF': '1' },
       body: JSON.stringify({ revision }),
     });
-    if (!response.ok) throw new Error('The export failed. Check that the workspace is still reachable and try again.');
+    if (!response.ok) {
+      // The server says why (the save succeeded meanwhile, the session changed): pass that on.
+      let message = 'The export failed. Check that the workspace is still reachable and try again.';
+      try {
+        const parsed = (await response.json()) as { error?: { message?: string } };
+        if (response.status === 409 && parsed.error?.message) message = parsed.error.message;
+      } catch {
+        // keep the fallback
+      }
+      if (response.status === 401) window.dispatchEvent(new Event(SESSION_ENDED_EVENT));
+      throw new Error(message);
+    }
     return response.blob();
   },
   status: (signal: AbortSignal) => apiRequest<CloudComputeStatus>(endpoint, { signal }),
