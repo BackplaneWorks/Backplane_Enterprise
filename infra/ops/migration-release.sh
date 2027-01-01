@@ -8,11 +8,34 @@ pg() { dc exec -T postgres "$@"; }
 query() { pg psql -XAtq -v ON_ERROR_STOP=1 -U "$owner" -d "$1" -c "$2"; }
 ledger() { query "$1" "SELECT version, success, encode(checksum, 'hex') FROM _sqlx_migrations ORDER BY version"; }
 
+expect_migrations() {
+    local id version
+    expected=()
+    tables=()
+    for id in "$@"; do
+        [[ $id =~ ^[0-9]{4}$ && $id != 0000 ]] || { echo "Expected four-digit migration IDs" >&2; return 2; }
+        version=$((10#$id))
+        if [[ " ${expected[*]} " == *" $version "* ]]; then
+            echo "Duplicate migration $id" >&2
+            return 2
+        fi
+        expected+=("$version")
+        case $id in
+            0210) tables+=(workspace_credit_grants) ;;
+            0401) tables+=(bridge_event_cursors) ;;
+        esac
+    done
+    (( ${#expected[@]} > 0 )) || return 2
+    local IFS='|'
+    pattern="^(${expected[*]})[|]"
+}
+
 backup() {
     ledger "$db" > "$save/versions"
     grep -q '^705|t|' "$save/versions"
-    if grep -Eq '^210\||\|f\|' "$save/versions"; then
-        echo "Expected a successful pre-0210 database" >&2
+    printf '%s\n' "${expected[@]}" | sort -n > "$save/expected"
+    if grep -Eq "$pattern|[|]f[|]" "$save/versions"; then
+        echo "Failed or already applied migration in baseline" >&2
         return 1
     fi
     pg pg_dump -Fc -U "$owner" -d "$db" > "$save/before.dump"
@@ -34,16 +57,24 @@ restore() {
     pg pg_restore --exit-on-error --create -U "$owner" -d postgres < "$save/before.dump"
     ledger "$db" > "$save/restored"
     cmp "$save/versions" "$save/restored"
-    [[ $(query "$db" "SELECT to_regclass('public.workspace_credit_grants') IS NULL") == t ]]
+    local table
+    for table in "${tables[@]}"; do
+        [[ $(query "$db" "SELECT to_regclass('public.$table') IS NULL") == t ]]
+    done
 }
 
 verify_upgrade() {
     ledger "$db" > "$save/after"
-    grep -q '^210|t|' "$save/after"
-    grep -v '^210|' "$save/after" > "$save/unchanged"
-    cmp "$save/versions" "$save/unchanged"
-    [[ $(query "$db" "SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='public.workspace_credit_grants'::regclass") == t ]]
-    echo "0210 applied after 0705, previous checksums intact, grants RLS forced"
+    if grep -Fq '|f|' "$save/after"; then return 1; fi
+    grep -E "$pattern" "$save/after" | cut -d'|' -f1 > "$save/applied"
+    diff -u "$save/expected" "$save/applied"
+    grep -Ev "$pattern" "$save/after" > "$save/unchanged"
+    diff -u "$save/versions" "$save/unchanged"
+    local table
+    for table in "${tables[@]}"; do
+        [[ $(query "$db" "SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='public.$table'::regclass") == t ]]
+    done
+    echo "Applied ${expected[*]} after 0705, previous checksums intact"
 }
 
 start_app() {
@@ -68,7 +99,8 @@ recover() {
 }
 
 main() {
-    [[ $# == 4 ]] || { echo "usage: $0 staging|production rehearse|apply PREVIOUS_SHA NEW_SHA" >&2; exit 2; }
+    [[ $# -ge 5 ]] || { echo "usage: $0 staging|production rehearse|apply PREVIOUS_SHA NEW_SHA MIGRATION_ID..." >&2; exit 2; }
+    expect_migrations "${@:5}"
     environment=$1 action=$2 previous=$3 next=$4
     [[ $previous =~ ^[a-f0-9]{8,40}$ && $next =~ ^[a-f0-9]{8,40}$ && $next != "$previous" ]]
     case "$environment/$action" in

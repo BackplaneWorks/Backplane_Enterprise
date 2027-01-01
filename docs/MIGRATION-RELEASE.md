@@ -1,8 +1,11 @@
-# Credit settlement migration release
+# Database migration release
 
-This procedure accepts a database with 0705 already applied and 0210 absent.
-It allows exactly one new SQLx ledger entry, 0210. Use the regular deployment
-path for first installs. Never run another deploy during this procedure.
+Pass every expected new SQLx migration as a separate four-digit argument.
+For the combined credit and bridge release use `0210 0401`. For credits alone
+use `0210`. For a subsequent bridge release on a database already at 0210
+use `0401`. The script requires 0705, rejects failed or already applied
+entries and rolls back on any missing, extra or modified ledger entry.
+Use the regular deployment path for first installs. Never run another deploy during this procedure.
 
 ## Local rehearsal
 
@@ -12,12 +15,12 @@ the build directory. As an unprivileged user with PostgreSQL server and
 client tools on PATH (including btree_gist), run
 
 ```sh
-infra/ops/test-migration-release.sh "$PREVIOUS_BINARY" "$CANDIDATE_BINARY"
+infra/ops/test-migration-release.sh "$PREVIOUS_BINARY" "$CANDIDATE_BINARY" 0210 0401
 ```
 
 The test starts its own socket-only cluster, migrates with the old binary,
 adds a tenant, restores a dump, runs the candidate twice and checks the
-ledger and grants RLS. It changes the tenant, restores again and verifies
+ledger and forced RLS on the new tables. It changes the tenant, restores again and verifies
 the old row, schema and binary. It also checks that rollback disconnects a
 session in the target database while a session in another database survives. Compose operations are simulated here.
 
@@ -54,7 +57,7 @@ docker build -f infra/docker/Dockerfile.mc -t "backplane-enterprise-mc:$NEXT" in
 docker save "backplane-enterprise-app:$NEXT" "backplane-enterprise-mc:$NEXT" |
   ssh "$TARGET" 'sudo docker load'
 scp infra/ops/migration-release.sh "$TARGET:./migration-release.sh"
-ssh "$TARGET" "sudo bash ./migration-release.sh staging rehearse $PREVIOUS $NEXT"
+ssh "$TARGET" "sudo bash ./migration-release.sh staging rehearse $PREVIOUS $NEXT 0210 0401"
 ```
 
 The script locks against fast deploy, stops the app, saves Compose and a

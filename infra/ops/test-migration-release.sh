@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Two real bp-ent-api executables, isolated socket-only throwaway Postgres.
 set -euo pipefail
-[[ $# == 2 ]] || { echo "usage: $0 PREVIOUS_BINARY CANDIDATE_BINARY" >&2; exit 2; }
+[[ $# -ge 3 ]] || { echo "usage: $0 PREVIOUS_BINARY CANDIDATE_BINARY MIGRATION_ID..." >&2; exit 2; }
 # shellcheck source=infra/ops/migration-release.sh
 source "$(dirname "$0")/migration-release.sh"
+expect_migrations "${@:3}"
 before=$(realpath "$1")
 after=$(realpath "$2")
 save=$(mktemp -d /tmp/bp-release.XXXXXXXX)
