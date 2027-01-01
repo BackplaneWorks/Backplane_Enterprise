@@ -313,7 +313,7 @@ describe('Enterprise bot portal UI', () => {
             effect: 'allow',
             grantedBy: { id: 'usr-1', name: 'Maya Chen' },
             createdAt: '2026-12-01T00:00:00Z',
-            expiresAt: '2027-01-01T00:00:00Z',
+            expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
             untilRevoked: false,
             revokedAt: null,
           },
