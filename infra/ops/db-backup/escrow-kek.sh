@@ -45,9 +45,10 @@ check() {
   local file="$1" meta="$2" want got
   want="$(jq -er '.env.BP_KEK | ltrimstr("sha256:")' "$meta" 2>/dev/null)" || die "no BP_KEK fingerprint in $meta"
   [[ "$want" =~ ^[0-9a-f]{16}$ ]] || die "no BP_KEK fingerprint in $meta"
-  # The separator never occurs, so a stray newline stays in v and is refused.
-  if got="$(age --decrypt "$file" |
-    LC_ALL=C awk 'BEGIN { RS = "\001" } { n++; v = $0 } END { if (n == 1 && '"$VALID"') printf "%s", v; else exit 1 }' |
+  # The mark shows awk where the content ends, so any extra byte is refused.
+  if got="$({ age --decrypt "$file" && printf '!'; } |
+    LC_ALL=C awk '{ n++; v = substr($0, 1, length($0) - 1); mark = substr($0, length($0)) }
+      END { if (n == 1 && mark == "!" && '"$VALID"') printf "%s", v; else exit 1 }' |
     sha256sum | cut -c1-16)" && [[ "$got" == "$want" ]]; then
     echo "match"
   else

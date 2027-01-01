@@ -210,6 +210,16 @@ class Escrow(Base):
                 code, text = self.terminal(["check", self.out, self.meta])
                 self.assertEqual((1, "no match"), (code, text.strip().splitlines()[-1]))
 
+    def test_any_extra_byte_never_matches(self):
+        # Against the fingerprint of the key itself, not of the altered value.
+        for extra in (b"\n", b"\x01", b"\x00", b"!", b" ", b"\r\n"):
+            for held in (self.KEK.encode() + extra, extra + self.KEK.encode()):
+                with self.subTest(held=held):
+                    (self.dir / "held").write_bytes(held)
+                    script(self.bin / "age", f"cat {self.dir}/held\n")
+                    code, text = self.terminal(["check", self.out, self.meta])
+                    self.assertEqual((1, "no match"), (code, text.strip().splitlines()[-1]))
+
     def test_tracing_does_not_print_the_key(self):
         self.env["SHELLOPTS"] = "xtrace"
         self.assertNotIn(self.KEK, self.save()[1])
