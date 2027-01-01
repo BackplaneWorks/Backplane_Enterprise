@@ -21,7 +21,6 @@ STATE = Path(os.environ.get("BPE_CI_STATE") or Path.home() / ".local/state/bpe-c
 MIRROR = STATE / "repo.git"
 NIGHTLY = dt.time(5, 17)  # local time; daily, so new advisories surface without a push
 KEEP_DAYS = 90
-STALE_PENDING = 3 * 3600
 
 # job: (machine size, most seconds the script may take). The VM outlives that by TTL_MARGIN at most.
 JOBS = {
@@ -195,6 +194,16 @@ def run(repo, sha, jobs, report):
         return all(results)
 
 
+def being_tested(sha):
+    """Whether a run on this machine holds the commit."""
+    with open(STATE / f"{sha}.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+
+
 def unfinished(sha, main):
     """Jobs without a result for this commit merged into the current main."""
     have = {s["context"]: s for s in json.loads(sh("gh", "api", f"repos/{REPO}/commits/{sha}/status?per_page=100").stdout)["statuses"]}
@@ -202,9 +211,8 @@ def unfinished(sha, main):
         s = have.get(f"ci/{job}")
         if not s:
             return True
-        age = time.time() - dt.datetime.fromisoformat(s["updated_at"].replace("Z", "+00:00")).timestamp()
         if s["state"] == "pending":
-            return age > STALE_PENDING
+            return True  # its run was cut off: the caller checks that none is going
         return sha != main and f"on main {main[:8]}" not in (s["description"] or "") and f"with main {main[:8]}" not in (s["description"] or "")
     return [j for j in JOBS if open_(j)]
 
@@ -243,7 +251,7 @@ def serve(every):
                 if (pr["head"]["repo"] or {}).get("full_name") == REPO:
                     heads.add(pr["head"]["sha"])
             for sha in heads:
-                if not (sha in busy and busy[sha].is_alive()):
+                if not being_tested(sha):
                     start(sha, unfinished(sha, main))
             for old in (STATE / "runs").glob("*"):
                 if time.time() - old.stat().st_mtime > KEEP_DAYS * 86400:
