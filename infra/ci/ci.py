@@ -42,7 +42,7 @@ TTL_MARGIN = 900
 # Under a minute each: one after another in one VM, each in its own copy of the source.
 SHARED = ("rust-supply-chain", "sbom", "iac-and-secrets", "vm-image")
 # New VMs are limited per hour and per day for the whole account. Leave this many for everyone else.
-KEEP_FREE = {"hour": 250, "day": 200}
+KEEP_FREE = {"hour": 100, "day": 600}
 NEXT_LABEL = "next-to-merge"
 TURN = "waiting for its turn to merge"
 REPLACED = "cancelled: a newer commit or a newer main replaced this run"
