@@ -135,10 +135,12 @@ describe('live session', () => {
     );
     window.history.replaceState(null, '', '/purchasing?mail=connected');
     render(<App />);
-    await waitFor(() => expect(screen.getByText(/Mailbox connected/)).toBeInTheDocument());
-    expect(window.location.pathname).toBe('/');
-    expect(window.location.search).toBe('');
-    expect(window.location.hash).toBe('#/purchasing');
+    await waitFor(() => {
+      expect(screen.getByText(/Mailbox connected/)).toBeInTheDocument();
+      expect(window.location.pathname).toBe('/');
+      expect(window.location.search).toBe('');
+      expect(window.location.hash).toBe('#/purchasing');
+    });
   });
 
   const ADMIN = {

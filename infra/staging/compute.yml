@@ -45,8 +45,14 @@ Resources:
       VpcId: !Ref Network
       GroupDescription: Staging guests outbound only
       SecurityGroupEgress:
+        # Agents use HTTPS for model providers, Git hosts and package registries.
+        # trivy:ignore:AWS-0104:exp:2027-04-01
         - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+        # Device mTLS needs the controller whose public address can change.
+        # trivy:ignore:AWS-0104:exp:2027-04-01
         - {IpProtocol: tcp, FromPort: 8443, ToPort: 8443, CidrIp: 0.0.0.0/0}
+  # Synthetic staging data only. The private bucket uses AES256 and blocks all public access.
+  # trivy:ignore:AWS-0132:exp:2027-04-01
   Snapshots:
     Type: AWS::S3::Bucket
     Properties:

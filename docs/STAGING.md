@@ -76,6 +76,22 @@ sync and readiness on that image before running isolation suites.
    new launches, clean up all guests, empty the staging bucket, disassociate the
    staging instance profile and delete the staging compute stack.
 
+### Live isolation requirements
+
+Guest egress on TCP 443 and 8443 can reach the control plane and any
+routable guest address. The isolation report must cover both ports for
+public and private addresses over IPv4 and IPv6. Record any unavailable
+address family as untested.
+
+- Other guests must refuse inbound connections on both ports, including
+  between users in the same organization.
+- The control plane exposes public HTTPS on 443 for the portal and API.
+  Protected operations require authorization. Only an enrolled guest with
+  a valid device identity may establish its own relay session on 8443.
+  Guests must have no private access to the control plane on either port.
+
+### Offline checks
+
 Run these checks without cloud credentials from the repository root.
 
 ```sh
