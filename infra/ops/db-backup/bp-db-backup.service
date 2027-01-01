@@ -1,0 +1,11 @@
+# On the server. Set ExecStart to where backup.sh is installed.
+[Unit]
+Description=Backplane Enterprise encrypted database backup
+Wants=docker.service network-online.target
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/backplane/infra/ops/backup.sh
+TimeoutStartSec=30min
+Nice=10

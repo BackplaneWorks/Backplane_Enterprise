@@ -10,6 +10,7 @@ unencrypted backup.
 |---|---|
 | `backup.sh` | `pg_dump` + VM CA + MinIO objects + environment metadata → one encrypted archive → S3 / B2 |
 | `restore-verify.sh` | Fetches an archive, decrypts it, checks every file, restores the database into a throwaway Postgres with no network, checks the schema (migrations, forced RLS, row counts) and the VM CA |
+| `db-backup/` | The schedule: a 6-hourly backup timer, a second machine that copies the newest archive, restores it and alerts, and the `BP_KEK` escrow commands ([README](db-backup/README.md)) |
 | `watchdog.sh` | `/readyz`, disk and inode use, unhealthy containers, backup freshness → syslog + webhook |
 
 ## One-time setup
@@ -56,13 +57,12 @@ whole `.env` in the encrypted archive for operators who accept that trade.
 
 ## Schedule
 
+Backups and their restore checks run from the systemd timers in
+[`db-backup/`](db-backup/README.md). The rest is cron:
+
 ```cron
 # /etc/cron.d/backplane
-15 3 * * *  root  /opt/backplane/infra/ops/backup.sh            >>/var/log/backplane-backup.log 2>&1
 */5 * * * * root  /opt/backplane/infra/ops/watchdog.sh          >/dev/null 2>&1
-# Weekly: prove last night's archive restores (needs the identity: run it where the key is,
-# or put a separate restore-only identity on a verification box).
-# 0 5 * * 0 root AGE_IDENTITY_FILE=/root/backplane-backup.key /opt/backplane/infra/ops/restore-verify.sh "$(ls -t /var/backups/backplane/bp-backup-*.tar.* | grep -v sha256 | head -1)"
 # Daily: remove workspaces closed by account deletion more than 30 days ago (GDPR erasure).
 30 4 * * *  root  cd /opt/backplane/infra/docker && docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT bp_purge_deleted_tenants(30)"' >>/var/log/backplane-purge.log 2>&1
 ```
@@ -77,7 +77,10 @@ recovery.
 
 1. `restore-verify.sh <archive> --keep` – checks it and leaves the decrypted
    files in the printed scratch directory.
-2. Stop `app`, then restore into the live Postgres as the owner:
+2. Stop `app`. A dump holds grants but not roles, so on a new database server
+   first create both roles; without `bp_scheduler` the restore stops at its grants:
+   `CREATE ROLE bp_scheduler NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;`
+   (`init-roles.sh` makes `bp_app`.) Then restore into the live Postgres as the owner:
    `docker compose exec -T postgres sh -c 'pg_restore --clean --if-exists --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < db.dump`
 3. Put `ca.crt` / `ca.key` from `boat_ca.tar` back into the `boat_ca` volume
    (owner 10001, key mode 0640) and `objects.tar` into `minio_data`.

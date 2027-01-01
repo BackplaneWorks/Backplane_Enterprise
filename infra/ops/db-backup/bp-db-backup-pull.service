@@ -1,0 +1,9 @@
+# User unit on the machine that keeps the off-server copies.
+[Unit]
+Description=Copy the newest Backplane Enterprise backup here and restore it
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/lib/backplane-enterprise-backup/pull-backup.sh
+TimeoutStartSec=30min
+Nice=10
