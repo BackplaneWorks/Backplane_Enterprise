@@ -127,6 +127,7 @@ if [[ "$BACKUP_OBJECTS" == "1" ]]; then
     # The store keeps serving meanwhile, and tar fails when a file vanishes under
     # it. MinIO's scratch folder is the usual cause and is not needed for a
     # restore; for the rest, try again rather than lose the database backup too.
+    # This only catches reads that tar reports as failed: see README.md, Limits.
     for try in 1 2 3 4 5; do
       docker run --rm --network none -v "$OBJ_VOL:/src:ro" alpine:3.21 \
         tar -C /src --exclude ./.minio.sys/tmp -cf - . >"$WORK/objects.tar" && break

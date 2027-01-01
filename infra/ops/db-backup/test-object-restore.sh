@@ -15,7 +15,8 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/bp-objects.XXXXXXXX")"
 pids=()
 cleanup() {
   touch "$T/stop"
-  ((${#pids[@]})) && kill "${pids[@]}" 2>/dev/null && wait 2>/dev/null
+  if ((${#pids[@]})); then kill "${pids[@]}" 2>/dev/null || true; fi
+  wait 2>/dev/null || true
   rm -rf -- "${T:?}"
 }
 trap cleanup EXIT
@@ -45,6 +46,7 @@ fingerprint() { # alias, prefix
 }
 
 mkdir "$T/a" "$T/b" "$T/in" "$T/ca"
+: >"$T/keys"; : >"$T/uploaded-x"; : >"$T/uploaded-y"; : >"$T/uploaded-z"
 serve src "$T/a"
 mc mb src/files >/dev/null
 # The app's account and its key, made the way the Compose file makes them.
@@ -96,16 +98,18 @@ churn() {
   local i=0
   while [[ ! -e $T/stop ]]; do
     i=$((i + 1))
-    mc cp "$T/in/medium" "src/files/during/$1-$i" || true
-    mc cp "$T/in/medium" "src/files/during/$1-replaced" || true
+    if mc cp "$T/in/medium" "src/files/during/$1-$i" && mc cp "$T/in/medium" "src/files/during/$1-replaced"; then
+      date +%s%N >>"$T/uploaded-$1"
+    fi
     ((i < 4)) || mc rm "src/files/during/$1-$((i - 3))" || true
   done >/dev/null 2>&1
-  echo "$i" >"$T/written-$1"
 }
 churn x & churn y & churn z &
 writers=$(jobs -p | grep -vx "${pids[0]}")
 sleep 1
+from="$(date +%s%N)"
 infra/ops/backup.sh 2>"$T/backup.log" || { cat "$T/backup.log"; exit 1; }
+to="$(date +%s%N)"
 touch "$T/stop"
 # shellcheck disable=SC2086
 wait $writers
@@ -121,7 +125,8 @@ fails=0
 check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
 serve dst "$T/b"
 fingerprint dst tenants/ >"$T/after"
-check "$(grep -c '^\[' "$T/before") files: content, size, type, metadata, tags and times" 'cmp "$T/before" "$T/after"'
+check "all 5 files are there" '[[ "$(grep -c "^\[" "$T/after")" == 5 ]]'
+check "the same content, size, type, metadata, tags and times" 'cmp "$T/before" "$T/after"'
 check "a broken read was retried" 'grep -q "trying again" "$T/backup.log"'
 check "a deleted file stays deleted" '! grep -q deleted.txt "$T/after"'
 export MC_HOST_app="http://scratchappkey:$app_secret@${url#http://}"
@@ -129,10 +134,14 @@ check "the app's own key reads a restored file" '[[ "$(mc cat app/files/tenants/
 check "the app's own key writes a new file" 'mc cp "$T/in/small" app/files/tenants/t1/new.txt >/dev/null'
 check "the app's key is still refused outside tenants/" '! mc cp "$T/in/small" app/files/other.txt >/dev/null 2>&1'
 check "no anonymous access" '[[ "$(curl -s -o /dev/null -w "%{http_code}" "$url/files/tenants/t1/notes/hello.txt")" == 403 ]]'
+for w in x y z; do
+  n="$(awk -v a="$from" -v b="$to" '$1 > a && $1 < b' "$T/uploaded-$w" 2>/dev/null | wc -l)"
+  check "writer $w uploaded during the backup ($n rounds)" '((n > 0))'
+done
 want="$(sha256sum <"$T/in/medium")" whole=0 broken=0
+check "the restored list of those files is readable" 'mc ls --recursive --json dst/files/during/ >"$T/listed" && jq -er .key "$T/listed" >"$T/keys"'
 while IFS= read -r key; do
   if [[ "$(mc cat "dst/files/during/$key" 2>/dev/null | sha256sum)" == "$want" ]]; then whole=$((whole + 1)); else broken=$((broken + 1)); fi
-done < <(mc ls --recursive --json dst/files/during/ 2>/dev/null | jq -r 'select(.key).key')
-echo "info  written during the backup: $(cat "$T"/written-* | paste -sd+ | bc), restored whole: $whole, listed but unreadable: $broken"
-check "nothing written during the backup came back damaged" '((broken == 0))'
+done <"$T/keys"
+check "files written during the backup came back whole ($whole), none damaged ($broken)" '((whole > 0 && broken == 0))'
 ((fails == 0)) && echo PASS || { echo "FAIL ($fails)"; exit 1; }
