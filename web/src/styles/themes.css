@@ -32,9 +32,9 @@ html[data-theme='cockpit'] {
   --add-bg: #11331f;
   --del-bg: #32131a;
   --accent-ink: #ff6a00;
-  --ok-ink: #58c28a;
   --warn-ink: #e3b341;
-  --bad-ink: #f06a6a;
+  --ok-ink: #58c28a;
+  --bad-ink: #f27d7d;
   --ground: #0d0e10;
   --chip: #181a1d;
   --gutter: #000000;
@@ -155,7 +155,7 @@ html[data-theme='cockpit'][data-accent='amber'] {
 html[data-theme='cockpit'][data-accent='red'] {
   --accent: #ff2a3c;
   --on-accent: #1a0002;
-  --accent-ink: #ff2a3c;
+  --accent-ink: #ff4353;
   --call-a: #ff3748;
   --call-b: #ff1d30;
   --call-over-a: #ff5564;
@@ -178,7 +178,7 @@ html[data-theme='cockpit'][data-accent='red'] {
 html[data-theme='cockpit'][data-accent='pink'] {
   --accent: #ff2494;
   --on-accent: #19000d;
-  --accent-ink: #ff2494;
+  --accent-ink: #ff2e99;
   --call-a: #ff319a;
   --call-b: #ff178e;
   --call-over-a: #ff4fa9;
@@ -201,7 +201,7 @@ html[data-theme='cockpit'][data-accent='pink'] {
 html[data-theme='cockpit'][data-accent='purple'] {
   --accent: #963cff;
   --on-accent: #ffffff;
-  --accent-ink: #a65bff;
+  --accent-ink: #af6aff;
   --call-a: #9a44ff;
   --call-b: #8f2fff;
   --call-over-a: #9a44ff;
@@ -320,8 +320,8 @@ html[data-theme='dark'] {
   --add-bg: #11331f;
   --del-bg: #32131a;
   --accent-ink: #5fb3ff;
-  --ok-ink: #58c28a;
   --warn-ink: #e3b341;
+  --ok-ink: #58c28a;
   --bad-ink: #f06a6a;
   --ground: #0d0f12;
   --chip: #13161b;
@@ -473,7 +473,7 @@ html[data-theme='dark'][data-accent='amber'] {
 html[data-theme='dark'][data-accent='red'] {
   --accent: #ff2a3c;
   --on-accent: #1a0002;
-  --accent-ink: #ff2f41;
+  --accent-ink: #ff5866;
   --call-a: #ff2a3c;
   --call-b: #ff2a3c;
   --call-over-a: #ff4958;
@@ -503,7 +503,7 @@ html[data-theme='dark'][data-accent='red'] {
 html[data-theme='dark'][data-accent='pink'] {
   --accent: #ff2494;
   --on-accent: #19000d;
-  --accent-ink: #ff2494;
+  --accent-ink: #ff4da8;
   --call-a: #ff2494;
   --call-b: #ff2494;
   --call-over-a: #ff43a3;
@@ -533,7 +533,7 @@ html[data-theme='dark'][data-accent='pink'] {
 html[data-theme='dark'][data-accent='purple'] {
   --accent: #963cff;
   --on-accent: #ffffff;
-  --accent-ink: #a960ff;
+  --accent-ink: #b474ff;
   --call-a: #963cff;
   --call-b: #963cff;
   --call-over-a: #9941ff;
@@ -563,7 +563,7 @@ html[data-theme='dark'][data-accent='purple'] {
 html[data-theme='dark'][data-accent='blue'] {
   --accent: #148aff;
   --on-accent: #000d19;
-  --accent-ink: #148aff;
+  --accent-ink: #2894ff;
   --call-a: #148aff;
   --call-b: #148aff;
   --call-over-a: #3399ff;
@@ -679,10 +679,10 @@ html[data-theme='light'] {
   --view: #f5f4ef;
   --add-bg: #dff3e4;
   --del-bg: #fbe4e6;
-  --accent-ink: #1c66bf;
-  --ok-ink: #187446;
-  --warn-ink: #8b5d00;
-  --bad-ink: #bd3131;
+  --accent-ink: #1c63bb;
+  --warn-ink: #865900;
+  --ok-ink: #187043;
+  --bad-ink: #b52f2f;
   --ground: #fafaf8;
   --chip: #f1f0ec;
   --gutter: #bcbab2;
@@ -773,7 +773,7 @@ html[data-theme='light'] {
 html[data-theme='light'][data-accent='orange'] {
   --accent: #ff6a00;
   --on-accent: #190b00;
-  --accent-ink: #ad4800;
+  --accent-ink: #a84600;
   --call-a: #ff6a00;
   --call-b: #ff6a00;
   --call-over-a: #ff7c1f;
@@ -829,7 +829,7 @@ html[data-theme='light'][data-accent='amber'] {
 html[data-theme='light'][data-accent='red'] {
   --accent: #ff2a3c;
   --on-accent: #1a0002;
-  --accent-ink: #d20012;
+  --accent-ink: #cd0011;
   --call-a: #ff2a3c;
   --call-b: #ff2a3c;
   --call-over-a: #ff4958;
@@ -857,7 +857,7 @@ html[data-theme='light'][data-accent='red'] {
 html[data-theme='light'][data-accent='pink'] {
   --accent: #ff2494;
   --on-accent: #19000d;
-  --accent-ink: #cc0068;
+  --accent-ink: #c70066;
   --call-a: #ff2494;
   --call-b: #ff2494;
   --call-over-a: #ff43a3;
@@ -884,7 +884,7 @@ html[data-theme='light'][data-accent='pink'] {
 
 html[data-theme='light'][data-accent='purple'] {
   --accent: #963cff;
-  --accent-ink: #8822ff;
+  --accent-ink: #861dff;
   --call-a: #963cff;
   --call-b: #963cff;
   --call-over-a: #9941ff;
@@ -911,7 +911,7 @@ html[data-theme='light'][data-accent='purple'] {
 html[data-theme='light'][data-accent='blue'] {
   --accent: #148aff;
   --on-accent: #000d19;
-  --accent-ink: #0064c6;
+  --accent-ink: #0061c1;
   --call-a: #148aff;
   --call-b: #148aff;
   --call-over-a: #3399ff;
@@ -967,7 +967,7 @@ html[data-theme='light'][data-accent='cyan'] {
 html[data-theme='light'][data-accent='green'] {
   --accent: #00e866;
   --on-accent: #00190b;
-  --accent-ink: #007835;
+  --accent-ink: #007332;
   --call-a: #00e866;
   --call-b: #00e866;
   --call-over-a: #08ff74;

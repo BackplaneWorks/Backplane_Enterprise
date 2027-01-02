@@ -128,20 +128,20 @@
   --k-ink: var(--on-ink);
 }
 
-/* On the ground until the mouse is on it. */
-.k-quiet {
+/* On the ground until the mouse is on it, or what it opens is open. */
+.k-quiet:not(.k-on) {
   border-color: transparent;
   background: none;
   box-shadow: none;
   color: var(--dim);
 }
 
-.k-quiet:hover {
+.k-quiet:not(.k-on):hover {
   background: var(--quiet-over);
   color: var(--text);
 }
 
-.k-quiet:active {
+.k-quiet:not(.k-on):active {
   background: var(--quiet-down);
 }
 
@@ -169,11 +169,12 @@
   cursor: not-allowed;
 }
 
-.k-key:disabled:not(.k-quiet) {
+.k-key:disabled:not(.k-quiet),
+.k-on:disabled {
   background: linear-gradient(var(--k-a), var(--k-b));
 }
 
-.k-quiet:disabled {
+.k-quiet:not(.k-on):disabled {
   background: none;
   color: var(--dim);
 }

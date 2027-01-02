@@ -50,7 +50,10 @@ describe('words read in every theme and accent (AA)', () => {
         const surfaces = ['bg', 'panel', 'raise', 'view', 'well-a', 'bar-a', 'bar-b', 'tools-a', 'strip-a', 'strip-b', 'sect-a', 'sect-b'];
         check('text', ...surfaces, 'key-a', 'key-b', 'key-over-a', 'on-a', 'on-b', 'on-over-a', 'row-a', 'row-b', 'tab-b');
         check('dim', ...surfaces);
-        for (const ink of ['accent-ink', 'ok-ink', 'warn-ink', 'bad-ink']) check(ink, 'bg', 'panel', 'raise');
+        for (const ink of ['accent-ink', 'ok-ink', 'warn-ink', 'bad-ink']) check(ink, 'bg', 'panel', 'raise', 'quiet-over');
+        for (const ink of ['ok-ink', 'bad-ink']) check(ink, 'key-a', 'key-b', 'key-over-a', 'key-over-b', 'key-down-a', 'key-down-b');
+        check('on-ink', 'on-a', 'on-b', 'on-over-a', 'on-over-b', 'on-down-a', 'on-down-b');
+        check('dim', 'key-a', 'key-b', 'tab-b'); // a choice not chosen, a tab not on show
         for (const n of ['call', 'bad-call', 'ok-call'])
           check(`${n}-ink`, ...['', '-over', '-down'].flatMap((s) => [`${n}${s}-a`, `${n}${s}-b`]));
         expect(low).toEqual([]);

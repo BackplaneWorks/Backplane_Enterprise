@@ -164,8 +164,12 @@ export function faces({ light, c, skin, fine: t }) {
     v[`${n}-b`] = css(b);
   };
   for (const k of Object.keys(c)) v[k] = css(c[k]);
-  // words in a colour: the same colour, as far towards the page's text as AA asks for
-  for (const k of ['accent', 'ok', 'warn', 'bad']) v[`${k}-ink`] = css(readable(c[k], [c.bg, c.panel, c.raise], 4.5));
+  // words in a colour: the same colour, as far towards the page's text as AA asks for on every
+  // ground they stand on, a button under the mouse (red, green) and a chosen segment included
+  const grounds = [c.bg, c.panel, c.raise, shade('panel', 0.09)];
+  const keyOver = flat ? shade('raise', 0.065) : lit('panel', t.key_top + 0.055);
+  for (const k of ['accent', 'warn']) v[`${k}-ink`] = css(readable(c[k], grounds, 4.5));
+  for (const k of ['ok', 'bad']) v[`${k}-ink`] = css(readable(c[k], [...grounds, keyOver], 4.5));
   v.ground = css(flat ? c.bg : c.panel);
   v.chip = css(flat ? c.panel : c.raise);
   v.gutter = css(mix(c.rule, dark, depth * 4 * t.gutter));

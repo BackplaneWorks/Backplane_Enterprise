@@ -141,6 +141,14 @@ describe('kit', () => {
     expect(screen.getByText('You do not have access to this')).toBeInTheDocument();
   });
 
+  it('a quiet button is lifted while what it opens is open', () => {
+    render(<Button kind="quiet" open>More</Button>);
+    expect(screen.getByRole('button', { name: 'More' })).toHaveClass('k-quiet', 'k-on');
+    // .k-quiet stands after .k-on and would win: every rule of its own leaves .k-on alone
+    const css = fs.readFileSync(path.resolve(__dirname, '../styles/kit.css'), 'utf8');
+    expect(css).not.toMatch(/^\.k-quiet(?!:not\(\.k-on\))/m);
+  });
+
   it('kit.css takes every colour from the theme and every variable it uses is defined', () => {
     const styles = path.resolve(__dirname, '../styles');
     const read = (f: string) => fs.readFileSync(path.join(styles, f), 'utf8');
