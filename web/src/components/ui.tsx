@@ -1,5 +1,6 @@
 import React from 'react';
-import { THEME_ORDER, useThemePref, type ThemePref } from '../lib/theme';
+import { ACCENTS, THEMES, useAccentPref, useThemePref, type ThemePref } from '../lib/theme';
+import { Select } from './kit';
 
 export type Tone = 'ok' | 'warn' | 'bad' | 'accent' | 'idle' | 'plain';
 
@@ -248,22 +249,44 @@ export const PageHead: React.FC<PageHeadProps> = ({ num, eyebrow, title, sub, ch
   </header>
 );
 
-const THEME_LABEL: Record<ThemePref, string> = { system: 'Auto', light: 'Light', dark: 'Dark' };
-
 /** Auto follows the system; the choice is kept on this device. */
 export const ThemeSwitch: React.FC = () => {
   const [pref, setPref] = useThemePref();
   return (
-    <div className="seg seg-sm" role="group" aria-label="Theme">
-      {THEME_ORDER.map((id) => (
+    <Select aria-label="Theme" value={pref} onChange={(e) => setPref(e.target.value as ThemePref)}>
+      <option value="system">Auto</option>
+      {THEMES.map((t) => (
+        <option key={t.id} value={t.id}>
+          {t.name}
+        </option>
+      ))}
+    </Select>
+  );
+};
+
+/** The theme's own accent, or one of the desktop app's. Kept on this device with the theme. */
+export const AccentPicker: React.FC = () => {
+  const [accent, setAccent] = useAccentPref();
+  return (
+    <div className="k-swatches" role="group" aria-label="Accent colour">
+      {[{ id: '', name: "Theme's own", color: null } as const, ...ACCENTS].map(({ id, name, color }) => (
         <button
           key={id}
           type="button"
-          className={pref === id ? 'on' : ''}
-          aria-pressed={pref === id}
-          onClick={() => setPref(id)}
+          className="k-swatch"
+          aria-label={name}
+          aria-pressed={accent === id}
+          title={name}
+          onClick={() => setAccent(id)}
         >
-          {THEME_LABEL[id]}
+          {/* SVG fill: the page's CSP allows no style attribute. */}
+          <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" focusable="false">
+            {color ? (
+              <rect width="14" height="14" rx="2" fill={color} />
+            ) : (
+              <path d="M1 1h12v12H1zM1 13 13 1" fill="none" stroke="var(--text)" strokeWidth="1.5" />
+            )}
+          </svg>
         </button>
       ))}
     </div>

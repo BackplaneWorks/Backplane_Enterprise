@@ -33,24 +33,24 @@
 }
 
 .btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
+  background: linear-gradient(var(--call-a), var(--call-b));
+  border-color: var(--call-edge);
+  color: var(--call-ink);
   font-weight: 600;
 }
 
 .btn-primary:hover {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
+  background: linear-gradient(var(--call-over-a), var(--call-over-b));
+  border-color: var(--call-edge);
 }
 
 .btn-primary:active {
-  background: var(--accent-press);
+  background: linear-gradient(var(--call-down-a), var(--call-down-b));
 }
 
 .btn-primary:disabled {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: linear-gradient(var(--call-a), var(--call-b));
+  border-color: var(--call-edge);
 }
 
 /* The marketing site's primary: bone on near-black. Used on the sign-in surface. */
@@ -73,7 +73,7 @@
 
 .btn-success {
   border-color: var(--ok-line);
-  color: var(--ok);
+  color: var(--ok-ink);
 }
 
 .btn-success:hover {
@@ -82,7 +82,7 @@
 
 .btn-danger {
   border-color: var(--bad-line);
-  color: var(--bad);
+  color: var(--bad-ink);
 }
 
 .btn-danger:hover {
@@ -155,7 +155,7 @@
 
 .input::placeholder,
 .textarea::placeholder {
-  color: var(--faint);
+  color: var(--dim);
 }
 
 .input:hover,
@@ -240,7 +240,7 @@ input[type='checkbox'] {
   padding: 0 0 0 9px;
   font-family: var(--mono);
   font-size: 12px;
-  color: var(--faint);
+  color: var(--dim);
   white-space: nowrap;
 }
 
@@ -315,7 +315,7 @@ input[type='checkbox'] {
 }
 
 .switch[aria-checked='true'] {
-  color: var(--ok);
+  color: var(--ok-ink);
   border-color: var(--ok-line);
 }
 
@@ -345,22 +345,22 @@ input[type='checkbox'] {
 }
 
 .tag.t-ok {
-  color: var(--ok);
+  color: var(--ok-ink);
   border-color: var(--ok-line);
 }
 
 .tag.t-warn {
-  color: var(--warn);
+  color: var(--warn-ink);
   border-color: var(--warn-line);
 }
 
 .tag.t-bad {
-  color: var(--bad);
+  color: var(--bad-ink);
   border-color: var(--bad-line);
 }
 
 .tag.t-accent {
-  color: var(--accent);
+  color: var(--accent-ink);
   border-color: var(--accent-line);
 }
 
@@ -383,23 +383,23 @@ input[type='checkbox'] {
 }
 
 .status.s-ok {
-  color: var(--ok);
+  color: var(--ok-ink);
 }
 
 .status.s-warn {
-  color: var(--warn);
+  color: var(--warn-ink);
 }
 
 .status.s-bad {
-  color: var(--bad);
+  color: var(--bad-ink);
 }
 
 .status.s-accent {
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .status.s-idle {
-  color: var(--faint);
+  color: var(--dim);
 }
 
 .status.pulse::before {
@@ -441,7 +441,7 @@ input[type='checkbox'] {
 .panel-meta {
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--faint);
+  color: var(--dim);
 }
 
 .panel-body {
@@ -458,7 +458,7 @@ input[type='checkbox'] {
   border-top: 1px solid var(--line);
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--faint);
+  color: var(--dim);
 }
 
 .panel-note {
@@ -521,13 +521,13 @@ button.stat:hover {
   letter-spacing: 0;
   font-size: 12px;
   font-weight: 400;
-  color: var(--faint);
+  color: var(--dim);
 }
 
 .stat-sub {
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--faint);
+  color: var(--dim);
 }
 
 /* Tables */
@@ -547,7 +547,7 @@ button.stat:hover {
   font-family: var(--mono);
   font-size: 10.5px;
   font-weight: 500;
-  color: var(--faint);
+  color: var(--dim);
   text-align: left;
   text-transform: uppercase;
   letter-spacing: 0.07em;
@@ -581,7 +581,7 @@ button.stat:hover {
 }
 
 .tbl tr.off td {
-  color: var(--faint);
+  color: var(--dim);
 }
 
 .tbl .r {
@@ -606,7 +606,7 @@ button.stat:hover {
 
 .cell-sub {
   font-size: 11.5px;
-  color: var(--faint);
+  color: var(--dim);
 }
 
 /* Key / value readout */
@@ -718,7 +718,7 @@ button.stat:hover {
 .item-meta {
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--faint);
+  color: var(--dim);
 }
 
 .item-head > .item-meta {
@@ -749,11 +749,11 @@ button.item-link:hover {
 
 .item-link .arrow {
   font-family: var(--mono);
-  color: var(--faint);
+  color: var(--dim);
 }
 
 .item-link:hover .arrow {
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .step-box {
@@ -766,12 +766,12 @@ button.item-link:hover {
   font-family: var(--mono);
   font-size: 10px;
   line-height: 1;
-  color: var(--faint);
+  color: var(--dim);
 }
 
 .step-box.done {
   border-color: var(--ok-line);
-  color: var(--ok);
+  color: var(--ok-ink);
 }
 
 .diff {
@@ -848,7 +848,7 @@ button.item-link:hover {
 
 .seg button.on {
   background: var(--raise-2);
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 /* Empty states */
@@ -956,7 +956,7 @@ button.item-link:hover {
 
 .note.error {
   border-left-color: var(--bad);
-  color: var(--bad);
+  color: var(--bad-ink);
 }
 
 .note.warn {
@@ -1059,19 +1059,19 @@ button.item-link:hover {
 }
 
 .stat-value.c-ok {
-  color: var(--ok);
+  color: var(--ok-ink);
 }
 
 .stat-value.c-warn {
-  color: var(--warn);
+  color: var(--warn-ink);
 }
 
 .stat-value.c-bad {
-  color: var(--bad);
+  color: var(--bad-ink);
 }
 
 .stat-value.c-idle {
-  color: var(--faint);
+  color: var(--dim);
 }
 
 .part-mpn {
@@ -1227,14 +1227,14 @@ button.item-link:hover {
   padding: 0;
   border: 0;
   background: none;
-  color: var(--faint);
+  color: var(--dim);
   font-size: 12px;
   line-height: 1;
   cursor: pointer;
 }
 
 .tag-x button:hover {
-  color: var(--bad);
+  color: var(--bad-ink);
 }
 
 /* Contain absolutely placed children (screen-reader-only captions) inside the scroller,
@@ -1295,7 +1295,7 @@ button.item-link:hover {
 
 /* Legibility: second lines that carry data (a manufacturer under an MPN, an e-mail under a
    name, an order's reference line, column heads, a stat's caption) are set in --dim.
-   --faint (about 3:1 on the dark panel) is kept for decoration and placeholders only. */
+   --faint does not read in every theme: it is for lines and marks, never for words. */
 .cell-sub,
 .item-meta,
 .stat-sub,

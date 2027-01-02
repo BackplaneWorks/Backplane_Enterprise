@@ -5,6 +5,7 @@ import { watchTheme } from './lib/theme';
 import './styles/tokens.css';
 import './styles/layout.css';
 import './styles/components.css';
+import './styles/kit.css';
 import './styles/workspace.css';
 import './styles/permissions.css';
 
