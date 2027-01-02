@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef } from 'react';
 
 /**
  * Backplane's desktop primitives for the web, by the desktop kit's own names. What each says:
@@ -303,13 +303,23 @@ export const Sheet: React.FC<{
 }> = ({ open, title, onClose, actions, busy, children }) => {
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
-  useEffect(() => {
+  useLayoutEffect(() => {
     const d = ref.current;
     if (!open || !d) return;
-    // The browser's own modal: it holds focus inside and gives it back. (jsdom has no showModal.)
+    const opener = document.activeElement;
+    // The browser's own modal: it holds focus inside. (jsdom has no showModal.)
     if (d.showModal) d.showModal();
     else d.setAttribute('open', '');
-    return () => d.close?.();
+    // In a form, start at its first field rather than at Close.
+    d.querySelector<HTMLElement>('.k-sheet-body :is(input, select, textarea):not(:disabled)')?.focus();
+    return () => {
+      d.close?.();
+      // React may have taken the dialog off the page already, and then the browser does not give focus back.
+      // Focus the caller has moved elsewhere stays there.
+      const now = document.activeElement;
+      const lost = !now || now === document.body || d.contains(now);
+      if (lost && opener instanceof HTMLElement && opener.isConnected) opener.focus();
+    };
   }, [open]);
 
   if (!open) return null;

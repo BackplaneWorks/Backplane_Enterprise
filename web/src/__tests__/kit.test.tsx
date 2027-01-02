@@ -122,6 +122,35 @@ describe('kit', () => {
     expect(closed).toHaveBeenCalledTimes(3);
   });
 
+  it('a sheet starts at its first field and gives focus back to what opened it, however it goes away', () => {
+    const Host = ({ open, mounted = true }: { open: boolean; mounted?: boolean }) => (
+      <>
+        <Button>Add a seat</Button>
+        <Button>Elsewhere</Button>
+        {mounted && <Sheet open={open} title="Seat" onClose={() => undefined}><Input aria-label="Email" /></Sheet>}
+      </>
+    );
+    const { rerender } = render(<Host open={false} />);
+    const opener = screen.getByRole('button', { name: 'Add a seat' });
+    const show = () => {
+      opener.focus();
+      rerender(<Host open />);
+      expect(screen.getByLabelText('Email')).toHaveFocus();
+    };
+    show();
+    rerender(<Host open={false} />);
+    expect(opener).toHaveFocus();
+    show();
+    rerender(<Host open mounted={false} />);
+    expect(opener).toHaveFocus();
+    // focus the caller moved on purpose is left alone
+    rerender(<Host open={false} />);
+    show();
+    screen.getByRole('button', { name: 'Elsewhere' }).focus();
+    rerender(<Host open={false} />);
+    expect(screen.getByRole('button', { name: 'Elsewhere' })).toHaveFocus();
+  });
+
   it('rows, sections and page states name themselves', () => {
     const retry = vi.fn();
     render(
