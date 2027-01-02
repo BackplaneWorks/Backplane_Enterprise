@@ -14,7 +14,7 @@ import ci  # noqa: E402
 import json, os, re, sys, time, uuid
 R, a = {str(ROOT)!r}, sys.argv[1:]
 def note(*x): open(R + "/calls", "a").write(json.dumps(x) + "\\n")
-if a[0] == "limits": print(json.dumps({{"starts": {{"hour": {{"remaining": int(open(R + "/left").read())}}, "day": {{"remaining": 900}}}}}}))
+if a[0] == "limits": print(json.dumps({{"starts": {{"hour": {{"remaining": int(open(R + "/left").read())}}, "day": {{"remaining": int(open(R + "/left-today").read())}}}}}}))
 elif a[0] == "new":
     box = "bx_" + uuid.uuid4().hex[:8]; note("new", box, a[a.index("--name") + 1]); print(json.dumps({{"id": box}}))
 elif a[0] == "delete": note("delete", a[-1])
@@ -58,7 +58,8 @@ class Case(unittest.TestCase):
         subprocess.run(["rm", "-rf", ROOT / "state", ROOT / "repo", ROOT / "hold", ROOT / "loud", ROOT / "calls", *ROOT.glob("exit-*")], check=True)
         (ROOT / "repo").mkdir()
         (ROOT / "calls").touch()
-        (ROOT / "left").write_text("300")
+        (ROOT / "left").write_text(str(ci.KEEP_FREE["hour"] + 50))
+        (ROOT / "left-today").write_text(str(ci.KEEP_FREE["day"] + 50))
         git("init", "-q")
         files = {f"infra/ci/jobs/{j}.sh": "step setup\n" for j in ci.JOBS}
         files |= {"crates/a/src/lib.rs": 'const X: &str = include_str!("../../../infra/helm/x/map.yaml");\n', "infra/helm/x/map.yaml": "a", "infra/helm/x/other.yaml": "a",
@@ -215,15 +216,18 @@ class Machines(Case):
         self.assertEqual(self.ran(), sorted(ci.JOBS))
 
     def test_waits_while_few_are_left(self):
-        (ROOT / "left").write_text("250")
-        ctl = ci.Control()
-        t = threading.Thread(target=self.go, args=(self.main,), kwargs={"ctl": ctl})
-        t.start()
-        self.wait(lambda: len(self.posted.get(self.main, {})) == len(ci.JOBS))
-        self.assertEqual({s for s, _ in self.posted[self.main].values()}, {"pending"})
-        self.assertEqual(self.calls("new"), [])
-        ctl.cancel()
-        t.join(15)
+        for window, name in (("hour", "left"), ("day", "left-today")):
+            with self.subTest(window):
+                self.setUp()
+                (ROOT / name).write_text(str(ci.KEEP_FREE[window]))
+                ctl = ci.Control()
+                t = threading.Thread(target=self.go, args=(self.main,), kwargs={"ctl": ctl})
+                t.start()
+                self.wait(lambda: len(self.posted.get(self.main, {})) == len(ci.JOBS))
+                self.assertEqual({s for s, _ in self.posted[self.main].values()}, {"pending"})
+                self.assertEqual(self.calls("new"), [])
+                ctl.cancel()
+                t.join(15)
 
     def test_leftovers_of_a_killed_runner_are_deleted(self):
         d = ci.STATE / "machines"
