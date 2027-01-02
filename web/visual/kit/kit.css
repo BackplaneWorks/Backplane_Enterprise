@@ -1,0 +1,29 @@
+/* The sample page's own layout; the controls bring theirs. */
+.kit-page {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
+  gap: var(--gap);
+  min-height: 100%;
+  padding: var(--gap);
+  background: var(--gutter);
+  font-family: var(--font);
+}
+
+.kit-panel {
+  min-width: 0;
+  background: var(--ground);
+}
+
+.kit-line,
+.kit-stack {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+}
+
+.kit-stack {
+  flex-direction: column;
+  align-items: stretch;
+}

@@ -1,83 +1,126 @@
-// The portal's theme: Backplane's dark palette, its light one, or whichever the
-// system asks for. The choice is a device preference kept in localStorage; the
-// class on <html> is first set by /theme-init.js before paint.
-import { useEffect, useState } from 'react';
+// The portal's look: one of the desktop app's themes (src/themes/), or Auto, which is Workbench
+// on a dark system and Light on a light one; and the theme's own accent or one of the app's.
+// It is a device preference in one localStorage key, "<theme>" or "<theme>/<accent>". The
+// attributes on <html> are first set by /theme-init.js before paint: keep the two in step
+// (themes.test.ts runs both on the same values).
+import { useSyncExternalStore } from 'react';
+import { ACCENTS, THEMES } from '../themes/list';
 
-export type ThemePref = 'system' | 'light' | 'dark';
+export type ThemeId = (typeof THEMES)[number]['id'];
+export type ThemePref = 'system' | ThemeId;
+/** '' is the theme's own accent. */
+export type AccentPref = '' | (typeof ACCENTS)[number]['id'];
 
 export const THEME_KEY = 'bp-ent-theme';
-export const THEME_ORDER: ThemePref[] = ['system', 'light', 'dark'];
+export const THEME_ORDER: ThemePref[] = ['system', ...THEMES.map((t) => t.id)];
+export { ACCENTS, THEMES };
 
-const THEME_COLOR = { dark: '#0d0f12', light: '#fafaf8' } as const;
+/** Themes the desktop app has retired, and what each became (theme.rs, `migrate_id`). */
+const RETIRED: Record<string, ThemeId> = {
+  ...Object.fromEntries(
+    ['matte', 'chassis', 'steel', 'graphite', 'neon', 'night', 'warm', 'contrast', 'keycap', 'glass', 'wire', 'soft'].map(
+      (id) => [id, 'cockpit' as const],
+    ),
+  ),
+  daylight: 'light',
+  ink: 'light',
+};
+
+// What is in force when storage is blocked: the choice then lasts for this page only.
+let blocked: string | null = null;
 const listeners = new Set<() => void>();
 
 function systemPrefersLight(): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: light)').matches;
 }
 
-export function readThemePref(): ThemePref {
+function saved(): string {
   try {
-    const saved = window.localStorage.getItem(THEME_KEY);
-    if (saved === 'light' || saved === 'dark') return saved;
+    return window.localStorage.getItem(THEME_KEY) ?? blocked ?? '';
   } catch {
-    // storage blocked: follow the system
+    return blocked ?? '';
   }
-  return 'system';
 }
 
-export function resolveTheme(pref: ThemePref): 'light' | 'dark' {
-  if (pref === 'system') return systemPrefersLight() ? 'light' : 'dark';
+function parse(value: string): { theme: ThemePref; accent: AccentPref } {
+  const [name = '', colour = ''] = value.split('/');
+  const id = Object.hasOwn(RETIRED, name) ? RETIRED[name] : name;
+  return {
+    theme: THEMES.find((t) => t.id === id)?.id ?? 'system',
+    accent: ACCENTS.find((a) => a.id === colour)?.id ?? '',
+  };
+}
+
+export const readThemePref = (): ThemePref => parse(saved()).theme;
+export const readAccentPref = (): AccentPref => parse(saved()).accent;
+
+export function resolveTheme(pref: ThemePref): ThemeId {
+  if (pref === 'system') return systemPrefersLight() ? 'light' : 'cockpit';
   return pref;
 }
 
-/** Paint the document in the theme the preference resolves to. */
-export function applyTheme(pref: ThemePref = readThemePref()): void {
-  const theme = resolveTheme(pref);
-  document.documentElement.classList.toggle('light', theme === 'light');
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', THEME_COLOR[theme]);
+/** Paint the document as the preference says. */
+export function applyTheme(): void {
+  const { theme, accent } = parse(saved());
+  const now = THEMES.find((t) => t.id === resolveTheme(theme)) ?? THEMES[0];
+  const root = document.documentElement;
+  root.dataset.theme = now.id;
+  if (accent) root.dataset.accent = accent;
+  else delete root.dataset.accent;
+  root.classList.toggle('light', now.light);
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', now.bg);
   document
     .querySelector('link[rel="icon"]')
-    ?.setAttribute('href', theme === 'light' ? '/favicon-light.svg' : '/favicon.svg');
+    ?.setAttribute('href', now.light ? '/favicon-light.svg' : '/favicon.svg');
 }
 
-export function setThemePref(pref: ThemePref): void {
+function save(theme: ThemePref, accent: AccentPref): void {
+  const value = accent ? `${theme}/${accent}` : theme === 'system' ? '' : theme;
+  blocked = null;
   try {
-    if (pref === 'system') window.localStorage.removeItem(THEME_KEY);
-    else window.localStorage.setItem(THEME_KEY, pref);
+    if (value) window.localStorage.setItem(THEME_KEY, value);
+    else window.localStorage.removeItem(THEME_KEY);
   } catch {
-    // storage blocked: the choice lasts for this page only
+    blocked = value;
   }
-  applyTheme(pref);
+  changed();
+}
+
+function changed(): void {
+  applyTheme();
   listeners.forEach((fn) => fn());
 }
+
+export const setThemePref = (pref: ThemePref): void => save(pref, readAccentPref());
+export const setAccentPref = (accent: AccentPref): void => save(readThemePref(), accent);
 
 /** Follow the system while the preference is "system", and other tabs' changes. */
 export function watchTheme(): () => void {
   applyTheme();
-  const onChange = () => {
-    applyTheme();
-    listeners.forEach((fn) => fn());
-  };
   const media = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: light)') : null;
-  media?.addEventListener?.('change', onChange);
+  media?.addEventListener?.('change', changed);
   const onStorage = (e: StorageEvent) => {
-    if (e.key === THEME_KEY || e.key === null) onChange();
+    if (e.key === THEME_KEY || e.key === null) changed();
   };
   window.addEventListener('storage', onStorage);
   return () => {
-    media?.removeEventListener?.('change', onChange);
+    media?.removeEventListener?.('change', changed);
     window.removeEventListener('storage', onStorage);
   };
 }
 
-export function useThemePref(): [ThemePref, (pref: ThemePref) => void] {
-  const [pref, setPref] = useState<ThemePref>(readThemePref);
-  useEffect(() => {
-    const sync = () => setPref(readThemePref());
-    listeners.add(sync);
-    return () => {
-      listeners.delete(sync);
-    };
-  }, []);
-  return [pref, setThemePref];
+function subscribe(fn: () => void): () => void {
+  listeners.add(fn);
+  return () => {
+    listeners.delete(fn);
+  };
 }
+
+export const useThemePref = (): [ThemePref, (pref: ThemePref) => void] => [
+  useSyncExternalStore(subscribe, readThemePref),
+  setThemePref,
+];
+export const useAccentPref = (): [AccentPref, (accent: AccentPref) => void] => [
+  useSyncExternalStore(subscribe, readAccentPref),
+  setAccentPref,
+];
